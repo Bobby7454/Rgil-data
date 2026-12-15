@@ -1,0 +1,6 @@
+{
+  "name": "RGIL Student Records",
+  "description": "Student records, examination results, data corrections, AKNU sync, and analytics for Rajiv Gandhi Institute of Law, Kakinada.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

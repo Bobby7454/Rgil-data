@@ -1,0 +1,2203 @@
+import React, { useMemo, useRef, useState } from 'react';
+import { useRecords } from '../context/RecordsContext';
+import {
+  defaultBatchForCourse,
+  generateBatchOptionsForCourse,
+  isBatchValidForCourse,
+  totalSemestersForCourse,
+} from '../data/aknuCatalog';
+import type {
+  ExamPaperSlot,
+  ExamScheduleRecord,
+  ParsedTimetableCandidate,
+} from '../types/academic';
+
+const ROMAN_SEM = ['', 'I', 'II', 'III', 'IV', 'V', 'VI', 'VII', 'VIII', 'IX', 'X'];
+const SAMPLE_TIMETABLE_URL =
+  '/assets/aistudio/Revised_LAW_VII___IX_SEM_TT_2026__1__compressed_89e69d98.pdf';
+
+interface StagingCandidate {
+  key: string;
+  selected: boolean;
+  pageNumber: number;
+  title: string;
+  course: string;
+  batch: string;
+  semester: number | '';
+  academicYear: string;
+  examSession: string;
+  examTime: string;
+  regulationWef: string;
+  timetableDate: string;
+  firstExamDate: string;
+  lastExamDate: string;
+  resultDeclarationDate: string;
+  notes: string;
+  papers: ExamPaperSlot[];
+  matchedStudentCount: number;
+  needsReview: boolean;
+  warnings: string[];
+  existingExamId?: string;
+  existingRevisionNumber?: number;
+  existingLastExamDate?: string;
+  replaceExisting: boolean;
+  revisionNote: string;
+}
+
+function formatDisplayDate(iso: string): string {
+  if (!iso || !/^\d{4}-\d{2}-\d{2}$/.test(iso)) return '—';
+  const [y, m, d] = iso.split('-').map(Number);
+  const dt = new Date(Date.UTC(y, m - 1, d));
+  return dt.toLocaleDateString('en-IN', {
+    day: '2-digit',
+    month: 'short',
+    year: 'numeric',
+    timeZone: 'UTC',
+  });
+}
+
+function diffDaysFromToday(iso: string): number | null {
+  if (!iso || !/^\d{4}-\d{2}-\d{2}$/.test(iso)) return null;
+  const todayIso = new Date().toISOString().slice(0, 10);
+  const t1 = Date.parse(`${iso}T00:00:00Z`);
+  const t2 = Date.parse(`${todayIso}T00:00:00Z`);
+  if (Number.isNaN(t1) || Number.isNaN(t2)) return null;
+  return Math.round((t2 - t1) / 86_400_000);
+}
+
+function computeDaysBetween(startIso: string, endIso: string): number | null {
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(startIso) || !/^\d{4}-\d{2}-\d{2}$/.test(endIso)) return null;
+  const t1 = Date.parse(`${startIso}T00:00:00Z`);
+  const t2 = Date.parse(`${endIso}T00:00:00Z`);
+  if (Number.isNaN(t1) || Number.isNaN(t2)) return null;
+  return Math.round((t2 - t1) / 86_400_000);
+}
+
+function arrayBufferToBase64(buf: ArrayBuffer): string {
+  const bytes = new Uint8Array(buf);
+  let binary = '';
+  const chunkSize = 0x8000;
+  for (let i = 0; i < bytes.length; i += chunkSize) {
+    binary += String.fromCharCode(...bytes.subarray(i, i + chunkSize));
+  }
+  return btoa(binary);
+}
+
+export const ExamsView: React.FC = () => {
+  const {
+    activeStudents,
+    results,
+    examSchedules,
+    hasPermission,
+    parseExamTimetable,
+    saveExamSchedules,
+    syncExamsFromStoredResults,
+    updateExamSchedule,
+    deleteExamSchedule,
+    fetchExamTimetableFile,
+    showToast,
+  } = useRecords();
+
+  const canManage =
+    hasPermission('canEdit') || hasPermission('canAdd') || hasPermission('canBulkUpload');
+  const canEdit = hasPermission('canEdit');
+  const canDelete = hasPermission('canDelete') || hasPermission('canEdit');
+  const canSyncResults =
+    hasPermission('canEdit') || hasPermission('canAknuSync') || hasPermission('canBulkUpload');
+
+  const [activeTab, setActiveTab] = useState<'tracker' | 'turnaround' | 'upload'>('tracker');
+  const [courseFilter, setCourseFilter] = useState<string>('ALL');
+  const [batchFilter, setBatchFilter] = useState<string>('ALL');
+  const [statusFilter, setStatusFilter] = useState<string>('ALL');
+  const [turnaroundSort, setTurnaroundSort] = useState<'semester' | 'slowest' | 'fastest' | 'recent'>('semester');
+  const [expandedExamId, setExpandedExamId] = useState<string | null>(null);
+  const [resultDateDrafts, setResultDateDrafts] = useState<Record<string, string>>({});
+  const [savingExamId, setSavingExamId] = useState<string | null>(null);
+  const [syncingResults, setSyncingResults] = useState(false);
+  const [previewDoc, setPreviewDoc] = useState<{
+    url: string;
+    mimeType: string;
+    fileName: string;
+  } | null>(null);
+
+  // Timetable upload & revision staging state
+  const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const reviseInputRef = useRef<HTMLInputElement | null>(null);
+  const [revisingTargetExam, setRevisingTargetExam] = useState<ExamScheduleRecord | null>(null);
+  const [parsing, setParsing] = useState(false);
+  const [parseError, setParseError] = useState('');
+  const [parserMeta, setParserMeta] = useState<{
+    fileName: string;
+    parserUsed: string;
+    pageCount: number;
+  } | null>(null);
+  const [sourceFileArchive, setSourceFileArchive] = useState<{
+    fileName: string;
+    mimeType: string;
+    dataBase64: string;
+  } | null>(null);
+  const [staging, setStaging] = useState<StagingCandidate[]>([]);
+  const [savingStaged, setSavingStaged] = useState(false);
+
+  // Manual entry drawer state
+  const [showManualForm, setShowManualForm] = useState(false);
+  const [manualForm, setManualForm] = useState({
+    course: 'B.A. LL.B. (5-Year)',
+    batch: defaultBatchForCourse('B.A. LL.B. (5-Year)'),
+    semester: 7,
+    academicYear: '',
+    examSession: '',
+    examTime: '',
+    firstExamDate: '',
+    lastExamDate: '',
+    resultDeclarationDate: '',
+    notes: '',
+  });
+  const [savingManual, setSavingManual] = useState(false);
+
+  // Compute live results coverage per (course|batch|semester)
+  const resultCoverageMap = useMemo(() => {
+    const batchTotals = new Map<string, Set<string>>();
+    const stuById = new Map<string, { course: string; batch: string; id: string }>();
+    const stuByReg = new Map<string, { course: string; batch: string; id: string }>();
+
+    for (const s of activeStudents) {
+      if (!s.course || !s.batch) continue;
+      const key = `${s.course}|${s.batch}`;
+      let set = batchTotals.get(key);
+      if (!set) {
+        set = new Set<string>();
+        batchTotals.set(key, set);
+      }
+      set.add(s.id);
+      const info = { course: s.course, batch: s.batch, id: s.id };
+      stuById.set(s.id, info);
+      stuByReg.set(s.regNo, info);
+    }
+
+    const semFetched = new Map<string, Set<string>>();
+    for (const r of results) {
+      const stu = stuById.get(r.studentId) || stuByReg.get(r.regNo);
+      if (!stu) continue;
+      const k = `${stu.course}|${stu.batch}|${r.semester}`;
+      let set = semFetched.get(k);
+      if (!set) {
+        set = new Set<string>();
+        semFetched.set(k, set);
+      }
+      set.add(stu.id);
+    }
+
+    return {
+      getCoverage: (course: string, batch: string, semester: number) => {
+        const total = batchTotals.get(`${course}|${batch}`)?.size || 0;
+        const fetched = semFetched.get(`${course}|${batch}|${semester}`)?.size || 0;
+        return { fetched, total };
+      },
+    };
+  }, [activeStudents, results]);
+
+  // Index existing schedules by (course|batch|semester) for live revision matching
+  const existingByTuple = useMemo(() => {
+    const map = new Map<string, ExamScheduleRecord>();
+    for (const e of examSchedules) {
+      const key = `${e.course}|${e.batch}|${e.semester}`;
+      if (!map.has(key)) map.set(key, e);
+    }
+    return map;
+  }, [examSchedules]);
+
+  const existingBatchesByCourse = useMemo(() => {
+    const map: Record<string, string[]> = {
+      'B.A. LL.B. (5-Year)': [],
+      'LL.B. (3-Year)': [],
+    };
+    const seen = {
+      'B.A. LL.B. (5-Year)': new Set<string>(),
+      'LL.B. (3-Year)': new Set<string>(),
+    };
+    for (const s of activeStudents) {
+      if (s.course in seen && s.batch) seen[s.course as keyof typeof seen].add(s.batch);
+    }
+    for (const e of examSchedules) {
+      if (e.course in seen && e.batch) seen[e.course as keyof typeof seen].add(e.batch);
+    }
+    map['B.A. LL.B. (5-Year)'] = generateBatchOptionsForCourse(
+      'B.A. LL.B. (5-Year)',
+      Array.from(seen['B.A. LL.B. (5-Year)']),
+    );
+    map['LL.B. (3-Year)'] = generateBatchOptionsForCourse(
+      'LL.B. (3-Year)',
+      Array.from(seen['LL.B. (3-Year)']),
+    );
+    return map;
+  }, [activeStudents, examSchedules]);
+
+  const filterBatchOptions = useMemo(() => {
+    if (courseFilter !== 'ALL') {
+      return existingBatchesByCourse[courseFilter] || [];
+    }
+    return Array.from(
+      new Set([
+        ...examSchedules.map((e) => e.batch),
+        ...activeStudents.map((s) => s.batch),
+      ]),
+    )
+      .filter(Boolean)
+      .sort((a, b) => b.localeCompare(a));
+  }, [courseFilter, existingBatchesByCourse, examSchedules, activeStudents]);
+
+  const filteredExams = useMemo(() => {
+    return examSchedules.filter((e) => {
+      if (courseFilter !== 'ALL' && e.course !== courseFilter) return false;
+      if (batchFilter !== 'ALL' && e.batch !== batchFilter) return false;
+      if (statusFilter !== 'ALL' && e.status !== statusFilter) return false;
+      return true;
+    });
+  }, [examSchedules, courseFilter, batchFilter, statusFilter]);
+
+  const kpis = useMemo(() => {
+    const declared = examSchedules.filter(
+      (e) => e.status === 'Results Declared' && e.daysToResult !== null,
+    );
+    const awaiting = examSchedules.filter((e) => e.status === 'Completed');
+    const scheduled = examSchedules.filter((e) => e.status === 'Scheduled');
+    const avgDays =
+      declared.length > 0
+        ? Math.round(
+            declared.reduce((sum, e) => sum + (e.daysToResult ?? 0), 0) / declared.length,
+          )
+        : null;
+    const minDays =
+      declared.length > 0 ? Math.min(...declared.map((e) => e.daysToResult ?? 0)) : null;
+    const maxDays =
+      declared.length > 0 ? Math.max(...declared.map((e) => e.daysToResult ?? 0)) : null;
+    const revisedTotal = examSchedules.filter((e) => (e.revisionNumber || 1) > 1).length;
+    return {
+      total: examSchedules.length,
+      declaredCount: declared.length,
+      awaitingCount: awaiting.length,
+      scheduledCount: scheduled.length,
+      revisedTotal,
+      avgDays,
+      minDays,
+      maxDays,
+    };
+  }, [examSchedules]);
+
+  // Semester-wise turnaround aggregations (answers: "which semester took how many days to publish results")
+  const semesterTurnaroundSummary = useMemo(() => {
+    const scoped = examSchedules.filter((e) => {
+      if (courseFilter !== 'ALL' && e.course !== courseFilter) return false;
+      if (batchFilter !== 'ALL' && e.batch !== batchFilter) return false;
+      return true;
+    });
+
+    const bySem = new Map<
+      number,
+      {
+        semester: number;
+        totalCycles: number;
+        declaredCycles: number;
+        daysList: number[];
+        waitingList: number[];
+      }
+    >();
+
+    for (const e of scoped) {
+      const cur = bySem.get(e.semester) || {
+        semester: e.semester,
+        totalCycles: 0,
+        declaredCycles: 0,
+        daysList: [],
+        waitingList: [],
+      };
+      cur.totalCycles++;
+      if (e.daysToResult !== null) {
+        cur.declaredCycles++;
+        cur.daysList.push(e.daysToResult);
+      } else {
+        const elapsed = diffDaysFromToday(e.lastExamDate);
+        if (elapsed !== null && elapsed >= 0) cur.waitingList.push(elapsed);
+      }
+      bySem.set(e.semester, cur);
+    }
+
+    const semCards = Array.from(bySem.values())
+      .sort((a, b) => a.semester - b.semester)
+      .map((s) => ({
+        semester: s.semester,
+        totalCycles: s.totalCycles,
+        declaredCycles: s.declaredCycles,
+        avgDays:
+          s.daysList.length > 0
+            ? Math.round(s.daysList.reduce((sum, d) => sum + d, 0) / s.daysList.length)
+            : null,
+        minDays: s.daysList.length > 0 ? Math.min(...s.daysList) : null,
+        maxDays: s.daysList.length > 0 ? Math.max(...s.daysList) : null,
+        maxWaiting: s.waitingList.length > 0 ? Math.max(...s.waitingList) : null,
+      }));
+
+    const rows = [...scoped].sort((a, b) => {
+      if (turnaroundSort === 'slowest') {
+        const ad = a.daysToResult ?? -1;
+        const bd = b.daysToResult ?? -1;
+        return bd - ad || a.semester - b.semester;
+      }
+      if (turnaroundSort === 'fastest') {
+        const ad = a.daysToResult ?? 99999;
+        const bd = b.daysToResult ?? 99999;
+        return ad - bd || a.semester - b.semester;
+      }
+      if (turnaroundSort === 'recent') {
+        return b.lastExamDate.localeCompare(a.lastExamDate);
+      }
+      return a.semester - b.semester || b.lastExamDate.localeCompare(a.lastExamDate);
+    });
+
+    const maxBarDays = Math.max(
+      30,
+      ...rows.map((e) => {
+        if (e.daysToResult !== null) return e.daysToResult;
+        const elapsed = diffDaysFromToday(e.lastExamDate);
+        return elapsed !== null && elapsed > 0 ? elapsed : 0;
+      }),
+    );
+
+    return { semCards, rows, maxBarDays };
+  }, [batchFilter, courseFilter, examSchedules, turnaroundSort]);
+
+  const hydrateStagingFromCandidates = (
+    candidates: ParsedTimetableCandidate[],
+    fileName: string,
+    parserUsed: string,
+    pageCount: number,
+    explicitTarget?: ExamScheduleRecord | null,
+  ) => {
+    setParserMeta({ fileName, parserUsed, pageCount });
+    setStaging(
+      candidates.map((c, idx) => {
+        const useTarget = explicitTarget && candidates.length === 1 ? explicitTarget : null;
+        const effectiveCourse = useTarget?.course || c.course;
+        const effectiveBatch = useTarget?.batch || c.batch;
+        const effectiveSem = useTarget?.semester ?? c.semester ?? '';
+
+        const tupleMatch =
+          !useTarget && effectiveCourse && effectiveBatch && typeof effectiveSem === 'number'
+            ? existingByTuple.get(`${effectiveCourse}|${effectiveBatch}|${effectiveSem}`)
+            : undefined;
+
+        const matchedExistingId = useTarget?.id || c.existingExamId || tupleMatch?.id;
+        const matchedExistingRev =
+          useTarget?.revisionNumber || c.existingRevisionNumber || tupleMatch?.revisionNumber;
+        const matchedExistingLast =
+          useTarget?.lastExamDate || c.existingLastExamDate || tupleMatch?.lastExamDate;
+
+        return {
+          key: `cand-${c.pageNumber}-${idx}-${Date.now()}`,
+          selected: true,
+          pageNumber: c.pageNumber,
+          title: c.title,
+          course: effectiveCourse,
+          batch: effectiveBatch,
+          semester: effectiveSem,
+          academicYear: c.academicYear || useTarget?.academicYear || '',
+          examSession: c.examSession || useTarget?.examSession || '',
+          examTime: c.examTime || useTarget?.examTime || '',
+          regulationWef: c.regulationWef || useTarget?.regulationWef || '',
+          timetableDate: c.timetableDate,
+          firstExamDate: c.firstExamDate,
+          lastExamDate: c.lastExamDate,
+          resultDeclarationDate: useTarget?.resultDeclarationDate || '',
+          notes: useTarget?.notes || '',
+          papers: c.papers,
+          matchedStudentCount: c.matchedStudentCount,
+          needsReview: c.needsReview,
+          warnings: c.warnings,
+          existingExamId: matchedExistingId,
+          existingRevisionNumber: matchedExistingRev,
+          existingLastExamDate: matchedExistingLast,
+          replaceExisting: Boolean(matchedExistingId),
+          revisionNote: matchedExistingId ? 'Revised timetable published by university' : '',
+        };
+      }),
+    );
+  };
+
+  const runTimetableParse = async (
+    fileName: string,
+    mimeType: string,
+    dataBase64: string,
+    targetExam?: ExamScheduleRecord | null,
+  ) => {
+    setParsing(true);
+    setParseError('');
+    try {
+      const resp = await parseExamTimetable({ fileName, mimeType, dataBase64 });
+      setSourceFileArchive({ fileName, mimeType, dataBase64 });
+      hydrateStagingFromCandidates(
+        resp.candidates || [],
+        resp.sourceFileName || fileName,
+        resp.parserUsed || 'local-pdf',
+        resp.pageCount || 1,
+        targetExam,
+      );
+      setActiveTab('upload');
+      const revMatches = (resp.candidates || []).filter((c) => Boolean(c.existingExamId)).length;
+      showToast(
+        targetExam
+          ? `Loaded revised timetable for ${targetExam.batch} Sem ${ROMAN_SEM[targetExam.semester] || targetExam.semester}. Review and save to update to Rev ${(targetExam.revisionNumber || 1) + 1}.`
+          : revMatches > 0
+            ? `Detected ${resp.candidates.length} schedule(s) (${revMatches} match existing timetables and will update in place).`
+            : `Detected ${resp.candidates.length} examination schedule${
+                resp.candidates.length === 1 ? '' : 's'
+              } offline. Review before saving.`,
+      );
+    } catch (err) {
+      setParseError(err instanceof Error ? err.message : 'Unable to parse timetable file.');
+    } finally {
+      setParsing(false);
+    }
+  };
+
+  const handleFileChange = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    e.target.value = '';
+    if (!file) return;
+    if (file.size > 12 * 1024 * 1024) {
+      setParseError('Timetable file exceeds the 12 MB limit.');
+      return;
+    }
+    setRevisingTargetExam(null);
+    const buf = await file.arrayBuffer();
+    const b64 = arrayBufferToBase64(buf);
+    await runTimetableParse(file.name, file.type || 'application/pdf', b64, null);
+  };
+
+  const handleReviseFileChange = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    e.target.value = '';
+    const target = revisingTargetExam;
+    if (!file || !target) return;
+    if (file.size > 12 * 1024 * 1024) {
+      showToast('Revised timetable file exceeds the 12 MB limit.');
+      return;
+    }
+    const buf = await file.arrayBuffer();
+    const b64 = arrayBufferToBase64(buf);
+    await runTimetableParse(file.name, file.type || 'application/pdf', b64, target);
+  };
+
+  const triggerReviseUpload = (exam: ExamScheduleRecord) => {
+    setRevisingTargetExam(exam);
+    reviseInputRef.current?.click();
+  };
+
+  const handleLoadSampleTimetable = async () => {
+    setParsing(true);
+    setParseError('');
+    setRevisingTargetExam(null);
+    try {
+      const res = await fetch(SAMPLE_TIMETABLE_URL);
+      if (!res.ok) throw new Error('Sample AKNU timetable PDF could not be loaded.');
+      const buf = await res.arrayBuffer();
+      const b64 = arrayBufferToBase64(buf);
+      await runTimetableParse(
+        'Revised_LAW_VII_IX_SEM_TT_2026.pdf',
+        'application/pdf',
+        b64,
+        null,
+      );
+    } catch (err) {
+      setParseError(err instanceof Error ? err.message : 'Failed to load sample timetable.');
+      setParsing(false);
+    }
+  };
+
+  const updateStagingItem = (key: string, patch: Partial<StagingCandidate>) => {
+    setStaging((prev) =>
+      prev.map((item) => {
+        if (item.key !== key) return item;
+        const next: StagingCandidate = { ...item, ...patch };
+        if (patch.course !== undefined && patch.course !== item.course) {
+          if (next.batch && next.course && !isBatchValidForCourse(next.batch, next.course)) {
+            next.batch = '';
+          }
+          const maxSem = next.course ? totalSemestersForCourse(next.course) : 10;
+          if (typeof next.semester === 'number' && next.semester > maxSem) {
+            next.semester = '';
+          }
+        }
+        // Recalculate matched students and matching existing schedule when tuple changes
+        if (
+          patch.course !== undefined ||
+          patch.batch !== undefined ||
+          patch.semester !== undefined
+        ) {
+          if (next.course && next.batch) {
+            next.matchedStudentCount = activeStudents.filter(
+              (s) => s.course === next.course && s.batch === next.batch,
+            ).length;
+          } else {
+            next.matchedStudentCount = 0;
+          }
+
+          if (next.course && next.batch && typeof next.semester === 'number') {
+            const match = existingByTuple.get(`${next.course}|${next.batch}|${next.semester}`);
+            next.existingExamId = match?.id;
+            next.existingRevisionNumber = match?.revisionNumber;
+            next.existingLastExamDate = match?.lastExamDate;
+            next.replaceExisting = Boolean(match);
+          } else {
+            next.existingExamId = undefined;
+            next.existingRevisionNumber = undefined;
+            next.existingLastExamDate = undefined;
+            next.replaceExisting = false;
+          }
+        }
+        return next;
+      }),
+    );
+  };
+
+  const updateStagingPaper = (
+    key: string,
+    paperIdx: number,
+    patch: Partial<ExamPaperSlot>,
+  ) => {
+    setStaging((prev) =>
+      prev.map((item) => {
+        if (item.key !== key) return item;
+        const nextPapers = item.papers.map((p, i) => (i === paperIdx ? { ...p, ...patch } : p));
+        const dates = nextPapers
+          .map((p) => p.examDate)
+          .filter((d) => /^\d{4}-\d{2}-\d{2}$/.test(d))
+          .sort();
+        return {
+          ...item,
+          papers: nextPapers,
+          firstExamDate: dates[0] || item.firstExamDate,
+          lastExamDate: dates[dates.length - 1] || item.lastExamDate,
+        };
+      }),
+    );
+  };
+
+  const addStagingPaper = (key: string) => {
+    setStaging((prev) =>
+      prev.map((item) => {
+        if (item.key !== key) return item;
+        return {
+          ...item,
+          papers: [
+            ...item.papers,
+            {
+              sNo: String(item.papers.length + 1),
+              examDate: item.lastExamDate || '',
+              day: '',
+              paperCode: '',
+              subject: '',
+              maxMarks: 75,
+            },
+          ],
+        };
+      }),
+    );
+  };
+
+  const removeStagingPaper = (key: string, paperIdx: number) => {
+    setStaging((prev) =>
+      prev.map((item) => {
+        if (item.key !== key) return item;
+        const nextPapers = item.papers.filter((_, i) => i !== paperIdx);
+        const dates = nextPapers
+          .map((p) => p.examDate)
+          .filter((d) => /^\d{4}-\d{2}-\d{2}$/.test(d))
+          .sort();
+        return {
+          ...item,
+          papers: nextPapers,
+          firstExamDate: dates[0] || item.firstExamDate,
+          lastExamDate: dates[dates.length - 1] || item.lastExamDate,
+        };
+      }),
+    );
+  };
+
+  const handleSaveStaged = async () => {
+    const selected = staging.filter((s) => s.selected);
+    if (selected.length === 0) {
+      setParseError('Select at least one examination schedule to save.');
+      return;
+    }
+
+    for (const s of selected) {
+      if (!s.course) {
+        setParseError(`Page ${s.pageNumber}: Please select the Course before saving.`);
+        return;
+      }
+      if (!s.batch || !isBatchValidForCourse(s.batch, s.course)) {
+        setParseError(
+          `Page ${s.pageNumber}: Select a valid ${s.course} batch year before saving.`,
+        );
+        return;
+      }
+      if (!s.semester || typeof s.semester !== 'number') {
+        setParseError(`Page ${s.pageNumber}: Please select the Semester before saving.`);
+        return;
+      }
+      if (!/^\d{4}-\d{2}-\d{2}$/.test(s.lastExamDate)) {
+        setParseError(
+          `Page ${s.pageNumber}: Enter a valid Last Examination Date before saving.`,
+        );
+        return;
+      }
+      if (s.resultDeclarationDate) {
+        const diff = computeDaysBetween(s.lastExamDate, s.resultDeclarationDate);
+        if (diff !== null && diff < 0) {
+          setParseError(
+            `Page ${s.pageNumber}: Result Declaration Date cannot precede Last Exam Date.`,
+          );
+          return;
+        }
+      }
+    }
+
+    setSavingStaged(true);
+    setParseError('');
+    try {
+      await saveExamSchedules({
+        schedules: selected.map((s) => ({
+          existingExamId: s.replaceExisting ? s.existingExamId : undefined,
+          replaceExisting: s.replaceExisting,
+          revisionNote: s.replaceExisting ? s.revisionNote : undefined,
+          title:
+            s.title ||
+            `${s.course} · Sem ${ROMAN_SEM[Number(s.semester)] || s.semester}${
+              s.examSession ? ` · ${s.examSession}` : ''
+            }`,
+          course: s.course,
+          batch: s.batch,
+          semester: Number(s.semester),
+          academicYear: s.academicYear,
+          examSession: s.examSession,
+          examTime: s.examTime,
+          regulationWef: s.regulationWef,
+          timetableDate: s.timetableDate,
+          firstExamDate: s.firstExamDate,
+          lastExamDate: s.lastExamDate,
+          resultDeclarationDate: s.resultDeclarationDate,
+          papers: s.papers,
+          notes: s.notes,
+        })),
+        sourceFile: sourceFileArchive,
+      });
+      setStaging([]);
+      setParserMeta(null);
+      setSourceFileArchive(null);
+      setRevisingTargetExam(null);
+      setActiveTab('tracker');
+    } catch (err) {
+      setParseError(err instanceof Error ? err.message : 'Failed to save examination schedules.');
+    } finally {
+      setSavingStaged(false);
+    }
+  };
+
+  const handleSaveManual = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!manualForm.lastExamDate) {
+      showToast('Enter the Last Examination Date.');
+      return;
+    }
+    setSavingManual(true);
+    try {
+      await saveExamSchedules({
+        schedules: [
+          {
+            title: `${manualForm.course} · Sem ${ROMAN_SEM[manualForm.semester] || manualForm.semester}${
+              manualForm.examSession ? ` · ${manualForm.examSession}` : ''
+            }`,
+            course: manualForm.course,
+            batch: manualForm.batch,
+            semester: manualForm.semester,
+            academicYear: manualForm.academicYear,
+            examSession: manualForm.examSession,
+            examTime: manualForm.examTime,
+            firstExamDate: manualForm.firstExamDate,
+            lastExamDate: manualForm.lastExamDate,
+            resultDeclarationDate: manualForm.resultDeclarationDate,
+            notes: manualForm.notes,
+            papers: [],
+          },
+        ],
+      });
+      setShowManualForm(false);
+      setManualForm((prev) => ({
+        ...prev,
+        examSession: '',
+        firstExamDate: '',
+        lastExamDate: '',
+        resultDeclarationDate: '',
+        notes: '',
+      }));
+      setActiveTab('tracker');
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : 'Could not save examination record.');
+    } finally {
+      setSavingManual(false);
+    }
+  };
+
+  const handleSaveResultDate = async (exam: ExamScheduleRecord) => {
+    const draft =
+      resultDateDrafts[exam.id] !== undefined
+        ? resultDateDrafts[exam.id]
+        : exam.resultDeclarationDate;
+    if (draft && computeDaysBetween(exam.lastExamDate, draft)! < 0) {
+      showToast('Result Declaration Date cannot be earlier than Last Exam Date.');
+      return;
+    }
+    setSavingExamId(exam.id);
+    try {
+      await updateExamSchedule(exam.id, { resultDeclarationDate: draft });
+      setResultDateDrafts((prev) => {
+        const next = { ...prev };
+        delete next[exam.id];
+        return next;
+      });
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : 'Failed to update result date.');
+    } finally {
+      setSavingExamId(null);
+    }
+  };
+
+  const handleSyncFromResults = async () => {
+    setSyncingResults(true);
+    try {
+      await syncExamsFromStoredResults();
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : 'Could not sync with stored results.');
+    } finally {
+      setSyncingResults(false);
+    }
+  };
+
+  const handleViewTimetableFile = async (examId: string) => {
+    try {
+      const { blob, mimeType, fileName } = await fetchExamTimetableFile(examId);
+      const url = URL.createObjectURL(blob);
+      setPreviewDoc({ url, mimeType, fileName });
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : 'Unable to open timetable file.');
+    }
+  };
+
+  const closePreviewDoc = () => {
+    if (previewDoc?.url) URL.revokeObjectURL(previewDoc.url);
+    setPreviewDoc(null);
+  };
+
+  const manualCourseBatches = existingBatchesByCourse[manualForm.course] || [];
+  const manualMaxSem = totalSemestersForCourse(manualForm.course);
+
+  return (
+    <div className="space-y-6">
+      {/* Hidden input used by per-row "Revise" button */}
+      <input
+        ref={reviseInputRef}
+        type="file"
+        accept=".pdf,.png,.jpg,.jpeg,.webp,.xlsx,.xls,.csv,.txt"
+        onChange={handleReviseFileChange}
+        className="hidden"
+      />
+
+      {/* Page Header */}
+      <div className="flex flex-col lg:flex-row lg:items-end justify-between gap-4">
+        <div>
+          <h1 className="text-2xl font-bold text-[#14171c] tracking-tight">
+            Examination Management & Result Timeline
+          </h1>
+          <p className="text-sm text-[#576071] mt-1">
+            Upload or revise timetables in place, auto-recognize fetched semester results, and compare turnaround days across every semester.
+          </p>
+        </div>
+        <div className="flex flex-wrap items-center gap-2">
+          <div className="inline-flex rounded-lg border border-[#d6dce6] bg-white p-0.5">
+            <button
+              type="button"
+              onClick={() => setActiveTab('tracker')}
+              className={`px-3 py-1.5 text-xs font-semibold rounded-md transition-colors cursor-pointer ${
+                activeTab === 'tracker'
+                  ? 'bg-[#00446a] text-white'
+                  : 'text-[#576071] hover:text-[#14171c]'
+              }`}
+            >
+              Exam Tracker ({examSchedules.length})
+            </button>
+            <button
+              type="button"
+              onClick={() => setActiveTab('turnaround')}
+              className={`px-3 py-1.5 text-xs font-semibold rounded-md transition-colors cursor-pointer ${
+                activeTab === 'turnaround'
+                  ? 'bg-[#00446a] text-white'
+                  : 'text-[#576071] hover:text-[#14171c]'
+              }`}
+            >
+              Semester Turnaround
+            </button>
+            {canManage && (
+              <button
+                type="button"
+                onClick={() => setActiveTab('upload')}
+                className={`px-3 py-1.5 text-xs font-semibold rounded-md transition-colors cursor-pointer ${
+                  activeTab === 'upload'
+                    ? 'bg-[#00446a] text-white'
+                    : 'text-[#576071] hover:text-[#14171c]'
+                }`}
+              >
+                Upload / Revise
+              </button>
+            )}
+          </div>
+          {canManage && (
+            <button
+              type="button"
+              onClick={() => setShowManualForm((v) => !v)}
+              className="px-3.5 py-2 rounded-lg border border-[#d6dce6] bg-white text-xs font-semibold text-[#14171c] hover:bg-[#f4f6f9] flex items-center gap-1.5 cursor-pointer"
+            >
+              <span className="material-symbols-outlined text-[17px]">add</span>
+              Manual Entry
+            </button>
+          )}
+        </div>
+      </div>
+
+      {/* KPI Strip */}
+      <div className="grid grid-cols-2 lg:grid-cols-4 gap-4">
+        <div className="bg-white border border-[#e3e7ee] rounded-xl p-4">
+          <p className="text-[11px] font-semibold uppercase tracking-wider text-[#576071]">
+            Recorded Examinations
+          </p>
+          <p className="text-2xl font-bold text-[#14171c] tabular-nums mt-1">{kpis.total}</p>
+          <p className="text-xs text-[#647084] mt-1 tabular-nums">
+            {kpis.scheduledCount} upcoming · {kpis.revisedTotal} revised
+          </p>
+        </div>
+
+        <div className="bg-white border border-[#e3e7ee] rounded-xl p-4">
+          <p className="text-[11px] font-semibold uppercase tracking-wider text-[#576071]">
+            Results Declared
+          </p>
+          <p className="text-2xl font-bold text-[#0f6d40] tabular-nums mt-1">
+            {kpis.declaredCount}
+          </p>
+          <p className="text-xs text-[#647084] mt-1">
+            Auto-linked on fetch or entered manually
+          </p>
+        </div>
+
+        <div className="bg-white border border-[#e3e7ee] rounded-xl p-4">
+          <p className="text-[11px] font-semibold uppercase tracking-wider text-[#576071]">
+            Avg. Days to Publish
+          </p>
+          <p className="text-2xl font-bold text-[#00446a] tabular-nums mt-1">
+            {kpis.avgDays !== null ? `${kpis.avgDays} days` : '—'}
+          </p>
+          <p className="text-xs text-[#647084] mt-1 tabular-nums">
+            {kpis.minDays !== null && kpis.maxDays !== null
+              ? `Range: ${kpis.minDays}–${kpis.maxDays} days`
+              : 'Fetch results or enter date to calculate'}
+          </p>
+        </div>
+
+        <div className="bg-white border border-[#e3e7ee] rounded-xl p-4">
+          <p className="text-[11px] font-semibold uppercase tracking-wider text-[#576071]">
+            Awaiting Results
+          </p>
+          <p className="text-2xl font-bold text-[#b45309] tabular-nums mt-1">
+            {kpis.awaitingCount}
+          </p>
+          <p className="text-xs text-[#647084] mt-1">
+            Exams finished, watching for results
+          </p>
+        </div>
+      </div>
+
+      {/* Collapsible Manual Entry Form */}
+      {showManualForm && canManage && (
+        <form
+          onSubmit={handleSaveManual}
+          className="bg-white border border-[#d6dce6] rounded-xl p-5 space-y-4"
+        >
+          <div className="flex items-center justify-between">
+            <div>
+              <h2 className="text-sm font-bold text-[#14171c]">Add Examination Schedule Manually</h2>
+              <p className="text-xs text-[#576071]">
+                Record past or upcoming examination cycles directly. If a schedule for the same Course, Batch, and Semester already exists, it will be updated as the next revision.
+              </p>
+            </div>
+            <button
+              type="button"
+              onClick={() => setShowManualForm(false)}
+              className="text-xs text-[#576071] hover:text-[#14171c] font-semibold cursor-pointer"
+            >
+              Close
+            </button>
+          </div>
+
+          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3">
+            <div>
+              <label className="block text-[11px] font-semibold text-[#576071] mb-1">Course *</label>
+              <select
+                value={manualForm.course}
+                onChange={(e) => {
+                  const nextCourse = e.target.value;
+                  const nextOpts = existingBatchesByCourse[nextCourse] || [];
+                  const nextMaxSem = totalSemestersForCourse(nextCourse);
+                  setManualForm((prev) => ({
+                    ...prev,
+                    course: nextCourse,
+                    batch: nextOpts[0] || defaultBatchForCourse(nextCourse),
+                    semester: Math.min(prev.semester, nextMaxSem),
+                  }));
+                }}
+                className="w-full px-3 py-2 text-xs rounded-lg border border-[#d6dce6] bg-white"
+              >
+                <option value="B.A. LL.B. (5-Year)">B.A. LL.B. (5-Year)</option>
+                <option value="LL.B. (3-Year)">LL.B. (3-Year)</option>
+              </select>
+            </div>
+
+            <div>
+              <label className="block text-[11px] font-semibold text-[#576071] mb-1">
+                Appearing Batch *
+              </label>
+              <select
+                value={manualForm.batch}
+                onChange={(e) => setManualForm((p) => ({ ...p, batch: e.target.value }))}
+                className="w-full px-3 py-2 text-xs rounded-lg border border-[#d6dce6] bg-white"
+              >
+                {manualCourseBatches.map((b) => (
+                  <option key={b} value={b}>
+                    {b}
+                  </option>
+                ))}
+              </select>
+            </div>
+
+            <div>
+              <label className="block text-[11px] font-semibold text-[#576071] mb-1">
+                Semester *
+              </label>
+              <select
+                value={manualForm.semester}
+                onChange={(e) => setManualForm((p) => ({ ...p, semester: Number(e.target.value) }))}
+                className="w-full px-3 py-2 text-xs rounded-lg border border-[#d6dce6] bg-white"
+              >
+                {Array.from({ length: manualMaxSem }, (_, i) => i + 1).map((sem) => (
+                  <option key={sem} value={sem}>
+                    Semester {ROMAN_SEM[sem]} ({sem})
+                  </option>
+                ))}
+              </select>
+            </div>
+
+            <div>
+              <label className="block text-[11px] font-semibold text-[#576071] mb-1">
+                Exam Session
+              </label>
+              <input
+                type="text"
+                value={manualForm.examSession}
+                onChange={(e) => setManualForm((p) => ({ ...p, examSession: e.target.value }))}
+                placeholder="e.g. November 2026"
+                className="w-full px-3 py-2 text-xs rounded-lg border border-[#d6dce6]"
+              />
+            </div>
+
+            <div>
+              <label className="block text-[11px] font-semibold text-[#576071] mb-1">
+                First Exam Date
+              </label>
+              <input
+                type="date"
+                value={manualForm.firstExamDate}
+                onChange={(e) => setManualForm((p) => ({ ...p, firstExamDate: e.target.value }))}
+                className="w-full px-3 py-2 text-xs rounded-lg border border-[#d6dce6]"
+              />
+            </div>
+
+            <div>
+              <label className="block text-[11px] font-semibold text-[#576071] mb-1">
+                Last Exam Date *
+              </label>
+              <input
+                type="date"
+                required
+                value={manualForm.lastExamDate}
+                onChange={(e) => setManualForm((p) => ({ ...p, lastExamDate: e.target.value }))}
+                className="w-full px-3 py-2 text-xs rounded-lg border border-[#d6dce6]"
+              />
+            </div>
+
+            <div>
+              <label className="block text-[11px] font-semibold text-[#576071] mb-1">
+                Result Declaration Date
+              </label>
+              <input
+                type="date"
+                value={manualForm.resultDeclarationDate}
+                onChange={(e) =>
+                  setManualForm((p) => ({ ...p, resultDeclarationDate: e.target.value }))
+                }
+                className="w-full px-3 py-2 text-xs rounded-lg border border-[#d6dce6]"
+              />
+            </div>
+
+            <div>
+              <label className="block text-[11px] font-semibold text-[#576071] mb-1">Notes</label>
+              <input
+                type="text"
+                value={manualForm.notes}
+                onChange={(e) => setManualForm((p) => ({ ...p, notes: e.target.value }))}
+                placeholder="Optional remarks"
+                className="w-full px-3 py-2 text-xs rounded-lg border border-[#d6dce6]"
+              />
+            </div>
+          </div>
+
+          <div className="flex justify-end gap-2">
+            <button
+              type="button"
+              onClick={() => setShowManualForm(false)}
+              className="px-3.5 py-2 text-xs font-semibold text-[#576071] hover:text-[#14171c] cursor-pointer"
+            >
+              Cancel
+            </button>
+            <button
+              type="submit"
+              disabled={savingManual}
+              className="px-4 py-2 rounded-lg bg-[#00446a] text-white text-xs font-semibold hover:bg-[#003654] disabled:opacity-50 cursor-pointer"
+            >
+              {savingManual ? 'Saving…' : 'Save Examination Record'}
+            </button>
+          </div>
+        </form>
+      )}
+
+      {/* TAB 1: UPLOAD & REVISE TIMETABLE */}
+      {activeTab === 'upload' && canManage && (
+        <div className="space-y-5">
+          <div className="bg-white border border-[#e3e7ee] rounded-xl p-6">
+            <div className="flex flex-col md:flex-row md:items-center justify-between gap-4">
+              <div>
+                <h2 className="text-base font-bold text-[#14171c]">
+                  Upload New or Revised University Timetable (100% Offline)
+                </h2>
+                <p className="text-xs text-[#576071] mt-1 max-w-2xl">
+                  Reads digital PDFs, scanned images (local OCR), Excel, and CSV sheets completely offline.
+                  If the university publishes a revised timetable, just upload the new file here—the system automatically matches the existing schedule and updates it in place as the next revision without deleting history.
+                </p>
+              </div>
+              <div className="flex flex-wrap items-center gap-2 shrink-0">
+                <input
+                  ref={fileInputRef}
+                  type="file"
+                  accept=".pdf,.png,.jpg,.jpeg,.webp,.xlsx,.xls,.csv,.txt"
+                  onChange={handleFileChange}
+                  className="hidden"
+                />
+                <button
+                  type="button"
+                  disabled={parsing}
+                  onClick={() => fileInputRef.current?.click()}
+                  className="px-4 py-2.5 rounded-lg bg-[#00446a] text-white text-xs font-semibold hover:bg-[#003654] disabled:opacity-50 flex items-center gap-1.5 cursor-pointer"
+                >
+                  <span className="material-symbols-outlined text-[18px]">upload_file</span>
+                  {parsing ? 'Analyzing Offline…' : 'Choose Timetable File'}
+                </button>
+                <button
+                  type="button"
+                  disabled={parsing}
+                  onClick={handleLoadSampleTimetable}
+                  className="px-3.5 py-2.5 rounded-lg border border-[#d6dce6] bg-[#f8fafc] text-xs font-semibold text-[#14171c] hover:bg-[#eef2f7] disabled:opacity-50 cursor-pointer"
+                >
+                  Test with AKNU Sample PDF
+                </button>
+              </div>
+            </div>
+
+            {parseError && (
+              <div className="mt-4 p-3 rounded-lg bg-[#fef2f2] border border-[#fecaca] text-xs text-[#991b1b]">
+                {parseError}
+              </div>
+            )}
+          </div>
+
+          {/* Staging Review & Correction Editor */}
+          {staging.length > 0 && (
+            <div className="space-y-4">
+              <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 bg-[#f4f7fa] border border-[#d6dce6] rounded-xl px-4 py-3">
+                <div className="text-xs text-[#14171c]">
+                  <span className="font-bold">Review Detected Schedules:</span>{' '}
+                  {parserMeta?.fileName} ({parserMeta?.pageCount} page
+                  {parserMeta?.pageCount === 1 ? '' : 's'}, parsed via{' '}
+                  <span className="font-semibold">{parserMeta?.parserUsed}</span>). Verify batch,
+                  semester, and last exam date before saving.
+                </div>
+                <div className="flex items-center gap-2">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setStaging([]);
+                      setParserMeta(null);
+                      setSourceFileArchive(null);
+                      setRevisingTargetExam(null);
+                    }}
+                    className="px-3 py-1.5 text-xs font-semibold text-[#576071] hover:text-[#14171c] cursor-pointer"
+                  >
+                    Discard
+                  </button>
+                  <button
+                    type="button"
+                    disabled={savingStaged}
+                    onClick={handleSaveStaged}
+                    className="px-4 py-2 rounded-lg bg-[#0f6d40] text-white text-xs font-semibold hover:bg-[#0b5632] disabled:opacity-50 flex items-center gap-1.5 cursor-pointer"
+                  >
+                    <span className="material-symbols-outlined text-[16px]">check_circle</span>
+                    {savingStaged
+                      ? 'Saving…'
+                      : `Save ${staging.filter((s) => s.selected).length} Selected Schedule(s)`}
+                  </button>
+                </div>
+              </div>
+
+              {staging.map((cand) => {
+                const courseBatches = cand.course
+                  ? existingBatchesByCourse[cand.course] || []
+                  : [];
+                const maxSem = cand.course ? totalSemestersForCourse(cand.course) : 10;
+                const previewDays =
+                  cand.lastExamDate && cand.resultDeclarationDate
+                    ? computeDaysBetween(cand.lastExamDate, cand.resultDeclarationDate)
+                    : null;
+
+                return (
+                  <div
+                    key={cand.key}
+                    className="bg-white border border-[#d6dce6] rounded-xl overflow-hidden"
+                  >
+                    <div className="px-5 py-3.5 bg-[#f8fafc] border-b border-[#e3e7ee] flex flex-wrap items-center justify-between gap-3">
+                      <label className="flex items-center gap-2.5 cursor-pointer">
+                        <input
+                          type="checkbox"
+                          checked={cand.selected}
+                          onChange={(e) =>
+                            updateStagingItem(cand.key, { selected: e.target.checked })
+                          }
+                          className="h-4 w-4 rounded border-[#cbd5e1] text-[#00446a]"
+                        />
+                        <span className="text-sm font-bold text-[#14171c]">
+                          Page {cand.pageNumber}: {cand.title || 'Detected Timetable'}
+                        </span>
+                      </label>
+                      <div className="flex items-center gap-3 text-xs">
+                        {cand.matchedStudentCount > 0 && (
+                          <span className="font-semibold text-[#0f6d40] tabular-nums">
+                            {cand.matchedStudentCount} enrolled student
+                            {cand.matchedStudentCount === 1 ? '' : 's'} in batch
+                          </span>
+                        )}
+                        <span className="text-[#576071] tabular-nums">
+                          {cand.papers.length} paper{cand.papers.length === 1 ? '' : 's'} detected
+                        </span>
+                      </div>
+                    </div>
+
+                    <div className="p-5 space-y-4">
+                      {/* Existing Schedule Match -> In-Place Revision Banner */}
+                      {cand.existingExamId && (
+                        <div className="p-3.5 rounded-lg bg-[#eff6ff] border border-[#bfdbfe] text-xs text-[#1e3a8a] space-y-2">
+                          <div className="flex flex-wrap items-center justify-between gap-2">
+                            <p className="font-semibold">
+                              Matches Existing Timetable (Rev {cand.existingRevisionNumber || 1} · Previous Last Exam:{' '}
+                              <span className="tabular-nums">
+                                {formatDisplayDate(cand.existingLastExamDate || '')}
+                              </span>
+                              )
+                            </p>
+                            <label className="inline-flex items-center gap-1.5 font-semibold cursor-pointer">
+                              <input
+                                type="checkbox"
+                                checked={cand.replaceExisting}
+                                onChange={(e) =>
+                                  updateStagingItem(cand.key, { replaceExisting: e.target.checked })
+                                }
+                                className="h-3.5 w-3.5 rounded border-[#93c5fd] text-[#00446a]"
+                              />
+                              Update in place to Rev {(cand.existingRevisionNumber || 1) + 1} (keeps history)
+                            </label>
+                          </div>
+                          {cand.replaceExisting && (
+                            <input
+                              type="text"
+                              value={cand.revisionNote}
+                              onChange={(e) =>
+                                updateStagingItem(cand.key, { revisionNote: e.target.value })
+                              }
+                              placeholder="Optional revision note (e.g., Revised dates notified by AKNU)"
+                              className="w-full px-3 py-1.5 text-xs rounded border border-[#bfdbfe] bg-white text-[#14171c]"
+                            />
+                          )}
+                        </div>
+                      )}
+
+                      {cand.warnings.length > 0 && (
+                        <div className="p-3 rounded-lg bg-[#fffbeb] border border-[#fde68a] text-xs text-[#92400e] space-y-1">
+                          <p className="font-semibold">Administrator Review Recommended:</p>
+                          <ul className="list-disc pl-4 space-y-0.5">
+                            {cand.warnings.map((w, i) => (
+                              <li key={i}>{w}</li>
+                            ))}
+                          </ul>
+                        </div>
+                      )}
+
+                      <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3">
+                        <div>
+                          <label className="block text-[11px] font-semibold text-[#576071] mb-1">
+                            Course *
+                          </label>
+                          <select
+                            value={cand.course}
+                            onChange={(e) =>
+                              updateStagingItem(cand.key, { course: e.target.value })
+                            }
+                            className="w-full px-3 py-2 text-xs rounded-lg border border-[#d6dce6] bg-white"
+                          >
+                            <option value="">-- Select Course --</option>
+                            <option value="B.A. LL.B. (5-Year)">B.A. LL.B. (5-Year)</option>
+                            <option value="LL.B. (3-Year)">LL.B. (3-Year)</option>
+                          </select>
+                        </div>
+
+                        <div>
+                          <label className="block text-[11px] font-semibold text-[#576071] mb-1">
+                            Appearing Batch *
+                          </label>
+                          <select
+                            value={cand.batch}
+                            disabled={!cand.course}
+                            onChange={(e) =>
+                              updateStagingItem(cand.key, { batch: e.target.value })
+                            }
+                            className="w-full px-3 py-2 text-xs rounded-lg border border-[#d6dce6] bg-white disabled:bg-[#f4f6f9]"
+                          >
+                            <option value="">-- Select Batch --</option>
+                            {cand.batch &&
+                              cand.course &&
+                              isBatchValidForCourse(cand.batch, cand.course) &&
+                              !courseBatches.includes(cand.batch) && (
+                                <option value={cand.batch}>{cand.batch}</option>
+                              )}
+                            {courseBatches.map((b) => (
+                              <option key={b} value={b}>
+                                {b}
+                              </option>
+                            ))}
+                          </select>
+                        </div>
+
+                        <div>
+                          <label className="block text-[11px] font-semibold text-[#576071] mb-1">
+                            Semester *
+                          </label>
+                          <select
+                            value={cand.semester}
+                            onChange={(e) =>
+                              updateStagingItem(cand.key, {
+                                semester: e.target.value ? Number(e.target.value) : '',
+                              })
+                            }
+                            className="w-full px-3 py-2 text-xs rounded-lg border border-[#d6dce6] bg-white"
+                          >
+                            <option value="">-- Select Semester --</option>
+                            {Array.from({ length: maxSem }, (_, i) => i + 1).map((sem) => (
+                              <option key={sem} value={sem}>
+                                Semester {ROMAN_SEM[sem]} ({sem})
+                              </option>
+                            ))}
+                          </select>
+                        </div>
+
+                        <div>
+                          <label className="block text-[11px] font-semibold text-[#576071] mb-1">
+                            Exam Session
+                          </label>
+                          <input
+                            type="text"
+                            value={cand.examSession}
+                            onChange={(e) =>
+                              updateStagingItem(cand.key, { examSession: e.target.value })
+                            }
+                            placeholder="e.g. November 2026"
+                            className="w-full px-3 py-2 text-xs rounded-lg border border-[#d6dce6]"
+                          />
+                        </div>
+
+                        <div>
+                          <label className="block text-[11px] font-semibold text-[#576071] mb-1">
+                            First Exam Date
+                          </label>
+                          <input
+                            type="date"
+                            value={cand.firstExamDate}
+                            onChange={(e) =>
+                              updateStagingItem(cand.key, { firstExamDate: e.target.value })
+                            }
+                            className="w-full px-3 py-2 text-xs rounded-lg border border-[#d6dce6]"
+                          />
+                        </div>
+
+                        <div>
+                          <label className="block text-[11px] font-semibold text-[#576071] mb-1">
+                            Last Exam Date *
+                          </label>
+                          <input
+                            type="date"
+                            value={cand.lastExamDate}
+                            onChange={(e) =>
+                              updateStagingItem(cand.key, { lastExamDate: e.target.value })
+                            }
+                            className="w-full px-3 py-2 text-xs rounded-lg border border-[#00446a] bg-[#f8fbff] font-semibold"
+                          />
+                        </div>
+
+                        <div>
+                          <label className="block text-[11px] font-semibold text-[#576071] mb-1">
+                            Result Declaration Date (optional)
+                          </label>
+                          <input
+                            type="date"
+                            value={cand.resultDeclarationDate}
+                            onChange={(e) =>
+                              updateStagingItem(cand.key, {
+                                resultDeclarationDate: e.target.value,
+                              })
+                            }
+                            className="w-full px-3 py-2 text-xs rounded-lg border border-[#d6dce6]"
+                          />
+                          {previewDays !== null && (
+                            <p
+                              className={`text-[11px] mt-1 font-semibold tabular-nums ${
+                                previewDays < 0 ? 'text-[#b91c1c]' : 'text-[#0f6d40]'
+                              }`}
+                            >
+                              {previewDays < 0
+                                ? 'Result date is before last exam'
+                                : `${previewDays} days after last exam`}
+                            </p>
+                          )}
+                        </div>
+
+                        <div>
+                          <label className="block text-[11px] font-semibold text-[#576071] mb-1">
+                            Exam Time / Regulation
+                          </label>
+                          <input
+                            type="text"
+                            value={cand.examTime}
+                            onChange={(e) =>
+                              updateStagingItem(cand.key, { examTime: e.target.value })
+                            }
+                            placeholder="e.g. 9.00 AM – 12 NOON"
+                            className="w-full px-3 py-2 text-xs rounded-lg border border-[#d6dce6]"
+                          />
+                        </div>
+                      </div>
+
+                      {/* Detected Papers Editable Table */}
+                      <div>
+                        <div className="flex items-center justify-between mb-2">
+                          <h3 className="text-xs font-bold uppercase tracking-wider text-[#576071]">
+                            Extracted Examination Schedule ({cand.papers.length} papers)
+                          </h3>
+                          <button
+                            type="button"
+                            onClick={() => addStagingPaper(cand.key)}
+                            className="text-xs font-semibold text-[#00446a] hover:underline cursor-pointer"
+                          >
+                            + Add Paper Date
+                          </button>
+                        </div>
+                        <div className="overflow-x-auto border border-[#e3e7ee] rounded-lg">
+                          <table className="w-full text-xs">
+                            <thead className="bg-[#f8fafc] text-[#576071] border-b border-[#e3e7ee]">
+                              <tr>
+                                <th className="py-2 px-3 text-left font-semibold w-12">#</th>
+                                <th className="py-2 px-3 text-left font-semibold w-36">Exam Date</th>
+                                <th className="py-2 px-3 text-left font-semibold w-36">Paper Code</th>
+                                <th className="py-2 px-3 text-left font-semibold">Subject</th>
+                                <th className="py-2 px-3 text-right font-semibold w-20">Marks</th>
+                                <th className="py-2 px-2 w-10" />
+                              </tr>
+                            </thead>
+                            <tbody className="divide-y divide-[#eef1f6]">
+                              {cand.papers.map((paper, idx) => (
+                                <tr key={idx}>
+                                  <td className="py-1.5 px-3 tabular-nums text-[#576071]">
+                                    {paper.sNo || idx + 1}
+                                  </td>
+                                  <td className="py-1.5 px-3">
+                                    <input
+                                      type="date"
+                                      value={paper.examDate}
+                                      onChange={(e) =>
+                                        updateStagingPaper(cand.key, idx, {
+                                          examDate: e.target.value,
+                                        })
+                                      }
+                                      className="w-full px-2 py-1 text-xs rounded border border-[#d6dce6]"
+                                    />
+                                  </td>
+                                  <td className="py-1.5 px-3">
+                                    <input
+                                      type="text"
+                                      value={paper.paperCode}
+                                      onChange={(e) =>
+                                        updateStagingPaper(cand.key, idx, {
+                                          paperCode: e.target.value,
+                                        })
+                                      }
+                                      className="w-full px-2 py-1 text-xs rounded border border-[#d6dce6]"
+                                    />
+                                  </td>
+                                  <td className="py-1.5 px-3">
+                                    <input
+                                      type="text"
+                                      value={paper.subject}
+                                      onChange={(e) =>
+                                        updateStagingPaper(cand.key, idx, {
+                                          subject: e.target.value,
+                                        })
+                                      }
+                                      className="w-full px-2 py-1 text-xs rounded border border-[#d6dce6]"
+                                    />
+                                  </td>
+                                  <td className="py-1.5 px-3 text-right">
+                                    <input
+                                      type="number"
+                                      value={paper.maxMarks}
+                                      onChange={(e) =>
+                                        updateStagingPaper(cand.key, idx, {
+                                          maxMarks: Number(e.target.value) || 0,
+                                        })
+                                      }
+                                      className="w-16 px-2 py-1 text-xs text-right tabular-nums rounded border border-[#d6dce6]"
+                                    />
+                                  </td>
+                                  <td className="py-1.5 px-2 text-right">
+                                    <button
+                                      type="button"
+                                      onClick={() => removeStagingPaper(cand.key, idx)}
+                                      className="text-[#94a3b8] hover:text-[#b91c1c] cursor-pointer"
+                                      title="Remove row"
+                                    >
+                                      <span className="material-symbols-outlined text-[16px]">
+                                        close
+                                      </span>
+                                    </button>
+                                  </td>
+                                </tr>
+                              ))}
+                              {cand.papers.length === 0 && (
+                                <tr>
+                                  <td colSpan={6} className="py-4 text-center text-[#647084]">
+                                    No paper rows yet. You can save with just the Last Exam Date or add paper dates above.
+                                  </td>
+                                </tr>
+                              )}
+                            </tbody>
+                          </table>
+                        </div>
+                      </div>
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+          )}
+        </div>
+      )}
+
+      {/* TAB 2: SEMESTER TURNAROUND (WHICH SEMESTER TOOK HOW MANY DAYS TO PUBLISH RESULTS) */}
+      {activeTab === 'turnaround' && (
+        <div className="space-y-5">
+          {/* Filters Bar */}
+          <div className="bg-white border border-[#e3e7ee] rounded-xl px-5 py-4 flex flex-wrap items-center justify-between gap-3">
+            <div>
+              <h2 className="text-sm font-bold text-[#14171c]">
+                Semester-Wise Result Publication Days
+              </h2>
+              <p className="text-xs text-[#576071] mt-0.5">
+                Compare exactly how many days each semester took from its Last Examination Date to Result Declaration.
+              </p>
+            </div>
+            <div className="flex flex-wrap items-center gap-2">
+              <select
+                value={courseFilter}
+                onChange={(e) => {
+                  const next = e.target.value;
+                  setCourseFilter(next);
+                  if (
+                    next !== 'ALL' &&
+                    batchFilter !== 'ALL' &&
+                    !isBatchValidForCourse(batchFilter, next)
+                  ) {
+                    setBatchFilter('ALL');
+                  }
+                }}
+                className="px-3 py-1.5 text-xs rounded-lg border border-[#d6dce6] bg-white"
+              >
+                <option value="ALL">All Courses</option>
+                <option value="B.A. LL.B. (5-Year)">B.A. LL.B. (5-Year)</option>
+                <option value="LL.B. (3-Year)">LL.B. (3-Year)</option>
+              </select>
+
+              <select
+                value={batchFilter}
+                onChange={(e) => setBatchFilter(e.target.value)}
+                className="px-3 py-1.5 text-xs rounded-lg border border-[#d6dce6] bg-white"
+              >
+                <option value="ALL">All Batches</option>
+                {filterBatchOptions.map((b) => (
+                  <option key={b} value={b}>
+                    Batch {b}
+                  </option>
+                ))}
+              </select>
+
+              <select
+                value={turnaroundSort}
+                onChange={(e) =>
+                  setTurnaroundSort(
+                    e.target.value as 'semester' | 'slowest' | 'fastest' | 'recent',
+                  )
+                }
+                className="px-3 py-1.5 text-xs rounded-lg border border-[#d6dce6] bg-white"
+              >
+                <option value="semester">Order by Semester (I → X)</option>
+                <option value="slowest">Longest Turnaround First</option>
+                <option value="fastest">Fastest Turnaround First</option>
+                <option value="recent">Most Recent Exams First</option>
+              </select>
+            </div>
+          </div>
+
+          {/* Semester Summary Cards */}
+          {semesterTurnaroundSummary.semCards.length > 0 && (
+            <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-5 gap-3">
+              {semesterTurnaroundSummary.semCards.map((sc) => (
+                <div
+                  key={sc.semester}
+                  className="bg-white border border-[#e3e7ee] rounded-xl p-4"
+                >
+                  <p className="text-[11px] font-semibold uppercase tracking-wider text-[#576071]">
+                    Semester {ROMAN_SEM[sc.semester] || sc.semester}
+                  </p>
+                  <p className="text-xl font-bold text-[#00446a] tabular-nums mt-1">
+                    {sc.avgDays !== null
+                      ? `${sc.avgDays} ${sc.avgDays === 1 ? 'day' : 'days'}`
+                      : sc.maxWaiting !== null
+                        ? `${sc.maxWaiting}d waiting`
+                        : 'Scheduled'}
+                  </p>
+                  <p className="text-[11px] text-[#647084] mt-1 tabular-nums">
+                    {sc.declaredCycles > 0
+                      ? sc.minDays !== sc.maxDays
+                        ? `Avg (${sc.minDays}–${sc.maxDays}d · ${sc.declaredCycles} cycle${sc.declaredCycles === 1 ? '' : 's'})`
+                        : `${sc.declaredCycles} declared cycle${sc.declaredCycles === 1 ? '' : 's'}`
+                      : `${sc.totalCycles} timetable${sc.totalCycles === 1 ? '' : 's'} tracked`}
+                  </p>
+                </div>
+              ))}
+            </div>
+          )}
+
+          {/* Visual Bar Comparison Table */}
+          <div className="bg-white border border-[#e3e7ee] rounded-xl overflow-hidden">
+            {semesterTurnaroundSummary.rows.length === 0 ? (
+              <div className="py-12 px-6 text-center text-sm text-[#576071]">
+                No examination schedules recorded for this filter yet.
+              </div>
+            ) : (
+              <div className="overflow-x-auto">
+                <table className="w-full text-xs">
+                  <thead className="bg-[#f8fafc] text-[#576071] border-b border-[#e3e7ee]">
+                    <tr>
+                      <th className="py-2.5 px-4 text-left font-semibold">Semester & Session</th>
+                      <th className="py-2.5 px-3 text-left font-semibold">Course & Batch</th>
+                      <th className="py-2.5 px-3 text-left font-semibold">Last Exam → Result Date</th>
+                      <th className="py-2.5 px-3 text-left font-semibold w-56">Turnaround Visual</th>
+                      <th className="py-2.5 px-4 text-right font-semibold">Days to Publish</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-[#eef1f6]">
+                    {semesterTurnaroundSummary.rows.map((exam) => {
+                      const elapsed = diffDaysFromToday(exam.lastExamDate);
+                      const effectiveDays =
+                        exam.daysToResult !== null
+                          ? exam.daysToResult
+                          : elapsed !== null && elapsed >= 0
+                            ? elapsed
+                            : null;
+                      const barPct =
+                        effectiveDays !== null
+                          ? Math.max(
+                              4,
+                              Math.min(
+                                100,
+                                Math.round(
+                                  (effectiveDays / semesterTurnaroundSummary.maxBarDays) * 100,
+                                ),
+                              ),
+                            )
+                          : 0;
+                      const barColor =
+                        exam.daysToResult === null
+                          ? 'bg-[#d97706]'
+                          : exam.daysToResult <= 35
+                            ? 'bg-[#0f6d40]'
+                            : exam.daysToResult <= 60
+                              ? 'bg-[#00446a]'
+                              : 'bg-[#b45309]';
+
+                      return (
+                        <tr key={exam.id} className="hover:bg-[#f9fbfd]">
+                          <td className="py-3 px-4">
+                            <p className="font-semibold text-[#14171c]">
+                              Semester {ROMAN_SEM[exam.semester] || exam.semester}
+                              {(exam.revisionNumber || 1) > 1 && (
+                                <span className="ml-1.5 text-[11px] font-medium text-[#00446a]">
+                                  · Rev {exam.revisionNumber}
+                                </span>
+                              )}
+                            </p>
+                            <p className="text-[11px] text-[#576071]">
+                              {exam.examSession || 'Session —'}
+                            </p>
+                          </td>
+                          <td className="py-3 px-3">
+                            <p className="font-medium text-[#14171c]">{exam.course}</p>
+                            <p className="text-[11px] text-[#576071] tabular-nums">
+                              Batch {exam.batch}
+                            </p>
+                          </td>
+                          <td className="py-3 px-3 tabular-nums text-[#14171c]">
+                            <span>{formatDisplayDate(exam.lastExamDate)}</span>
+                            <span className="text-[#94a3b8] mx-1.5">→</span>
+                            <span
+                              className={
+                                exam.resultDeclarationDate ? 'font-semibold' : 'text-[#647084]'
+                              }
+                            >
+                              {exam.resultDeclarationDate
+                                ? formatDisplayDate(exam.resultDeclarationDate)
+                                : 'Pending'}
+                            </span>
+                            {exam.resultDateSource === 'auto-detected' && (
+                              <p className="text-[10px] text-[#00446a] mt-0.5">
+                                Auto-detected from fetched results
+                              </p>
+                            )}
+                          </td>
+                          <td className="py-3 px-3">
+                            {effectiveDays !== null ? (
+                              <div className="h-2 w-full rounded-full bg-[#eef1f6] overflow-hidden">
+                                <div
+                                  className={`h-full rounded-full ${barColor}`}
+                                  style={{ width: `${barPct}%` }}
+                                />
+                              </div>
+                            ) : (
+                              <span className="text-[11px] text-[#647084]">Upcoming exam</span>
+                            )}
+                          </td>
+                          <td className="py-3 px-4 text-right tabular-nums">
+                            {exam.daysToResult !== null ? (
+                              <span className="font-bold text-[#0f6d40]">
+                                {exam.daysToResult} {exam.daysToResult === 1 ? 'day' : 'days'}
+                              </span>
+                            ) : elapsed !== null && elapsed >= 0 ? (
+                              <span className="font-semibold text-[#b45309]">
+                                {elapsed}d waiting
+                              </span>
+                            ) : (
+                              <span className="text-[#647084]">—</span>
+                            )}
+                          </td>
+                        </tr>
+                      );
+                    })}
+                  </tbody>
+                </table>
+              </div>
+            )}
+          </div>
+        </div>
+      )}
+
+      {/* TAB 3: EXAMINATION TRACKER & HISTORY */}
+      {activeTab === 'tracker' && (
+        <div className="bg-white border border-[#e3e7ee] rounded-xl overflow-hidden">
+          <div className="px-5 py-4 border-b border-[#e3e7ee] flex flex-wrap items-center justify-between gap-3">
+            <div>
+              <h2 className="text-sm font-bold text-[#14171c]">
+                Batch-Wise Examination & Result Turnaround Register
+              </h2>
+              <p className="text-xs text-[#576071] mt-0.5">
+                Fetching results automatically updates matching timetables. Click Revise on any row to upload a revised timetable in place without deleting it.
+              </p>
+            </div>
+            <div className="flex flex-wrap items-center gap-2">
+              {canSyncResults && examSchedules.length > 0 && (
+                <button
+                  type="button"
+                  disabled={syncingResults}
+                  onClick={handleSyncFromResults}
+                  className="px-3 py-1.5 text-xs font-semibold rounded-lg border border-[#00446a] text-[#00446a] bg-[#f8fbff] hover:bg-[#eff6ff] disabled:opacity-50 flex items-center gap-1.5 cursor-pointer"
+                  title="Scan stored semester results and automatically fill pending result declaration dates"
+                >
+                  <span className="material-symbols-outlined text-[15px]">sync</span>
+                  {syncingResults ? 'Checking…' : 'Check Fetched Results'}
+                </button>
+              )}
+
+              <select
+                value={courseFilter}
+                onChange={(e) => {
+                  const next = e.target.value;
+                  setCourseFilter(next);
+                  if (
+                    next !== 'ALL' &&
+                    batchFilter !== 'ALL' &&
+                    !isBatchValidForCourse(batchFilter, next)
+                  ) {
+                    setBatchFilter('ALL');
+                  }
+                }}
+                className="px-3 py-1.5 text-xs rounded-lg border border-[#d6dce6] bg-white"
+              >
+                <option value="ALL">All Courses</option>
+                <option value="B.A. LL.B. (5-Year)">B.A. LL.B. (5-Year)</option>
+                <option value="LL.B. (3-Year)">LL.B. (3-Year)</option>
+              </select>
+
+              <select
+                value={batchFilter}
+                onChange={(e) => setBatchFilter(e.target.value)}
+                className="px-3 py-1.5 text-xs rounded-lg border border-[#d6dce6] bg-white"
+              >
+                <option value="ALL">All Batches</option>
+                {filterBatchOptions.map((b) => (
+                  <option key={b} value={b}>
+                    Batch {b}
+                  </option>
+                ))}
+              </select>
+
+              <select
+                value={statusFilter}
+                onChange={(e) => setStatusFilter(e.target.value)}
+                className="px-3 py-1.5 text-xs rounded-lg border border-[#d6dce6] bg-white"
+              >
+                <option value="ALL">All Statuses</option>
+                <option value="Scheduled">Scheduled</option>
+                <option value="Completed">Awaiting Results</option>
+                <option value="Results Declared">Results Declared</option>
+              </select>
+            </div>
+          </div>
+
+          {filteredExams.length === 0 ? (
+            <div className="py-12 px-6 text-center">
+              <span className="material-symbols-outlined text-[40px] text-[#94a3b8]">
+                event_note
+              </span>
+              <p className="text-sm font-semibold text-[#14171c] mt-2">
+                No examination schedules recorded yet
+              </p>
+              <p className="text-xs text-[#576071] mt-1 max-w-md mx-auto">
+                Upload a university timetable PDF, scan, or spreadsheet to automatically detect exam dates,
+                appearing batches, and track result declaration turnaround times.
+              </p>
+              {canManage && (
+                <button
+                  type="button"
+                  onClick={() => setActiveTab('upload')}
+                  className="mt-4 px-4 py-2 rounded-lg bg-[#00446a] text-white text-xs font-semibold hover:bg-[#003654] cursor-pointer"
+                >
+                  Upload Examination Timetable
+                </button>
+              )}
+            </div>
+          ) : (
+            <div className="overflow-x-auto">
+              <table className="w-full text-xs">
+                <thead className="bg-[#f8fafc] text-[#576071] border-b border-[#e3e7ee]">
+                  <tr>
+                    <th className="py-2.5 px-4 text-left font-semibold">Course & Batch</th>
+                    <th className="py-2.5 px-3 text-left font-semibold">Semester & Revision</th>
+                    <th className="py-2.5 px-3 text-left font-semibold">Results in DB</th>
+                    <th className="py-2.5 px-3 text-left font-semibold">Last Exam Date</th>
+                    <th className="py-2.5 px-3 text-left font-semibold">Result Declaration Date</th>
+                    <th className="py-2.5 px-3 text-right font-semibold">Exam → Result</th>
+                    <th className="py-2.5 px-3 text-left font-semibold">Status</th>
+                    <th className="py-2.5 px-4 text-right font-semibold">Actions</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-[#eef1f6]">
+                  {filteredExams.map((exam) => {
+                    const draft =
+                      resultDateDrafts[exam.id] !== undefined
+                        ? resultDateDrafts[exam.id]
+                        : exam.resultDeclarationDate;
+                    const isDirty = draft !== exam.resultDeclarationDate;
+                    const elapsedSinceLast = diffDaysFromToday(exam.lastExamDate);
+                    const isExpanded = expandedExamId === exam.id;
+                    const cov = resultCoverageMap.getCoverage(
+                      exam.course,
+                      exam.batch,
+                      exam.semester,
+                    );
+                    const revNum = exam.revisionNumber || 1;
+                    const hasHistory = Array.isArray(exam.revisionHistory) && exam.revisionHistory.length > 0;
+
+                    return (
+                      <React.Fragment key={exam.id}>
+                        <tr className="hover:bg-[#f9fbfd]">
+                          <td className="py-3 px-4">
+                            <p className="font-semibold text-[#14171c]">{exam.course}</p>
+                            <p className="text-[11px] text-[#576071] tabular-nums">
+                              Batch {exam.batch}
+                              {exam.academicYear ? ` · AY ${exam.academicYear}` : ''}
+                            </p>
+                          </td>
+                          <td className="py-3 px-3">
+                            <p className="font-semibold text-[#14171c]">
+                              Semester {ROMAN_SEM[exam.semester] || exam.semester}
+                              {revNum > 1 && (
+                                <span className="ml-1.5 text-[11px] font-semibold text-[#00446a]">
+                                  · Rev {revNum}
+                                </span>
+                              )}
+                            </p>
+                            <p className="text-[11px] text-[#576071]">
+                              {exam.examSession || 'Session —'}
+                              {exam.papers.length > 0 ? ` · ${exam.papers.length} papers` : ''}
+                            </p>
+                          </td>
+                          <td className="py-3 px-3 tabular-nums">
+                            {cov.fetched > 0 ? (
+                              <div>
+                                <p className="font-semibold text-[#0f6d40]">
+                                  {cov.fetched}
+                                  {cov.total > 0 ? ` / ${cov.total}` : ''} fetched
+                                </p>
+                                <p className="text-[10px] text-[#647084]">Archived locally</p>
+                              </div>
+                            ) : (
+                              <span className="text-[#647084]">
+                                0{cov.total > 0 ? ` / ${cov.total}` : ''} fetched
+                              </span>
+                            )}
+                          </td>
+                          <td className="py-3 px-3 tabular-nums">
+                            <p className="font-semibold text-[#14171c]">
+                              {formatDisplayDate(exam.lastExamDate)}
+                            </p>
+                            {exam.firstExamDate && exam.firstExamDate !== exam.lastExamDate && (
+                              <p className="text-[11px] text-[#647084]">
+                                Started {formatDisplayDate(exam.firstExamDate)}
+                              </p>
+                            )}
+                          </td>
+                          <td className="py-3 px-3">
+                            {canEdit ? (
+                              <div>
+                                <div className="flex items-center gap-1.5">
+                                  <input
+                                    type="date"
+                                    value={draft}
+                                    min={exam.lastExamDate || undefined}
+                                    onChange={(e) =>
+                                      setResultDateDrafts((prev) => ({
+                                        ...prev,
+                                        [exam.id]: e.target.value,
+                                      }))
+                                    }
+                                    className="px-2 py-1 text-xs rounded border border-[#d6dce6] bg-white tabular-nums"
+                                  />
+                                  {isDirty && (
+                                    <button
+                                      type="button"
+                                      disabled={savingExamId === exam.id}
+                                      onClick={() => handleSaveResultDate(exam)}
+                                      className="px-2.5 py-1 rounded bg-[#00446a] text-white text-[11px] font-semibold hover:bg-[#003654] disabled:opacity-50 cursor-pointer"
+                                    >
+                                      {savingExamId === exam.id ? '…' : 'Save'}
+                                    </button>
+                                  )}
+                                </div>
+                                {exam.resultDateSource === 'auto-detected' && !isDirty && (
+                                  <p className="text-[10px] text-[#00446a] mt-1">
+                                    Auto-detected on fetch — edit if published earlier
+                                  </p>
+                                )}
+                              </div>
+                            ) : (
+                              <div>
+                                <span className="tabular-nums text-[#14171c]">
+                                  {formatDisplayDate(exam.resultDeclarationDate)}
+                                </span>
+                                {exam.resultDateSource === 'auto-detected' && (
+                                  <p className="text-[10px] text-[#00446a]">Auto-detected</p>
+                                )}
+                              </div>
+                            )}
+                          </td>
+                          <td className="py-3 px-3 text-right tabular-nums">
+                            {exam.daysToResult !== null ? (
+                              <span className="font-bold text-[#0f6d40]">
+                                {exam.daysToResult} {exam.daysToResult === 1 ? 'day' : 'days'}
+                              </span>
+                            ) : elapsedSinceLast !== null && elapsedSinceLast >= 0 ? (
+                              <span className="font-semibold text-[#b45309]">
+                                Waiting · {elapsedSinceLast}d
+                              </span>
+                            ) : elapsedSinceLast !== null ? (
+                              <span className="text-[#576071]">
+                                In {Math.abs(elapsedSinceLast)}d
+                              </span>
+                            ) : (
+                              <span className="text-[#94a3b8]">—</span>
+                            )}
+                          </td>
+                          <td className="py-3 px-3">
+                            <span
+                              className={`inline-flex items-center gap-1.5 text-[11px] font-semibold ${
+                                exam.status === 'Results Declared'
+                                  ? 'text-[#0f6d40]'
+                                  : exam.status === 'Completed'
+                                    ? 'text-[#b45309]'
+                                    : 'text-[#00446a]'
+                              }`}
+                            >
+                              <span
+                                className={`h-1.5 w-1.5 rounded-full ${
+                                  exam.status === 'Results Declared'
+                                    ? 'bg-[#0f6d40]'
+                                    : exam.status === 'Completed'
+                                      ? 'bg-[#b45309]'
+                                      : 'bg-[#00446a]'
+                                }`}
+                              />
+                              {exam.status === 'Completed' ? 'Awaiting Results' : exam.status}
+                            </span>
+                          </td>
+                          <td className="py-3 px-4 text-right whitespace-nowrap">
+                            <div className="inline-flex items-center gap-2.5">
+                              {(exam.papers.length > 0 || hasHistory) && (
+                                <button
+                                  type="button"
+                                  onClick={() =>
+                                    setExpandedExamId(isExpanded ? null : exam.id)
+                                  }
+                                  className="text-[#00446a] hover:underline font-semibold cursor-pointer"
+                                >
+                                  {isExpanded ? 'Hide' : 'Details'}
+                                </button>
+                              )}
+                              {canManage && (
+                                <button
+                                  type="button"
+                                  onClick={() => triggerReviseUpload(exam)}
+                                  className="text-[#0f6d40] hover:underline font-semibold cursor-pointer"
+                                  title="Upload a revised university timetable to update this schedule in place"
+                                >
+                                  Revise
+                                </button>
+                              )}
+                              {exam.hasFileCopy && (
+                                <button
+                                  type="button"
+                                  onClick={() => handleViewTimetableFile(exam.id)}
+                                  className="text-[#475569] hover:text-[#14171c] font-semibold cursor-pointer"
+                                  title="View original timetable copy"
+                                >
+                                  File
+                                </button>
+                              )}
+                              {canDelete && (
+                                <button
+                                  type="button"
+                                  onClick={() => deleteExamSchedule(exam.id)}
+                                  className="text-[#94a3b8] hover:text-[#b91c1c] cursor-pointer"
+                                  title="Delete schedule"
+                                >
+                                  <span className="material-symbols-outlined text-[16px] align-middle">
+                                    delete
+                                  </span>
+                                </button>
+                              )}
+                            </div>
+                          </td>
+                        </tr>
+                        {isExpanded && (
+                          <tr className="bg-[#f8fafc]">
+                            <td colSpan={8} className="px-6 py-4 space-y-4">
+                              <div className="flex flex-wrap items-center gap-4 text-[11px] text-[#576071]">
+                                {exam.examTime && <span>Time: {exam.examTime}</span>}
+                                {exam.regulationWef && <span>Regulation: {exam.regulationWef}</span>}
+                                {exam.timetableDate && (
+                                  <span>Notice Date: {formatDisplayDate(exam.timetableDate)}</span>
+                                )}
+                                {exam.sourceFileName && <span>Source: {exam.sourceFileName}</span>}
+                                <span>Current Version: Rev {revNum}</span>
+                              </div>
+
+                              {exam.papers.length > 0 && (
+                                <div className="overflow-x-auto border border-[#e3e7ee] rounded-lg bg-white">
+                                  <table className="w-full text-xs">
+                                    <thead className="bg-[#f4f6f9] text-[#576071]">
+                                      <tr>
+                                        <th className="py-2 px-3 text-left w-12">#</th>
+                                        <th className="py-2 px-3 text-left w-36">Date</th>
+                                        <th className="py-2 px-3 text-left w-40">Paper Code</th>
+                                        <th className="py-2 px-3 text-left">Subject</th>
+                                        <th className="py-2 px-3 text-right w-20">Max Marks</th>
+                                      </tr>
+                                    </thead>
+                                    <tbody className="divide-y divide-[#eef1f6]">
+                                      {exam.papers.map((p, idx) => (
+                                        <tr key={idx}>
+                                          <td className="py-2 px-3 tabular-nums">{p.sNo}</td>
+                                          <td className="py-2 px-3 tabular-nums">
+                                            {formatDisplayDate(p.examDate)}
+                                            {p.day ? ` (${p.day.slice(0, 3)})` : ''}
+                                          </td>
+                                          <td className="py-2 px-3 font-mono text-[11px]">
+                                            {p.paperCode || '—'}
+                                          </td>
+                                          <td className="py-2 px-3 text-[#14171c]">{p.subject}</td>
+                                          <td className="py-2 px-3 text-right tabular-nums">
+                                            {p.maxMarks}
+                                          </td>
+                                        </tr>
+                                      ))}
+                                    </tbody>
+                                  </table>
+                                </div>
+                              )}
+
+                              {hasHistory && (
+                                <div className="border border-[#e3e7ee] rounded-lg bg-white p-3.5">
+                                  <h3 className="text-[11px] font-bold uppercase tracking-wider text-[#576071] mb-2">
+                                    Timetable Revision History
+                                  </h3>
+                                  <ul className="divide-y divide-[#eef1f6] text-xs">
+                                    {exam.revisionHistory!.map((rev, i) => (
+                                      <li key={i} className="py-2 flex flex-wrap items-center justify-between gap-2">
+                                        <div>
+                                          <span className="font-semibold text-[#14171c]">
+                                            Rev {rev.revisionNumber}
+                                          </span>
+                                          <span className="text-[#576071]">
+                                            {' · '}Last exam was{' '}
+                                            <span className="tabular-nums font-medium text-[#14171c]">
+                                              {formatDisplayDate(rev.previousLastExamDate)}
+                                            </span>
+                                            {rev.previousSourceFileName
+                                              ? ` · ${rev.previousSourceFileName}`
+                                              : ''}
+                                          </span>
+                                          {rev.note && (
+                                            <p className="text-[11px] text-[#647084] mt-0.5">
+                                              {rev.note}
+                                            </p>
+                                          )}
+                                        </div>
+                                        <span className="text-[11px] text-[#647084] tabular-nums">
+                                          Replaced by {rev.replacedBy} on{' '}
+                                          {formatDisplayDate(rev.replacedAt.slice(0, 10))}
+                                        </span>
+                                      </li>
+                                    ))}
+                                  </ul>
+                                </div>
+                              )}
+                            </td>
+                          </tr>
+                        )}
+                      </React.Fragment>
+                    );
+                  })}
+                </tbody>
+              </table>
+            </div>
+          )}
+        </div>
+      )}
+
+      {/* Original Timetable Document Viewer Modal */}
+      {previewDoc && (
+        <div
+          className="fixed inset-0 z-50 bg-black/50 flex items-center justify-center p-4"
+          onClick={closePreviewDoc}
+        >
+          <div
+            className="bg-white rounded-xl w-full max-w-4xl h-[85vh] flex flex-col overflow-hidden border border-[#d6dce6]"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="px-4 py-3 border-b border-[#e3e7ee] flex items-center justify-between">
+              <p className="text-sm font-bold text-[#14171c] truncate">{previewDoc.fileName}</p>
+              <div className="flex items-center gap-3">
+                <a
+                  href={previewDoc.url}
+                  download={previewDoc.fileName}
+                  className="text-xs font-semibold text-[#00446a] hover:underline"
+                >
+                  Download
+                </a>
+                <button
+                  type="button"
+                  onClick={closePreviewDoc}
+                  className="text-xs font-semibold text-[#576071] hover:text-[#14171c] cursor-pointer"
+                >
+                  Close
+                </button>
+              </div>
+            </div>
+            <div className="flex-1 bg-[#f4f6f9] overflow-auto flex items-center justify-center">
+              {previewDoc.mimeType.startsWith('image/') ? (
+                <img
+                  src={previewDoc.url}
+                  alt={previewDoc.fileName}
+                  className="max-w-full max-h-full object-contain"
+                />
+              ) : (
+                <iframe
+                  src={previewDoc.url}
+                  title={previewDoc.fileName}
+                  className="w-full h-full border-0"
+                />
+              )}
+            </div>
+          </div>
+        </div>
+      )}
+    </div>
+  );
+};

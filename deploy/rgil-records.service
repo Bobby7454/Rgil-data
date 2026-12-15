@@ -1,0 +1,26 @@
+[Unit]
+Description=RGIL Student Records Academic Management Server
+After=network-online.target ollama.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=rgil
+Group=rgil
+WorkingDirectory=/opt/rgil-records
+Environment=NODE_ENV=production
+EnvironmentFile=-/opt/rgil-records/.env
+ExecStart=/usr/bin/node /opt/rgil-records/server.ts
+Restart=always
+RestartSec=5
+StandardOutput=journal
+StandardError=journal
+
+# Basic Linux process hardening
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ReadWritePaths=/opt/rgil-records/data /opt/rgil-records/backups
+
+[Install]
+WantedBy=multi-user.target

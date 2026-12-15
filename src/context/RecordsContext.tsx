@@ -1,0 +1,3734 @@
+import React, { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState } from 'react';
+import {
+  approximateMarksForGrade,
+  bloodCanon,
+  classifyStudentClass,
+  cleanAdmissionCategory,
+  cleanDistrict,
+  cleanPhone,
+  cleanState,
+  courseKeyOf,
+  currentAcademicSession,
+  decodeRegNo,
+  defaultBatchForCourse,
+  evaluateStudentDiscontinuation,
+  extractPaperNoFromCode,
+  findCatalogPaper,
+  foldAknuRowsToPapers,
+  formatBatchForStartYear,
+  gradeFromMarks,
+  gradePointForLetter,
+  normKey,
+  normProgramme,
+  parseBatchSpan,
+  resolvePaperMaxMarks,
+  splitMarksByPaperSpec,
+  summarizeStudentPapers,
+  totalSemestersForCourse,
+  type AknuIncomingRow,
+} from '../data/aknuCatalog';
+import type {
+  AuditLogRecord,
+  AuthUser,
+  BulkPhotoInvalidItem,
+  BulkPhotoMatchedItem,
+  BulkPhotoUnmatchedItem,
+  BulkPhotoUploadResult,
+  CohortSummary,
+  ExamPaperSlot,
+  ExamScheduleRecord,
+  IssueType,
+  NavPage,
+  PaperResultRecord,
+  ParsedTimetableResponse,
+  ReadmissionCorrectionInput,
+  ReadmissionCorrectionRecord,
+  ReadmissionHistoryRecord,
+  SavedReadmissionOrder,
+  SavedReadmissionOrderEntry,
+  StudentRecord,
+  StudentStatus,
+  SyncLogRecord,
+  UserPermissions,
+  UserRole,
+} from '../types/academic';
+import {
+  cleanRegNoDigits,
+  computeContinuingBatch,
+  type ParsedReadmissionOrder,
+} from '../utils/readmission';
+import { mapStudentSpreadsheetRows } from '../utils/spreadsheet';
+
+export interface ReadmissionApplyItem {
+  existingStudentId?: string;
+  regNo: string;
+  fullName: string;
+  course: string;
+  originalBatch: string;
+  continuingBatch: string;
+  targetStatus: StudentStatus;
+  readmittedSemester: number;
+  readmittedAcademicYear: string;
+  breakOfStudyYears: string;
+  readmissionRemarks: string;
+  transferStatus: 'Readmitted' | 'Transferred In' | 'Transferred Out';
+  transferCollege?: string;
+  orderNo: string;
+  orderDate: string;
+}
+
+export interface StudentFilterPreset {
+  course?: string;
+  batch?: string;
+  status?: string;
+  birthMonth?: number;
+  search?: string;
+}
+
+export interface AknuLookupResponse {
+  ok: boolean;
+  latest: unknown;
+  extra: unknown;
+  extraConfigured: boolean;
+  extraError: string | null;
+  parsed: {
+    rows: AknuIncomingRow[];
+    name: string;
+    partial: boolean;
+    note: string;
+  };
+}
+
+export interface AknuBatchJobStatus {
+  id: string;
+  running: boolean;
+  cancel: boolean;
+  total: number;
+  done: number;
+  ok: number;
+  failed: number;
+  empty: number;
+  partial: number;
+  current: string;
+  startedAt: string;
+  finishedAt: string | null;
+  errors: { regNo: string; error: string }[];
+  resultsByReg?: Record<
+    string,
+    { rows: AknuIncomingRow[]; name: string; partial: boolean; note: string }
+  >;
+}
+
+const EMPTY_PERMISSIONS: UserPermissions = {
+  canView: false,
+  canAdd: false,
+  canEdit: false,
+  canDelete: false,
+  canBulkUpload: false,
+  canAknuSync: false,
+  canExport: false,
+};
+
+interface RecordsContextValue {
+  user: AuthUser | null;
+  authReady: boolean;
+  needsInitialSetup: boolean;
+  isSuperAdmin: boolean;
+  permissions: UserPermissions;
+  hasPermission: (perm: keyof UserPermissions) => boolean;
+  isLoadingRecords: boolean;
+
+  initializeSuperAdmin: (input: {
+    username: string;
+    fullName: string;
+    password: string;
+  }) => Promise<void>;
+  signIn: (username: string, password: string) => Promise<void>;
+  signOutUser: () => Promise<void>;
+  changeOwnCredentials: (input: {
+    currentPassword: string;
+    newPassword?: string;
+    newUsername?: string;
+    newFullName?: string;
+  }) => Promise<void>;
+
+  staffUsers: AuthUser[];
+  auditLogs: AuditLogRecord[];
+  refreshStaffUsers: () => Promise<void>;
+  refreshAuditLogs: () => Promise<void>;
+  createStaffUser: (input: {
+    username: string;
+    fullName: string;
+    password: string;
+    role: UserRole;
+    mustChangePassword?: boolean;
+    permissions: UserPermissions;
+  }) => Promise<AuthUser>;
+  updateStaffUser: (
+    userId: string,
+    patch: {
+      fullName?: string;
+      role?: UserRole;
+      isActive?: boolean;
+      unlockAccount?: boolean;
+      resetPassword?: string;
+      mustChangePassword?: boolean;
+      permissions?: Partial<UserPermissions>;
+    },
+  ) => Promise<void>;
+  deleteStaffUser: (userId: string) => Promise<void>;
+  revokeStaffSessions: (userId: string) => Promise<void>;
+
+  currentPage: NavPage;
+  selectedStudentId: string;
+  studentPreset: StudentFilterPreset;
+  navigate: (page: NavPage, options?: { studentId?: string; preset?: StudentFilterPreset }) => void;
+
+  students: StudentRecord[];
+  activeStudents: StudentRecord[];
+  results: PaperResultRecord[];
+  syncLogs: SyncLogRecord[];
+  selectedStudent: StudentRecord | undefined;
+
+  flaggedStudents: StudentRecord[];
+  decemberBirthdays: StudentRecord[];
+  cohortSummaries: CohortSummary[];
+
+  metrics: {
+    totalEnrolled: number;
+    clearedAll: number;
+    pendingArrears: number;
+    overallPassRate: string;
+    correctionsCount: number;
+    totalPapers: number;
+    passedPapers: number;
+    failedOrAbsentPapers: number;
+    paperPassRate: string;
+    avgCgpa: string;
+    rankedStudentsCount: number;
+    dataHealthPct: string;
+    discontinuedCount: number;
+  };
+
+  addStudent: (
+    input: Partial<StudentRecord> & { regNo: string; fullName: string; course: string; batch: string },
+  ) => Promise<void>;
+  updateStudent: (studentId: string, patch: Partial<StudentRecord>) => Promise<void>;
+  setStudentDiscontinuation: (
+    studentId: string,
+    input: {
+      status: StudentStatus;
+      discontinuedReason?: string;
+      discontinuedSemester?: number;
+      breakOfStudyAvailed?: boolean;
+      statusManuallyEdited?: boolean;
+    },
+  ) => Promise<void>;
+  reEvaluateStudentStatus: (
+    studentId: string,
+    options?: { isRegularBatchCheck?: boolean; expectedSemester?: number },
+  ) => Promise<void>;
+  deleteStudent: (studentId: string) => Promise<void>;
+  mergeFieldValues: (
+    field: 'district' | 'caste' | 'admissionCategory',
+    variants: string[],
+    targetValue: string,
+  ) => Promise<number>;
+  autoTidyRecords: () => Promise<number>;
+  bulkImportStudents: (rows: Record<string, unknown>[]) => Promise<{ added: number; updated: number }>;
+  bulkImportResults: (rows: Record<string, unknown>[]) => Promise<{ imported: number }>;
+  bulkUploadStudentPhotos: (
+    files: File[],
+    onProgress?: (done: number, total: number) => void,
+  ) => Promise<BulkPhotoUploadResult>;
+  uploadStudentPhoto: (studentId: string, file: File) => Promise<string>;
+  deleteStudentPhoto: (studentId: string) => Promise<void>;
+  parseReadmissionOrder: (input: {
+    fileName: string;
+    mimeType: string;
+    dataBase64: string;
+    defaultAcademicYear?: string;
+    mode?: 'offline-ollama' | 'offline-fast' | 'local';
+  }) => Promise<ParsedReadmissionOrder>;
+  applyReadmissionUpdates: (input: {
+    orderNo: string;
+    orderDate: string;
+    academicYear: string;
+    subject?: string;
+    parserUsed?: string;
+    entries?: SavedReadmissionOrderEntry[];
+    sourceFile?: {
+      fileName: string;
+      mimeType: string;
+      dataBase64: string;
+    } | null;
+    items: ReadmissionApplyItem[];
+    corrections?: ReadmissionCorrectionInput[];
+  }) => Promise<{
+    updatedCount: number;
+    addedCount: number;
+    historyAddedCount?: number;
+    skippedDuplicateHistoryCount?: number;
+    savedCorrectionsCount?: number;
+    savedOrder?: SavedReadmissionOrder;
+  }>;
+  savedReadmissionOrders: SavedReadmissionOrder[];
+  refreshReadmissionOrders: () => Promise<void>;
+  fetchReadmissionOrderFile: (orderId: string) => Promise<{ blob: Blob; mimeType: string; fileName: string }>;
+  deleteSavedReadmissionOrder: (orderId: string) => Promise<void>;
+  fetchStudentReadmissionHistory: (studentId: string) => Promise<ReadmissionHistoryRecord[]>;
+  fetchReadmissionCorrections: () => Promise<ReadmissionCorrectionRecord[]>;
+  deleteReadmissionCorrection: (id: string) => Promise<void>;
+  examSchedules: ExamScheduleRecord[];
+  refreshExamSchedules: () => Promise<void>;
+  parseExamTimetable: (input: {
+    fileName: string;
+    mimeType: string;
+    dataBase64: string;
+  }) => Promise<ParsedTimetableResponse>;
+  saveExamSchedules: (input: {
+    schedules: Array<{
+      existingExamId?: string;
+      replaceExisting?: boolean;
+      revisionNote?: string;
+      title?: string;
+      course: string;
+      batch: string;
+      semester: number;
+      academicYear?: string;
+      examSession?: string;
+      examTime?: string;
+      regulationWef?: string;
+      timetableDate?: string;
+      firstExamDate?: string;
+      lastExamDate: string;
+      resultDeclarationDate?: string;
+      papers?: ExamPaperSlot[];
+      notes?: string;
+    }>;
+    sourceFile?: { fileName: string; mimeType: string; dataBase64: string } | null;
+  }) => Promise<ExamScheduleRecord[]>;
+  syncExamsFromStoredResults: () => Promise<{ linkedCount: number }>;
+  updateExamSchedule: (
+    examId: string,
+    patch: Partial<{
+      title: string;
+      course: string;
+      batch: string;
+      semester: number;
+      academicYear: string;
+      examSession: string;
+      examTime: string;
+      regulationWef: string;
+      firstExamDate: string;
+      lastExamDate: string;
+      resultDeclarationDate: string;
+      papers: ExamPaperSlot[];
+      notes: string;
+    }>,
+  ) => Promise<ExamScheduleRecord>;
+  deleteExamSchedule: (examId: string) => Promise<void>;
+  fetchExamTimetableFile: (examId: string) => Promise<{ blob: Blob; mimeType: string; fileName: string }>;
+  fetchLocalLlmStatus: () => Promise<{
+    online: boolean;
+    baseUrl: string;
+    configuredModel: string;
+    activeModel: string;
+    modelInstalled: boolean;
+    installedModels: Array<{
+      name: string;
+      sizeBytes: number;
+      parameterSize: string;
+      quantization: string;
+      modifiedAt: string;
+    }>;
+    recommendedModels: Array<{ name: string; sizeLabel: string; note: string }>;
+    error: string | null;
+    embeddingModel?: string | null;
+    dbProfile?: Record<string, unknown>;
+    schemaSummary?: Record<string, unknown>;
+    ragDocumentCount?: number;
+    ragChunkCount?: number;
+    webKnowledgeCount?: number;
+  }>;
+  selectLocalLlmModel: (model: string) => Promise<string>;
+  askLocalLlm: (input: {
+    mode: 'search' | 'summary' | 'notice';
+    prompt?: string;
+    noticeType?: string;
+    cohortCourse?: string;
+    cohortBatch?: string;
+    overrideFilters?: Record<string, unknown>;
+    allowWebLearning?: boolean;
+  }) => Promise<Record<string, unknown>>;
+  sendAiChatMessage: (input: {
+    conversationId?: string;
+    prompt: string;
+    attachment?: { fileName: string; mimeType?: string; dataBase64: string } | null;
+    overrideFilters?: Record<string, unknown> | null;
+  }) => Promise<Record<string, unknown>>;
+  fetchAiConversations: () => Promise<Array<Record<string, unknown>>>;
+  createAiConversation: (title?: string) => Promise<Record<string, unknown>>;
+  fetchAiConversationMessages: (conversationId: string) => Promise<{
+    conversation: Record<string, unknown>;
+    messages: Array<Record<string, unknown>>;
+  }>;
+  deleteAiConversation: (conversationId: string) => Promise<void>;
+  submitAiMessageFeedback: (input: {
+    messageId: string;
+    rating: -1 | 0 | 1;
+    note?: string;
+    approveAsMemory?: boolean;
+  }) => Promise<Record<string, unknown>>;
+  fetchAiRagDocuments: () => Promise<Array<Record<string, unknown>>>;
+  indexAiRagDocument: (input: {
+    title?: string;
+    docType?: string;
+    sourceName?: string;
+    contentText?: string;
+    fileName?: string;
+    mimeType?: string;
+    dataBase64?: string;
+  }) => Promise<Record<string, unknown>>;
+  deleteAiRagDocument: (id: string) => Promise<void>;
+  fetchAiSchema: (refresh?: boolean) => Promise<Record<string, unknown>>;
+  fetchLocalLlmMemories: () => Promise<Array<Record<string, unknown>>>;
+  saveLocalLlmMemory: (input: {
+    kind: 'query_example' | 'term_rule' | 'insight_note';
+    questionPattern: string;
+    filters: Record<string, unknown>;
+    ruleNote?: string;
+  }) => Promise<Record<string, unknown>>;
+  deleteLocalLlmMemory: (id: string) => Promise<void>;
+  fetchLocalLlmKnowledge: () => Promise<Array<Record<string, unknown>>>;
+  researchExternalTopic: (input: {
+    topic: string;
+    sourceUrl?: string;
+  }) => Promise<Record<string, unknown>>;
+  runAutonomousWebLearning: (maxTopics?: number) => Promise<Record<string, unknown>>;
+  deleteLocalLlmKnowledge: (id: string) => Promise<void>;
+  bulkApplyStudentPatches: (
+    updates: Array<{ studentId: string; patch: Partial<StudentRecord> }>,
+    reason: string,
+  ) => Promise<number>;
+  saveManualResults: (input: {
+    studentId: string;
+    semester: number;
+    session: string;
+    isRegularSemesterEntry?: boolean;
+    papers: {
+      id?: string;
+      paperCode: string;
+      subject: string;
+      internalMarks: number;
+      externalMarks: number;
+      credits: number;
+      isAbsent: boolean;
+      overrideGrade?: string;
+      attemptMode: 'Regular' | 'Supplementary' | 'Revaluation';
+      attempts?: number;
+    }[];
+  }) => Promise<{ savedCount: number; cgpa: number; arrearsCount: number; autoDiscontinued: boolean }>;
+
+  aknuJob: AknuBatchJobStatus | null;
+  runAknuSync: (course: string, batch: string, which: string) => Promise<SyncLogRecord>;
+  runSelectedAknuSync: (options: {
+    regNos: string[];
+    regularRegNos: string[];
+    expectedSemester?: number;
+    labelCourse: string;
+    labelBatch: string;
+  }) => Promise<SyncLogRecord & { discontinuedCount: number }>;
+  cancelAknuSync: () => Promise<void>;
+  fetchSingleStudentFromAknu: (
+    studentId: string,
+    options?: { isRegularBatchCheck?: boolean; expectedSemester?: number },
+  ) => Promise<{
+    papers: number;
+    added: number;
+    updated: number;
+    kept: number;
+    partial: boolean;
+    note: string;
+  }>;
+  lookupAknuLive: (regNo: string, includeAll: boolean) => Promise<AknuLookupResponse>;
+  saveAknuLookupToRecords: (
+    regNo: string,
+    parsed: { rows: AknuIncomingRow[]; name: string; partial: boolean; note: string },
+    options?: { isRegularBatchCheck?: boolean; expectedSemester?: number },
+  ) => Promise<{ studentId: string; added: number; updated: number; kept: number }>;
+
+  toast: string | null;
+  showToast: (msg: string) => void;
+}
+
+const RecordsContext = createContext<RecordsContextValue | null>(null);
+
+function sanitizeId(raw: string): string {
+  return raw.replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 64) || `rec_${Date.now()}`;
+}
+
+function truncateStr(val: unknown, max: number): string {
+  return String(val ?? '').trim().slice(0, max);
+}
+
+function parseDobMonthDay(dob: string): { dobMonth?: number; dobDay?: number } {
+  const clean = String(dob || '').trim();
+  if (!clean) return {};
+  const monthNames = ['jan', 'feb', 'mar', 'apr', 'may', 'jun', 'jul', 'aug', 'sep', 'oct', 'nov', 'dec'];
+  const textMatch = /(\d{1,2})[\s\-/.]+([a-z]{3,9})/i.exec(clean);
+  if (textMatch) {
+    const mIdx = monthNames.indexOf(textMatch[2].toLowerCase().slice(0, 3));
+    if (mIdx >= 0) {
+      return { dobMonth: mIdx + 1, dobDay: Number(textMatch[1]) || undefined };
+    }
+  }
+  const isoMatch = /^(\d{4})-(\d{1,2})-(\d{1,2})$/.exec(clean);
+  if (isoMatch) {
+    return { dobMonth: Number(isoMatch[2]) || undefined, dobDay: Number(isoMatch[3]) || undefined };
+  }
+  const dmyMatch = /^(\d{1,2})[/-](\d{1,2})[/-](\d{2,4})$/.exec(clean);
+  if (dmyMatch) {
+    return { dobMonth: Number(dmyMatch[2]) || undefined, dobDay: Number(dmyMatch[1]) || undefined };
+  }
+  return {};
+}
+
+function buildStudentRecordDefaults(params: {
+  id: string;
+  ownerId?: string;
+  regNo: string;
+  fullName: string;
+  course: string;
+  batch?: string;
+  lastSynced: string;
+  overrides?: Partial<StudentRecord>;
+}): StudentRecord {
+  const decoded = decodeRegNo(params.regNo);
+  const course = normProgramme(params.course, params.regNo);
+  const batch = params.batch?.trim() || decoded.batchLabel || defaultBatchForCourse(course);
+  const cKey = courseKeyOf(course, params.regNo);
+  const ov = params.overrides || {};
+  const cgpa = Number(ov.cgpa) || 0;
+  const arrearsCount = Number(ov.arrearsCount) || 0;
+  const semestersEntered = Number(ov.semestersEntered) || 0;
+  const dob = (ov.dob || '').trim();
+  const parsedDob = parseDobMonthDay(dob);
+  const admissionYear = decoded.batchYear || String(new Date().getFullYear());
+
+  const doorNo = ov.doorNo?.trim() || '';
+  const street = ov.street?.trim() || '';
+  const areaLocation = ov.areaLocation?.trim() || '';
+  const villageTown = ov.villageTown?.trim() || '';
+  const mandal = ov.mandal?.trim() || '';
+  const composedDoorStreet = [doorNo, street].filter(Boolean).join(', ');
+  const composedAreaMandal = [areaLocation, villageTown, mandal].filter(Boolean).join(', ');
+
+  const interBoardName = ov.interBoardName?.trim() || '';
+  const interOtherBoardName = ov.interOtherBoardName?.trim() || '';
+  const interPassedYearMonth = ov.interPassedYearMonth?.trim() || '';
+  const interBoardEffective =
+    interOtherBoardName && (!interBoardName || /^other$/i.test(interBoardName))
+      ? interOtherBoardName
+      : [interBoardName, interOtherBoardName].filter(Boolean).join(' / ');
+  const composedInterBoardYear = [interBoardEffective, interPassedYearMonth].filter(Boolean).join(' · ');
+
+  const sscBoardName = ov.sscBoardName?.trim() || '';
+  const sscOtherBoardName = ov.sscOtherBoardName?.trim() || '';
+  const sscPassedYearMonth = ov.sscPassedYearMonth?.trim() || '';
+  const sscBoardEffective =
+    sscOtherBoardName && (!sscBoardName || /^other$/i.test(sscBoardName))
+      ? sscOtherBoardName
+      : [sscBoardName, sscOtherBoardName].filter(Boolean).join(' / ');
+  const composedSscBoardYear = [sscBoardEffective, sscPassedYearMonth].filter(Boolean).join(' · ');
+
+  const formEmail = (ov.formEmail || '').trim().toLowerCase();
+  const email = (ov.email || formEmail || '').trim().toLowerCase();
+  const alternateMobile = ov.alternateMobile ? cleanPhone(ov.alternateMobile) : '';
+  const parentMobile = ov.parentMobile ? cleanPhone(ov.parentMobile) : alternateMobile;
+
+  // Derive approximate age from DOB if not explicitly stored
+  let computedAge = Number(ov.age) || 0;
+  if (!computedAge && dob) {
+    const yearMatch = /\b(19|20)\d{2}\b/.exec(dob);
+    if (yearMatch) {
+      const birthYear = Number(yearMatch[0]);
+      const diff = new Date().getFullYear() - birthYear;
+      if (diff >= 15 && diff <= 80) computedAge = diff;
+    }
+  }
+
+  const record: StudentRecord = {
+    id: params.id,
+    ownerId: ov.ownerId ?? params.ownerId,
+    regNo: params.regNo,
+    admissionNo: ov.admissionNo?.trim() || `RGIL/${admissionYear}/${params.regNo.slice(-3)}`,
+    fullName: params.fullName,
+    course,
+    batch,
+    status: ov.status || 'Provisional',
+    cgpa,
+    percentage: ov.percentage ?? (cgpa > 0 ? Number((cgpa * 10).toFixed(2)) : 0),
+    studentClass: ov.studentClass || classifyStudentClass(cKey, cgpa, arrearsCount, semestersEntered),
+    semestersEntered,
+    totalSemesters: ov.totalSemesters || totalSemestersForCourse(course),
+    arrearsCount,
+    discontinuedReason: ov.discontinuedReason || '',
+    discontinuedSemester: ov.discontinuedSemester || 0,
+    breakOfStudyAvailed: Boolean(ov.breakOfStudyAvailed),
+    statusManuallyEdited: Boolean(ov.statusManuallyEdited),
+    originalBatch: ov.originalBatch || '',
+    readmissionOrderId: ov.readmissionOrderId || '',
+    readmissionOrderNo: ov.readmissionOrderNo || '',
+    readmissionDate: ov.readmissionDate || '',
+    readmittedAcademicYear: ov.readmittedAcademicYear || '',
+    readmittedSemester: ov.readmittedSemester || 0,
+    breakOfStudyYears: ov.breakOfStudyYears || '',
+    readmissionRemarks: ov.readmissionRemarks || '',
+    transferStatus: ov.transferStatus || '',
+    transferCollege: ov.transferCollege || '',
+    lawcetHallTicket: ov.lawcetHallTicket?.trim() || '',
+    lawcetRank: Number(ov.lawcetRank) || 0,
+    admissionCategory: ov.admissionCategory ? cleanAdmissionCategory(ov.admissionCategory) : '',
+    specialCategory: ov.specialCategory?.trim() || '',
+    scholarship: ov.scholarship?.trim() || '',
+    allotmentOrderUrl: ov.allotmentOrderUrl?.trim() || '',
+    passportPhotoUrl: ov.passportPhotoUrl?.trim() || '',
+    formEmail,
+    gender: ov.gender?.trim() || '',
+    dob,
+    dobMonth: ov.dobMonth ?? parsedDob.dobMonth,
+    dobDay: ov.dobDay ?? parsedDob.dobDay,
+    age: computedAge,
+    bloodGroup: ov.bloodGroup ? bloodCanon(ov.bloodGroup) : '',
+    caste: ov.caste?.trim() || '',
+    subCaste: ov.subCaste?.trim() || '',
+    aadhaarMasked: ov.aadhaarMasked?.trim() || '',
+    aadhaarName: ov.aadhaarName?.trim() || '',
+    identificationMarks: ov.identificationMarks?.trim() || '',
+    apaarId: ov.apaarId?.trim() || '',
+    fatherName: ov.fatherName?.trim() || '',
+    motherName: ov.motherName?.trim() || '',
+    parentMobile,
+    alternateMobile,
+    occupation: ov.occupation?.trim() || '',
+    doorNo,
+    street,
+    areaLocation,
+    villageTown,
+    mandal,
+    doorStreet: ov.doorStreet?.trim() || composedDoorStreet,
+    areaMandal: ov.areaMandal?.trim() || composedAreaMandal,
+    district: ov.district ? cleanDistrict(ov.district) : '',
+    state: ov.state ? cleanState(ov.state) : 'Andhra Pradesh',
+    pinCode: ov.pinCode?.trim() || '',
+    mobile: ov.mobile ? cleanPhone(ov.mobile) : '',
+    email,
+    degreeCourseName: ov.degreeCourseName?.trim() || '',
+    degreeBranch: ov.degreeBranch?.trim() || '',
+    degreeHallTicket: ov.degreeHallTicket?.trim() || '',
+    degreeCgpaPercentage: ov.degreeCgpaPercentage?.trim() || '',
+    degreePassedYearMonth: ov.degreePassedYearMonth?.trim() || '',
+    degreeCollegeName: ov.degreeCollegeName?.trim() || '',
+    degreeUniversity: ov.degreeUniversity?.trim() || '',
+    interBoardName,
+    interOtherBoardName,
+    interHallTicket: ov.interHallTicket?.trim() || '',
+    interPassedYearMonth,
+    interInstitution: ov.interInstitution?.trim() || '',
+    interBoardYear: ov.interBoardYear?.trim() || composedInterBoardYear,
+    interGroup: ov.interGroup?.trim() || '',
+    interMarks: ov.interMarks?.trim() || '',
+    interPercentage: ov.interPercentage?.trim() || '',
+    sscBoardName,
+    sscOtherBoardName,
+    sscPassedYearMonth,
+    sscSchool: ov.sscSchool?.trim() || '',
+    sscBoardYear: ov.sscBoardYear?.trim() || composedSscBoardYear,
+    sscMedium: ov.sscMedium?.trim() || '',
+    sscHallTicket: ov.sscHallTicket?.trim() || '',
+    sscGpa: ov.sscGpa?.trim() || '',
+    flaggedIssue: '',
+    lastSynced: params.lastSynced,
+    deleted: false,
+  };
+  record.flaggedIssue = deriveIssue(record);
+  return record;
+}
+
+function deriveIssue(s: StudentRecord): IssueType {
+  if (!s.aadhaarMasked || !s.aadhaarMasked.trim()) return 'Missing Aadhaar';
+  if (!s.mobile || !s.mobile.trim()) return 'Missing mobile';
+  if (!s.dob || !s.dob.trim()) return 'Missing DOB';
+  if (s.district === 'Kakinada Urban' || s.district === 'E.G. Dist') return 'District variant';
+  return '';
+}
+
+export const RecordsProvider: React.FC<{ children: React.ReactNode }> = ({ children }) => {
+  // Session persists across refreshes via server-managed HttpOnly cookie; optional Bearer token kept strictly in JS memory
+  const tokenRef = useRef<string | null>(null);
+  const hasSessionRef = useRef<boolean>(false);
+
+  const [user, setUser] = useState<AuthUser | null>(null);
+  const [authReady, setAuthReady] = useState(false);
+  const [needsInitialSetup, setNeedsInitialSetup] = useState(false);
+  const [isLoadingRecords, setIsLoadingRecords] = useState(false);
+
+  const [staffUsers, setStaffUsers] = useState<AuthUser[]>([]);
+  const [auditLogs, setAuditLogs] = useState<AuditLogRecord[]>([]);
+
+  const [students, setStudents] = useState<StudentRecord[]>([]);
+  const [results, setResults] = useState<PaperResultRecord[]>([]);
+  const [syncLogs, setSyncLogs] = useState<SyncLogRecord[]>([]);
+  const [savedReadmissionOrders, setSavedReadmissionOrders] = useState<SavedReadmissionOrder[]>([]);
+  const [examSchedules, setExamSchedules] = useState<ExamScheduleRecord[]>([]);
+  const [aknuJob, setAknuJob] = useState<AknuBatchJobStatus | null>(null);
+
+  const [currentPage, setCurrentPage] = useState<NavPage>('dashboard');
+  const [selectedStudentId, setSelectedStudentId] = useState<string>('');
+  const [studentPreset, setStudentPreset] = useState<StudentFilterPreset>({});
+  const [toast, setToast] = useState<string | null>(null);
+
+  const showToast = useCallback((msg: string) => {
+    setToast(msg);
+  }, []);
+
+  useEffect(() => {
+    if (!toast) return;
+    const t = setTimeout(() => setToast(null), 4000);
+    return () => clearTimeout(t);
+  }, [toast]);
+
+  const navigate = useCallback(
+    (page: NavPage, options?: { studentId?: string; preset?: StudentFilterPreset }) => {
+      if (options?.studentId) setSelectedStudentId(options.studentId);
+      setStudentPreset(options?.preset ?? {});
+      setCurrentPage(page);
+      window.scrollTo({ top: 0, behavior: 'smooth' });
+    },
+    [],
+  );
+
+  const clearClientSession = useCallback(() => {
+    tokenRef.current = null;
+    hasSessionRef.current = false;
+    setUser(null);
+    setStaffUsers([]);
+    setAuditLogs([]);
+    setStudents([]);
+    setResults([]);
+    setSyncLogs([]);
+    setSavedReadmissionOrders([]);
+    setExamSchedules([]);
+    setAknuJob(null);
+    setCurrentPage('dashboard');
+    setStudentPreset({});
+    setSelectedStudentId('');
+  }, []);
+
+  const apiFetch = useCallback(
+    async <T = Record<string, unknown>>(url: string, init?: RequestInit): Promise<T> => {
+      const token = tokenRef.current;
+      const res = await fetch(url, {
+        credentials: 'same-origin',
+        ...init,
+        headers: {
+          'Content-Type': 'application/json',
+          'X-Requested-With': 'RGIL-Portal',
+          ...(token ? { Authorization: `Bearer ${token}` } : {}),
+          ...(init?.headers || {}),
+        },
+      });
+      const json = (await res.json().catch(() => ({}))) as { ok?: boolean; error?: string } & T;
+      if (res.status === 401 && (token || hasSessionRef.current)) {
+        clearClientSession();
+        throw new Error(json.error || 'Session expired. Please sign in again.');
+      }
+      if (!res.ok || json.ok === false) {
+        throw new Error(json.error || `Request failed (HTTP ${res.status})`);
+      }
+      return json;
+    },
+    [clearClientSession],
+  );
+
+  const loadWorkspaceData = useCallback(
+    async (authedUser: AuthUser) => {
+      setIsLoadingRecords(true);
+      try {
+        const data = await apiFetch<{
+          students: StudentRecord[];
+          results: PaperResultRecord[];
+          syncLogs: SyncLogRecord[];
+        }>('/api/records');
+        setStudents(data.students || []);
+        setResults(data.results || []);
+        setSyncLogs(data.syncLogs || []);
+
+        try {
+          const ordersResp = await apiFetch<{ orders: SavedReadmissionOrder[] }>('/api/readmissions/orders');
+          setSavedReadmissionOrders(ordersResp.orders || []);
+        } catch {
+          setSavedReadmissionOrders([]);
+        }
+
+        try {
+          const examsResp = await apiFetch<{ exams: ExamScheduleRecord[] }>('/api/exams');
+          setExamSchedules(examsResp.exams || []);
+        } catch {
+          setExamSchedules([]);
+        }
+
+        if (authedUser.role === 'super_admin') {
+          const staffResp = await apiFetch<{ users: AuthUser[] }>('/api/admin/users');
+          setStaffUsers(staffResp.users || []);
+        }
+      } catch (err) {
+        showToast(err instanceof Error ? err.message : 'Unable to load records from server.');
+      } finally {
+        setIsLoadingRecords(false);
+      }
+    },
+    [apiFetch, showToast],
+  );
+
+  // Check if Super Admin has been initialized and restore active HttpOnly cookie session on page refresh
+  useEffect(() => {
+    let cancelled = false;
+    async function checkStatusAndRestoreSession() {
+      try {
+        const res = await fetch('/api/auth/status', {
+          credentials: 'same-origin',
+          headers: { 'X-Requested-With': 'RGIL-Portal' },
+        });
+        const json = (await res.json().catch(() => ({}))) as {
+          ok?: boolean;
+          initialized?: boolean;
+        };
+        if (cancelled) return;
+        const needsSetup = json.initialized === false;
+        setNeedsInitialSetup(needsSetup);
+
+        if (!needsSetup) {
+          const meRes = await fetch('/api/auth/me', {
+            credentials: 'same-origin',
+            headers: { 'X-Requested-With': 'RGIL-Portal' },
+          });
+          if (!cancelled && meRes.ok) {
+            const meJson = (await meRes.json().catch(() => ({}))) as {
+              ok?: boolean;
+              user?: AuthUser;
+            };
+            if (meJson.ok && meJson.user) {
+              hasSessionRef.current = true;
+              setUser(meJson.user);
+              setAuthReady(true);
+              await loadWorkspaceData(meJson.user);
+              return;
+            }
+          }
+        }
+      } catch {
+        if (!cancelled) setNeedsInitialSetup(false);
+      } finally {
+        if (!cancelled) setAuthReady(true);
+      }
+    }
+    void checkStatusAndRestoreSession();
+    return () => {
+      cancelled = true;
+    };
+  }, [loadWorkspaceData]);
+
+  const isSuperAdmin = user?.role === 'super_admin';
+  const permissions: UserPermissions = useMemo(
+    () => (user ? user.permissions : EMPTY_PERMISSIONS),
+    [user],
+  );
+
+  const hasPermission = useCallback(
+    (perm: keyof UserPermissions): boolean => {
+      if (!user) return false;
+      if (user.role === 'super_admin') return true;
+      return Boolean(user.permissions[perm]);
+    },
+    [user],
+  );
+
+  const initializeSuperAdmin = useCallback(
+    async (input: { username: string; fullName: string; password: string }) => {
+      const resp = await apiFetch<{ token: string; user: AuthUser }>('/api/auth/setup', {
+        method: 'POST',
+        body: JSON.stringify(input),
+      });
+      tokenRef.current = resp.token;
+      hasSessionRef.current = true;
+      setUser(resp.user);
+      setNeedsInitialSetup(false);
+      showToast(`Super Admin "${resp.user.username}" created and signed in.`);
+      await loadWorkspaceData(resp.user);
+    },
+    [apiFetch, loadWorkspaceData, showToast],
+  );
+
+  const signIn = useCallback(
+    async (username: string, password: string) => {
+      const resp = await apiFetch<{ token: string; user: AuthUser }>('/api/auth/login', {
+        method: 'POST',
+        body: JSON.stringify({ username: username.trim(), password }),
+      });
+      tokenRef.current = resp.token;
+      hasSessionRef.current = true;
+      setUser(resp.user);
+      setNeedsInitialSetup(false);
+      showToast(`Signed in as ${resp.user.fullName}`);
+      await loadWorkspaceData(resp.user);
+    },
+    [apiFetch, loadWorkspaceData, showToast],
+  );
+
+  const signOutUser = useCallback(async () => {
+    try {
+      if (tokenRef.current || hasSessionRef.current) {
+        await apiFetch('/api/auth/logout', { method: 'POST' });
+      }
+    } catch {
+      // Clear local session regardless of network error
+    } finally {
+      clearClientSession();
+      showToast('Signed out');
+    }
+  }, [apiFetch, clearClientSession, showToast]);
+
+  const changeOwnCredentials = useCallback(
+    async (input: {
+      currentPassword: string;
+      newPassword?: string;
+      newUsername?: string;
+      newFullName?: string;
+    }) => {
+      const resp = await apiFetch<{ user: AuthUser }>('/api/auth/change-credentials', {
+        method: 'POST',
+        body: JSON.stringify(input),
+      });
+      setUser(resp.user);
+      if (resp.user.role === 'super_admin') {
+        setStaffUsers((prev) => prev.map((u) => (u.id === resp.user.id ? resp.user : u)));
+      }
+      showToast('Credentials updated. Other active sessions were signed out.');
+    },
+    [apiFetch, showToast],
+  );
+
+  const refreshStaffUsers = useCallback(async () => {
+    if (!isSuperAdmin) return;
+    const resp = await apiFetch<{ users: AuthUser[] }>('/api/admin/users');
+    setStaffUsers(resp.users || []);
+  }, [apiFetch, isSuperAdmin]);
+
+  const refreshAuditLogs = useCallback(async () => {
+    if (!isSuperAdmin) return;
+    const resp = await apiFetch<{ logs: AuditLogRecord[] }>('/api/admin/audit-logs?limit=150');
+    setAuditLogs(resp.logs || []);
+  }, [apiFetch, isSuperAdmin]);
+
+  const createStaffUser = useCallback(
+    async (input: {
+      username: string;
+      fullName: string;
+      password: string;
+      role: UserRole;
+      mustChangePassword?: boolean;
+      permissions: UserPermissions;
+    }) => {
+      const resp = await apiFetch<{ user: AuthUser }>('/api/admin/users', {
+        method: 'POST',
+        body: JSON.stringify(input),
+      });
+      setStaffUsers((prev) =>
+        [...prev.filter((u) => u.id !== resp.user.id), resp.user].sort(
+          (a, b) =>
+            (a.role === 'super_admin' ? 0 : 1) - (b.role === 'super_admin' ? 0 : 1) ||
+            a.username.localeCompare(b.username),
+        ),
+      );
+      showToast(`Created account "${resp.user.username}"`);
+      return resp.user;
+    },
+    [apiFetch, showToast],
+  );
+
+  const updateStaffUser = useCallback(
+    async (
+      userId: string,
+      patch: {
+        fullName?: string;
+        role?: UserRole;
+        isActive?: boolean;
+        unlockAccount?: boolean;
+        resetPassword?: string;
+        mustChangePassword?: boolean;
+        permissions?: Partial<UserPermissions>;
+      },
+    ) => {
+      const resp = await apiFetch<{ user: AuthUser }>(`/api/admin/users/${encodeURIComponent(userId)}`, {
+        method: 'PATCH',
+        body: JSON.stringify(patch),
+      });
+      setStaffUsers((prev) => prev.map((u) => (u.id === userId ? resp.user : u)));
+      if (user && user.id === userId) {
+        setUser(resp.user);
+      }
+      showToast(`Updated access for "${resp.user.username}"`);
+    },
+    [apiFetch, showToast, user],
+  );
+
+  const deleteStaffUser = useCallback(
+    async (userId: string) => {
+      const target = staffUsers.find((u) => u.id === userId);
+      await apiFetch(`/api/admin/users/${encodeURIComponent(userId)}`, {
+        method: 'DELETE',
+      });
+      setStaffUsers((prev) => prev.filter((u) => u.id !== userId));
+      showToast(`Deleted user "${target?.username || userId}"`);
+    },
+    [apiFetch, showToast, staffUsers],
+  );
+
+  const revokeStaffSessions = useCallback(
+    async (userId: string) => {
+      await apiFetch(`/api/admin/users/${encodeURIComponent(userId)}/revoke-sessions`, {
+        method: 'POST',
+      });
+      setStaffUsers((prev) =>
+        prev.map((u) => (u.id === userId ? { ...u, activeSessions: u.id === user?.id ? 1 : 0 } : u)),
+      );
+      showToast('Active sessions signed out');
+    },
+    [apiFetch, showToast, user?.id],
+  );
+
+  const activeStudents = useMemo(
+    () =>
+      students
+        .filter((s) => !s.deleted)
+        .map((s) => {
+          // Always reflect the updated university CGPA classification rules dynamically
+          const cKey = courseKeyOf(s.course, s.regNo);
+          const nextClass = classifyStudentClass(cKey, s.cgpa, s.arrearsCount, s.semestersEntered);
+          if (nextClass === s.studentClass) return s;
+          return { ...s, studentClass: nextClass };
+        }),
+    [students],
+  );
+
+  const selectedStudent = useMemo(
+    () =>
+      activeStudents.find((s) => s.id === selectedStudentId || s.regNo === selectedStudentId) ||
+      activeStudents[0],
+    [activeStudents, selectedStudentId],
+  );
+
+  const flaggedStudents = useMemo(
+    () => activeStudents.filter((s) => Boolean(s.flaggedIssue)),
+    [activeStudents],
+  );
+
+  const decemberBirthdays = useMemo(
+    () =>
+      activeStudents
+        .filter((s) => s.dobMonth === 12 || s.dob.toLowerCase().includes('dec'))
+        .sort((a, b) => (a.dobDay ?? 99) - (b.dobDay ?? 99)),
+    [activeStudents],
+  );
+
+  const cohortSummaries = useMemo<CohortSummary[]>(() => {
+    const groups = new Map<string, StudentRecord[]>();
+    for (const s of activeStudents) {
+      const key = `${s.course}::${s.batch}`;
+      const list = groups.get(key) || [];
+      list.push(s);
+      groups.set(key, list);
+    }
+    return Array.from(groups.entries())
+      .map(([key, list]) => {
+        const [course, batch] = key.split('::');
+        const enrolled = list.length;
+        const withArrears = list.filter((s) => s.arrearsCount > 0 || s.status === 'Arrears').length;
+        const discontinued = list.filter((s) => s.status === 'Discontinued').length;
+        const passedAll = Math.max(0, enrolled - withArrears - discontinued);
+        const passRate = enrolled > 0 ? Number(((passedAll / enrolled) * 100).toFixed(1)) : 0;
+        const ranked = list.filter((s) => s.cgpa > 0);
+        const avgCgpa =
+          ranked.length > 0
+            ? Number((ranked.reduce((acc, s) => acc + s.cgpa, 0) / ranked.length).toFixed(2))
+            : 0;
+        const allFinal = enrolled > 0 && list.every((s) => s.status === 'Final');
+        return {
+          course,
+          batch,
+          enrolled,
+          passedAll,
+          withArrears,
+          discontinued,
+          passRate,
+          avgCgpa,
+          status: (allFinal ? 'Final' : 'Provisional') as 'Final' | 'Provisional',
+        };
+      })
+      .sort((a, b) => b.batch.localeCompare(a.batch) || a.course.localeCompare(b.course));
+  }, [activeStudents]);
+
+  const metrics = useMemo(() => {
+    const totalEnrolled = activeStudents.length;
+    const discontinuedCount = activeStudents.filter((s) => s.status === 'Discontinued').length;
+    const pendingArrears = activeStudents.filter((s) => s.arrearsCount > 0 || s.status === 'Arrears').length;
+    const clearedAll = Math.max(0, totalEnrolled - pendingArrears - discontinuedCount);
+    const overallPassRate =
+      totalEnrolled > 0 ? `${((clearedAll / totalEnrolled) * 100).toFixed(1)}%` : '0.0%';
+    const correctionsCount = flaggedStudents.length;
+
+    const totalPapers = results.length;
+    const passedPapers = results.filter((r) => r.status === 'Pass').length;
+    const failedOrAbsentPapers = totalPapers - passedPapers;
+    const paperPassRate = totalPapers > 0 ? `${((passedPapers / totalPapers) * 100).toFixed(1)}%` : '0.0%';
+
+    const rankedStudents = activeStudents.filter((s) => s.cgpa > 0);
+    const avgCgpa =
+      rankedStudents.length > 0
+        ? (rankedStudents.reduce((a, b) => a + b.cgpa, 0) / rankedStudents.length).toFixed(2)
+        : '0.00';
+
+    const dataHealthPct =
+      totalEnrolled > 0
+        ? `${(((totalEnrolled - correctionsCount) / totalEnrolled) * 100).toFixed(1)}%`
+        : '100%';
+
+    return {
+      totalEnrolled,
+      clearedAll,
+      pendingArrears,
+      overallPassRate,
+      correctionsCount,
+      totalPapers,
+      passedPapers,
+      failedOrAbsentPapers,
+      paperPassRate,
+      avgCgpa,
+      rankedStudentsCount: rankedStudents.length,
+      dataHealthPct,
+      discontinuedCount,
+    };
+  }, [activeStudents, flaggedStudents.length, results]);
+
+  const addStudent = useCallback(
+    async (
+      input: Partial<StudentRecord> & {
+        regNo: string;
+        fullName: string;
+        course: string;
+        batch: string;
+      },
+    ) => {
+      if (!hasPermission('canAdd')) {
+        const err = new Error('You do not have permission to add students.');
+        showToast(err.message);
+        throw err;
+      }
+      const cleanReg = input.regNo.trim().replace(/\s+/g, '');
+      const id = sanitizeId(cleanReg);
+      const newStudent = buildStudentRecordDefaults({
+        id,
+        ownerId: user?.id,
+        regNo: cleanReg,
+        fullName: input.fullName.trim().replace(/\s+/g, ' '),
+        course: input.course,
+        batch: input.batch,
+        lastSynced: 'Added manually · Verified',
+        overrides: input,
+      });
+
+      const resp = await apiFetch<{ student: StudentRecord }>('/api/students', {
+        method: 'POST',
+        body: JSON.stringify(newStudent),
+      });
+      const saved = resp.student || newStudent;
+      setStudents((prev) => [saved, ...prev.filter((s) => s.id !== saved.id)]);
+      showToast(`Added ${saved.fullName} (${saved.regNo})`);
+    },
+    [apiFetch, hasPermission, showToast, user?.id],
+  );
+
+  const updateStudent = useCallback(
+    async (studentId: string, patch: Partial<StudentRecord>) => {
+      if (!hasPermission('canEdit')) {
+        const err = new Error('You do not have permission to edit student details.');
+        showToast(err.message);
+        throw err;
+      }
+      const existing = students.find((s) => s.id === studentId || s.regNo === studentId);
+      if (!existing) return;
+
+      if (existing.status === 'Discontinued' && patch.status && patch.status !== 'Discontinued') {
+        const err = new Error(
+          'Manual status editing is disabled for Discontinued students. Upload a verified original AKNU Readmission Order (PDF or scan) to reinstate.',
+        );
+        showToast(err.message);
+        throw err;
+      }
+
+      const normalizedPatch: Partial<StudentRecord> = { ...patch };
+      if (typeof normalizedPatch.mobile === 'string') {
+        normalizedPatch.mobile = cleanPhone(normalizedPatch.mobile);
+      }
+      if (typeof normalizedPatch.bloodGroup === 'string') {
+        normalizedPatch.bloodGroup = bloodCanon(normalizedPatch.bloodGroup);
+      }
+      const merged: StudentRecord = { ...existing, ...normalizedPatch };
+      merged.flaggedIssue = deriveIssue(merged);
+
+      const resp = await apiFetch<{ student: StudentRecord }>(
+        `/api/students/${encodeURIComponent(existing.id)}`,
+        {
+          method: 'PUT',
+          body: JSON.stringify(merged),
+        },
+      );
+      const saved = resp.student || merged;
+      setStudents((prev) => prev.map((s) => (s.id === existing.id ? saved : s)));
+      showToast('Saved changes');
+    },
+    [apiFetch, hasPermission, showToast, students],
+  );
+
+  const setStudentDiscontinuation = useCallback(
+    async (
+      studentId: string,
+      input: {
+        status: StudentStatus;
+        discontinuedReason?: string;
+        discontinuedSemester?: number;
+        breakOfStudyAvailed?: boolean;
+        statusManuallyEdited?: boolean;
+      },
+    ) => {
+      if (!hasPermission('canEdit')) {
+        const err = new Error('You do not have permission to change student status.');
+        showToast(err.message);
+        throw err;
+      }
+      const existing = students.find((s) => s.id === studentId || s.regNo === studentId);
+      if (!existing) return;
+
+      if (existing.status === 'Discontinued' && input.status !== 'Discontinued') {
+        const err = new Error(
+          'Manual status editing is disabled for Discontinued students. Upload a verified original AKNU Readmission Order (PDF or scan) to reinstate.',
+        );
+        showToast(err.message);
+        throw err;
+      }
+
+      const merged: StudentRecord = {
+        ...existing,
+        status: input.status,
+        discontinuedReason:
+          input.status === 'Discontinued' ? truncateStr(input.discontinuedReason || '', 160) : '',
+        discontinuedSemester:
+          input.status === 'Discontinued' ? Number(input.discontinuedSemester) || 0 : 0,
+        breakOfStudyAvailed: Boolean(input.breakOfStudyAvailed),
+        statusManuallyEdited:
+          input.statusManuallyEdited !== undefined ? input.statusManuallyEdited : true,
+      };
+
+      const resp = await apiFetch<{ student: StudentRecord }>(
+        `/api/students/${encodeURIComponent(existing.id)}`,
+        {
+          method: 'PUT',
+          body: JSON.stringify(merged),
+        },
+      );
+      const saved = resp.student || merged;
+      setStudents((prev) => prev.map((s) => (s.id === existing.id ? saved : s)));
+      showToast(
+        input.status === 'Discontinued'
+          ? 'Student marked as Discontinued'
+          : `Updated student status to ${input.status}`,
+      );
+    },
+    [apiFetch, hasPermission, showToast, students],
+  );
+
+  const reEvaluateStudentStatus = useCallback(
+    async (
+      studentId: string,
+      options?: { isRegularBatchCheck?: boolean; expectedSemester?: number },
+    ) => {
+      if (!hasPermission('canEdit')) {
+        const err = new Error('You do not have permission to update student status.');
+        showToast(err.message);
+        throw err;
+      }
+      const target = students.find((s) => s.id === studentId || s.regNo === studentId);
+      if (!target) return;
+
+      if (target.status === 'Discontinued') {
+        const err = new Error(
+          'Auto-evaluate is disabled for Discontinued students. Upload a verified original AKNU Readmission Order (PDF or scan) to reinstate.',
+        );
+        showToast(err.message);
+        throw err;
+      }
+
+      const stuPapers = results.filter((r) => r.studentId === target.id || r.regNo === target.regNo);
+      const evalRes = evaluateStudentDiscontinuation(stuPapers, {
+        isRegularBatchCheck: options?.isRegularBatchCheck,
+        expectedSemester: options?.expectedSemester,
+        fetchNotFound: options?.isRegularBatchCheck ? stuPapers.length === 0 : false,
+      });
+      const stats = summarizeStudentPapers(stuPapers, target.course, target.regNo, target.batch);
+      const semestersEntered = Math.max(stats.semestersEntered, target.semestersEntered || 0);
+      const arrears = stuPapers.length > 0 ? stats.arrearsCount : target.arrearsCount;
+      const nextStatus: StudentStatus = evalRes.discontinued
+        ? 'Discontinued'
+        : arrears > 0
+          ? 'Arrears'
+          : semestersEntered >= stats.totalSemesters
+            ? 'Final'
+            : 'Provisional';
+
+      const merged: StudentRecord = {
+        ...target,
+        status: nextStatus,
+        discontinuedReason: evalRes.discontinued ? evalRes.reason : '',
+        discontinuedSemester: evalRes.discontinued ? evalRes.semester || 0 : 0,
+        statusManuallyEdited: false,
+        semestersEntered,
+        totalSemesters: stats.totalSemesters,
+        arrearsCount: arrears,
+        cgpa: stuPapers.length > 0 ? stats.cgpa : target.cgpa,
+        percentage: stuPapers.length > 0 ? stats.percentage : target.percentage,
+        studentClass: stuPapers.length > 0 ? stats.studentClass : target.studentClass,
+      };
+
+      const resp = await apiFetch<{ student: StudentRecord }>(
+        `/api/students/${encodeURIComponent(target.id)}`,
+        {
+          method: 'PUT',
+          body: JSON.stringify(merged),
+        },
+      );
+      const saved = resp.student || merged;
+      setStudents((prev) => prev.map((s) => (s.id === target.id ? saved : s)));
+      showToast(
+        evalRes.discontinued
+          ? `Auto-evaluated: Discontinued (${evalRes.reason})`
+          : `Auto-evaluated: ${nextStatus} (Rule 9 satisfied)`,
+      );
+    },
+    [apiFetch, hasPermission, results, showToast, students],
+  );
+
+  const deleteStudent = useCallback(
+    async (studentId: string) => {
+      if (!hasPermission('canDelete')) {
+        const err = new Error('You do not have permission to delete students.');
+        showToast(err.message);
+        throw err;
+      }
+      await apiFetch(`/api/students/${encodeURIComponent(studentId)}`, {
+        method: 'DELETE',
+      });
+      setStudents((prev) =>
+        prev.map((s) => (s.id === studentId ? { ...s, deleted: true } : s)),
+      );
+      showToast('Student record removed');
+    },
+    [apiFetch, hasPermission, showToast],
+  );
+
+  const mergeFieldValues = useCallback(
+    async (
+      field: 'district' | 'caste' | 'admissionCategory',
+      variants: string[],
+      targetValue: string,
+    ): Promise<number> => {
+      if (!hasPermission('canEdit')) {
+        const err = new Error('You do not have permission to edit or merge records.');
+        showToast(err.message);
+        throw err;
+      }
+      const cleanTarget =
+        field === 'district'
+          ? cleanDistrict(targetValue)
+          : field === 'admissionCategory'
+            ? cleanAdmissionCategory(targetValue)
+            : targetValue.trim();
+      if (!cleanTarget || variants.length === 0) return 0;
+
+      const toPersist: StudentRecord[] = [];
+      const nextStudents = students.map((s) => {
+        if (s.deleted) return s;
+        if (!variants.includes(s[field])) return s;
+        const updated = { ...s, [field]: cleanTarget };
+        updated.flaggedIssue = deriveIssue(updated);
+        toPersist.push(updated);
+        return updated;
+      });
+
+      if (toPersist.length === 0) return 0;
+
+      await apiFetch('/api/students/batch-edit', {
+        method: 'POST',
+        body: JSON.stringify({
+          students: toPersist,
+          reason: `Merged ${field} variants into "${cleanTarget}"`,
+        }),
+      });
+
+      setStudents(nextStudents);
+      showToast(`Merged ${toPersist.length} records into "${cleanTarget}"`);
+      return toPersist.length;
+    },
+    [apiFetch, hasPermission, showToast, students],
+  );
+
+  const autoTidyRecords = useCallback(async (): Promise<number> => {
+    if (!hasPermission('canEdit')) {
+      const err = new Error('You do not have permission to edit or standardize records.');
+      showToast(err.message);
+      throw err;
+    }
+    const toPersist: StudentRecord[] = [];
+    const nextStudents = students.map((s) => {
+      if (s.deleted) return s;
+      const nextDistrict = cleanDistrict(s.district);
+      const nextState = cleanState(s.state);
+      const nextMobile = cleanPhone(s.mobile);
+      const nextBlood = bloodCanon(s.bloodGroup);
+      const nextCat = cleanAdmissionCategory(s.admissionCategory);
+      if (
+        nextDistrict === s.district &&
+        nextState === s.state &&
+        nextMobile === s.mobile &&
+        nextBlood === s.bloodGroup &&
+        nextCat === s.admissionCategory
+      ) {
+        return s;
+      }
+      const updated: StudentRecord = {
+        ...s,
+        district: nextDistrict,
+        state: nextState,
+        mobile: nextMobile,
+        bloodGroup: nextBlood,
+        admissionCategory: nextCat,
+      };
+      updated.flaggedIssue = deriveIssue(updated);
+      toPersist.push(updated);
+      return updated;
+    });
+
+    if (toPersist.length > 0) {
+      await apiFetch('/api/students/batch-edit', {
+        method: 'POST',
+        body: JSON.stringify({
+          students: toPersist,
+          reason: 'Auto-standardized spellings and phone/blood formats',
+        }),
+      });
+      setStudents(nextStudents);
+    }
+
+    showToast(
+      toPersist.length > 0
+        ? `Standardized ${toPersist.length} student record(s)`
+        : 'All stored spellings and numbers are already clean',
+    );
+    return toPersist.length;
+  }, [apiFetch, hasPermission, showToast, students]);
+
+  const bulkImportStudents = useCallback(
+    async (rawRows: Record<string, unknown>[]): Promise<{ added: number; updated: number }> => {
+      if (!hasPermission('canBulkUpload')) {
+        const err = new Error('You do not have permission to perform bulk uploads.');
+        showToast(err.message);
+        throw err;
+      }
+      const rows = mapStudentSpreadsheetRows(rawRows);
+      let added = 0;
+      let updated = 0;
+      const isUsableLawcetHt = (val: string): boolean => {
+        const stripped = val.replace(/[^a-zA-Z0-9]/g, '');
+        return stripped.length >= 4 && !/^0+$/.test(stripped);
+      };
+
+      const byReg = new Map(students.map((s) => [sanitizeId(s.regNo), s]));
+      const byLawcet = new Map<string, StudentRecord>();
+      for (const s of students) {
+        if (s.lawcetHallTicket && isUsableLawcetHt(s.lawcetHallTicket)) {
+          byLawcet.set(sanitizeId(s.lawcetHallTicket), s);
+        }
+      }
+      const toPersistMap = new Map<string, StudentRecord>();
+
+      const cleanPlaceholder = (incoming: unknown, max: number): string => {
+        const clean = truncateStr(incoming, max);
+        if (!clean || /^[-–—]+$/.test(clean) || /^(n\/?a|nil|null)$/i.test(clean)) return '';
+        return clean;
+      };
+
+      const pick = (incoming: unknown, existingVal: string | undefined, max: number): string => {
+        const clean = cleanPlaceholder(incoming, max);
+        return clean || existingVal || '';
+      };
+
+      for (const row of rows) {
+        const lawcetRaw = cleanPlaceholder(row['lawcetHallTicket'], 40).replace(/\s+/g, '');
+        const lawcetHallTicket = isUsableLawcetHt(lawcetRaw) ? lawcetRaw : '';
+        const rawRegNo = cleanPlaceholder(
+          row['regNo'] ?? row['Registernumber'] ?? row['Register No.'] ?? row['Register Number'],
+          32,
+        ).replace(/\s+/g, '');
+        const regNo = rawRegNo || lawcetHallTicket;
+        const fullName = cleanPlaceholder(
+          row['fullName'] ?? row['FULL NAME AS PER SSC'] ?? row['Student Name'],
+          120,
+        ).replace(/\s+/g, ' ');
+        if (!regNo || !fullName) continue;
+
+        const idKey = sanitizeId(regNo);
+        const regMatch = byReg.get(idKey);
+        const lawcetMatch =
+          !regMatch && lawcetHallTicket ? byLawcet.get(sanitizeId(lawcetHallTicket)) : undefined;
+        // Only fall back to matching by LAWCET Hall Ticket if the existing record does not already
+        // belong to a different official Register Number (prevents distinct students from ever colliding).
+        const safeLawcetMatch =
+          lawcetMatch &&
+          (!rawRegNo ||
+            !lawcetMatch.regNo ||
+            sanitizeId(lawcetMatch.regNo) === idKey ||
+            sanitizeId(lawcetMatch.regNo) === sanitizeId(lawcetHallTicket))
+            ? lawcetMatch
+            : undefined;
+        const existing = regMatch || safeLawcetMatch;
+        const targetId = existing?.id || idKey;
+        const decoded = decodeRegNo(regNo);
+        const course = normProgramme(
+          cleanPlaceholder(row['course'] ?? row['Course'] ?? existing?.course ?? '', 60),
+          regNo,
+        );
+        const rawBatch = cleanPlaceholder(
+          row['batch'] ?? row['Batch'] ?? existing?.batch ?? decoded.batchLabel ?? defaultBatchForCourse(course),
+          32,
+        );
+        const parsedBatch = parseBatchSpan(rawBatch);
+        const excelBatch = parsedBatch
+          ? formatBatchForStartYear(parsedBatch.startYear, course)
+          : rawBatch || decoded.batchLabel || defaultBatchForCourse(course);
+
+        // Preserve official readmission/transfer-in continuing cohort when an older batch Excel sheet is re-uploaded
+        const isExistingReadmitted =
+          existing &&
+          (existing.transferStatus === 'Readmitted' || existing.transferStatus === 'Transferred In');
+        const computedReadmittedCohort =
+          isExistingReadmitted && existing.readmittedAcademicYear && existing.readmittedSemester
+            ? computeContinuingBatch(
+                course,
+                existing.readmittedAcademicYear,
+                existing.readmittedSemester,
+                regNo,
+              )?.continuingBatch || ''
+            : '';
+        const batch = isExistingReadmitted
+          ? computedReadmittedCohort || existing.batch || excelBatch
+          : excelBatch;
+        const preservedOriginalBatch = isExistingReadmitted
+          ? existing.originalBatch ||
+            (decoded.batchLabel && decoded.batchLabel !== batch ? decoded.batchLabel : '') ||
+            (excelBatch && excelBatch !== batch ? excelBatch : '')
+          : existing?.originalBatch || '';
+
+        const admissionNo = pick(row['admissionNo'], existing?.admissionNo, 40);
+        const alternateMobile = cleanPhone(
+          pick(row['alternateMobile'], existing?.alternateMobile, 24),
+        );
+        const rawMobile = cleanPhone(pick(row['mobile'] ?? row['Mobile'], existing?.mobile, 24));
+        const mobile = rawMobile || alternateMobile;
+        const parentMobile = cleanPhone(
+          pick(row['parentMobile'], existing?.parentMobile || alternateMobile, 24),
+        );
+        const rawDistrict = pick(row['district'] ?? row['District'], existing?.district, 80);
+        const district = rawDistrict ? cleanDistrict(rawDistrict) : '';
+        const state = cleanState(pick(row['state'], existing?.state || 'Andhra Pradesh', 60));
+        const caste = pick(row['caste'] ?? row['Caste'], existing?.caste, 32);
+        const subCaste = pick(row['subCaste'], existing?.subCaste, 60);
+        const dob = pick(row['dob'] ?? row['DOB'], existing?.dob, 32);
+        const aadhaarMasked = pick(
+          row['aadhaarMasked'] ?? row['Aadhaar'],
+          existing?.aadhaarMasked,
+          32,
+        );
+        const aadhaarName = pick(row['aadhaarName'], existing?.aadhaarName, 120);
+        const identificationMarks = pick(
+          row['identificationMarks'],
+          existing?.identificationMarks,
+          240,
+        );
+        const apaarId = pick(row['apaarId'], existing?.apaarId, 32);
+        const rawBlood = pick(row['bloodGroup'], existing?.bloodGroup, 16);
+        const bloodGroup = rawBlood ? bloodCanon(rawBlood) : '';
+        const formEmail = pick(row['formEmail'], existing?.formEmail, 120).toLowerCase();
+        const email = pick(row['email'], existing?.email || formEmail, 120).toLowerCase();
+        const passportPhotoUrl = pick(row['passportPhotoUrl'], existing?.passportPhotoUrl, 500);
+        const scholarshipRaw = pick(row['scholarship'], existing?.scholarship, 80);
+        const scholarship = /^(yes|y|true|eligible)$/i.test(scholarshipRaw)
+          ? 'Yes'
+          : /^(no|n|false|not\s*eligible|nil|none)$/i.test(scholarshipRaw)
+            ? 'No'
+            : scholarshipRaw;
+        const allotmentOrderUrl = pick(row['allotmentOrderUrl'], existing?.allotmentOrderUrl, 500);
+        const fatherName = pick(row['fatherName'], existing?.fatherName, 120);
+        const motherName = pick(row['motherName'], existing?.motherName, 120);
+        const occupation = pick(row['occupation'], existing?.occupation, 80);
+        const gender = pick(row['gender'], existing?.gender, 24);
+        const admissionCategoryRaw = pick(row['admissionCategory'], existing?.admissionCategory, 60);
+        const admissionCategory = admissionCategoryRaw
+          ? cleanAdmissionCategory(admissionCategoryRaw)
+          : '';
+        const specialCategory =
+          pick(row['specialCategory'], existing?.specialCategory, 80) || 'None';
+        const lawcetRank = Number(row['lawcetRank']) || existing?.lawcetRank || 0;
+
+        const doorNo = pick(row['doorNo'], existing?.doorNo, 60);
+        const street = pick(row['street'], existing?.street, 120);
+        const areaLocation = pick(row['areaLocation'], existing?.areaLocation, 100);
+        const villageTown = pick(row['villageTown'], existing?.villageTown, 100);
+        const mandal = pick(row['mandal'], existing?.mandal, 80);
+        const pinCode = pick(row['pinCode'], existing?.pinCode, 12);
+        const doorStreet =
+          [doorNo, street].filter(Boolean).join(', ') ||
+          pick(row['doorStreet'], existing?.doorStreet, 160);
+        const areaMandal =
+          [areaLocation, villageTown, mandal].filter(Boolean).join(', ') ||
+          pick(row['areaMandal'], existing?.areaMandal, 180);
+
+        const degreeCourseName = pick(row['degreeCourseName'], existing?.degreeCourseName, 100);
+        const degreeBranch = pick(row['degreeBranch'], existing?.degreeBranch, 120);
+        const degreeHallTicket = pick(row['degreeHallTicket'], existing?.degreeHallTicket, 40);
+        const degreeCgpaPercentage = pick(
+          row['degreeCgpaPercentage'],
+          existing?.degreeCgpaPercentage,
+          32,
+        );
+        const degreePassedYearMonth = pick(
+          row['degreePassedYearMonth'],
+          existing?.degreePassedYearMonth,
+          40,
+        );
+        const degreeCollegeName = pick(row['degreeCollegeName'], existing?.degreeCollegeName, 160);
+        const degreeUniversity = pick(row['degreeUniversity'], existing?.degreeUniversity, 160);
+
+        const interBoardName = pick(row['interBoardName'], existing?.interBoardName, 100);
+        const interOtherBoardName = pick(
+          row['interOtherBoardName'],
+          existing?.interOtherBoardName,
+          100,
+        );
+        const interHallTicket = pick(row['interHallTicket'], existing?.interHallTicket, 40);
+        const interPassedYearMonth = pick(
+          row['interPassedYearMonth'],
+          existing?.interPassedYearMonth,
+          40,
+        );
+        const interInstitution = pick(row['interInstitution'], existing?.interInstitution, 160);
+        const interGroup = pick(row['interGroup'], existing?.interGroup, 60);
+        const interMarks = pick(row['interMarks'], existing?.interMarks, 32);
+        const interPercentage = pick(row['interPercentage'], existing?.interPercentage, 16);
+        const interBoardCombined =
+          interOtherBoardName && (!interBoardName || /^other$/i.test(interBoardName))
+            ? interOtherBoardName
+            : [interBoardName, interOtherBoardName].filter(Boolean).join(' / ');
+        const interBoardYear =
+          [interBoardCombined, interPassedYearMonth].filter(Boolean).join(' · ') ||
+          pick(row['interBoardYear'], existing?.interBoardYear, 80);
+
+        const sscBoardName = pick(row['sscBoardName'], existing?.sscBoardName, 100);
+        const sscOtherBoardName = pick(row['sscOtherBoardName'], existing?.sscOtherBoardName, 100);
+        const sscPassedYearMonth = pick(
+          row['sscPassedYearMonth'],
+          existing?.sscPassedYearMonth,
+          40,
+        );
+        const sscSchool = pick(row['sscSchool'], existing?.sscSchool, 160);
+        const sscMedium = pick(row['sscMedium'], existing?.sscMedium, 32);
+        const sscHallTicket = pick(row['sscHallTicket'], existing?.sscHallTicket, 40);
+        const sscGpa = pick(row['sscGpa'], existing?.sscGpa, 32);
+        const sscBoardCombined =
+          sscOtherBoardName && (!sscBoardName || /^other$/i.test(sscBoardName))
+            ? sscOtherBoardName
+            : [sscBoardName, sscOtherBoardName].filter(Boolean).join(' / ');
+        const sscBoardYear =
+          [sscBoardCombined, sscPassedYearMonth].filter(Boolean).join(' · ') ||
+          pick(row['sscBoardYear'], existing?.sscBoardYear, 80);
+
+        const parsedCgpa = Number(row['cgpa']) || existing?.cgpa || 0;
+        const parsedDob = parseDobMonthDay(dob);
+
+        const baseRecord =
+          existing ||
+          buildStudentRecordDefaults({
+            id: targetId,
+            ownerId: user?.id,
+            regNo,
+            fullName,
+            course,
+            batch,
+            lastSynced: 'Bulk uploaded · Verified',
+            overrides: {
+              admissionNo,
+              cgpa: parsedCgpa,
+              semestersEntered: Number(row['semestersEntered']) || 0,
+              arrearsCount: Number(row['arrearsCount']) || 0,
+              lawcetHallTicket,
+              lawcetRank,
+              admissionCategory,
+              specialCategory,
+              scholarship,
+              allotmentOrderUrl,
+              passportPhotoUrl,
+              formEmail,
+              gender,
+              dob,
+              age: Number(row['age']) || 0,
+              bloodGroup,
+              caste,
+              subCaste,
+              aadhaarMasked,
+              aadhaarName,
+              identificationMarks,
+              apaarId,
+              fatherName,
+              motherName,
+              parentMobile,
+              alternateMobile,
+              occupation,
+              doorNo,
+              street,
+              areaLocation,
+              villageTown,
+              mandal,
+              doorStreet,
+              areaMandal,
+              district,
+              state,
+              pinCode,
+              mobile,
+              email,
+              degreeCourseName,
+              degreeBranch,
+              degreeHallTicket,
+              degreeCgpaPercentage,
+              degreePassedYearMonth,
+              degreeCollegeName,
+              degreeUniversity,
+              interBoardName,
+              interOtherBoardName,
+              interHallTicket,
+              interPassedYearMonth,
+              interInstitution,
+              interBoardYear,
+              interGroup,
+              interMarks,
+              interPercentage,
+              sscBoardName,
+              sscOtherBoardName,
+              sscPassedYearMonth,
+              sscSchool,
+              sscBoardYear,
+              sscMedium,
+              sscHallTicket,
+              sscGpa,
+            },
+          });
+
+        const merged: StudentRecord = {
+          ...baseRecord,
+          regNo: rawRegNo || existing?.regNo || regNo,
+          admissionNo: admissionNo || baseRecord.admissionNo,
+          fullName,
+          course,
+          batch,
+          originalBatch: preservedOriginalBatch || baseRecord.originalBatch || '',
+          lawcetHallTicket: lawcetHallTicket || baseRecord.lawcetHallTicket,
+          lawcetRank,
+          admissionCategory,
+          specialCategory,
+          scholarship,
+          allotmentOrderUrl,
+          passportPhotoUrl,
+          formEmail,
+          gender,
+          dob,
+          dobMonth: parsedDob.dobMonth ?? baseRecord.dobMonth,
+          dobDay: parsedDob.dobDay ?? baseRecord.dobDay,
+          bloodGroup,
+          caste,
+          subCaste,
+          aadhaarMasked,
+          aadhaarName,
+          identificationMarks,
+          apaarId,
+          fatherName,
+          motherName,
+          parentMobile,
+          alternateMobile,
+          occupation,
+          doorNo,
+          street,
+          areaLocation,
+          villageTown,
+          mandal,
+          doorStreet,
+          areaMandal,
+          district,
+          state,
+          pinCode,
+          mobile,
+          email,
+          degreeCourseName,
+          degreeBranch,
+          degreeHallTicket,
+          degreeCgpaPercentage,
+          degreePassedYearMonth,
+          degreeCollegeName,
+          degreeUniversity,
+          interBoardName,
+          interOtherBoardName,
+          interHallTicket,
+          interPassedYearMonth,
+          interInstitution,
+          interBoardYear,
+          interGroup,
+          interMarks,
+          interPercentage,
+          sscBoardName,
+          sscOtherBoardName,
+          sscPassedYearMonth,
+          sscSchool,
+          sscBoardYear,
+          sscMedium,
+          sscHallTicket,
+          sscGpa,
+          deleted: false,
+        };
+        merged.flaggedIssue = deriveIssue(merged);
+
+        if (existing) updated++;
+        else added++;
+
+        byReg.set(sanitizeId(merged.regNo), merged);
+        if (merged.lawcetHallTicket && isUsableLawcetHt(merged.lawcetHallTicket)) {
+          byLawcet.set(sanitizeId(merged.lawcetHallTicket), merged);
+        }
+        toPersistMap.set(merged.id, merged);
+      }
+
+      const toPersist = Array.from(toPersistMap.values());
+      if (toPersist.length > 0) {
+        await apiFetch('/api/students/bulk-import', {
+          method: 'POST',
+          body: JSON.stringify({ students: toPersist }),
+        });
+        setStudents(Array.from(byReg.values()));
+      }
+
+      showToast(`Uploaded ${added} new and updated ${updated} student records`);
+      return { added, updated };
+    },
+    [apiFetch, hasPermission, showToast, students, user?.id],
+  );
+
+  const bulkImportResults = useCallback(
+    async (rows: Record<string, unknown>[]): Promise<{ imported: number }> => {
+      if (!hasPermission('canBulkUpload')) {
+        const err = new Error('You do not have permission to perform bulk uploads.');
+        showToast(err.message);
+        throw err;
+      }
+      const importedRecords: PaperResultRecord[] = [];
+      const studentMap = new Map(students.map((s) => [sanitizeId(s.regNo), s]));
+      const missingStudents = new Map<string, StudentRecord>();
+      const defaultSession = currentAcademicSession();
+
+      for (const row of rows) {
+        const regNo = truncateStr(
+          row['regNo'] ?? row['Register No.'] ?? row['Registernumber'] ?? row['registrationnumber'],
+          32,
+        ).replace(/\s+/g, '');
+        const sem = Number(row['semester'] ?? row['Sem'] ?? 1) || 1;
+        const rawSubject = truncateStr(row['subjectName'] ?? row['subject'] ?? row['Subject'], 140);
+        const rawPaperNo = Number(row['paperNo'] ?? row['Paper'] ?? 0) || null;
+        const regKey = sanitizeId(regNo);
+        let student = studentMap.get(regKey) || missingStudents.get(regKey);
+        const course = student?.course || normProgramme(truncateStr(row['course'], 60), regNo);
+        const cKey = courseKeyOf(course, regNo);
+        const catalogPaper = findCatalogPaper(cKey, sem, rawSubject, rawPaperNo);
+
+        const paperCode = truncateStr(
+          row['paperCode'] ??
+            row['subjectCode'] ??
+            (catalogPaper ? `${cKey === 'BALLB' ? 'BA' : 'BL'}${sem}0${catalogPaper.no}` : `P${rawPaperNo || 1}`),
+          24,
+        );
+        if (!regNo || !paperCode) continue;
+
+        if (!student) {
+          const stub = buildStudentRecordDefaults({
+            id: regKey,
+            ownerId: user?.id,
+            regNo,
+            fullName: truncateStr(row['studentName'] ?? `Student ${regNo}`, 120),
+            course,
+            lastSynced: 'Created from results upload',
+          });
+          missingStudents.set(regKey, stub);
+          student = stub;
+        }
+
+        const subjectTitle = rawSubject || catalogPaper?.name || `Paper ${paperCode}`;
+        const spec = resolvePaperMaxMarks(
+          cKey,
+          sem,
+          subjectTitle,
+          catalogPaper?.no ?? rawPaperNo ?? extractPaperNoFromCode(paperCode),
+        );
+
+        const hasExplicitInternal = row['internal'] !== undefined || row['internalMarks'] !== undefined;
+        const hasExplicitExternal = row['external'] !== undefined || row['externalMarks'] !== undefined;
+        const rawInternal = Number(row['internal'] ?? row['internalMarks'] ?? 0) || 0;
+        const rawExternal = Number(row['external'] ?? row['externalMarks'] ?? 0) || 0;
+        const marksRaw = String(row['marks'] ?? row['totalMarks'] ?? '').trim().toUpperCase();
+        const statusRaw = String(row['status'] ?? '').trim().toUpperCase();
+        const isAb =
+          marksRaw === 'AB' ||
+          marksRaw === 'ABS' ||
+          statusRaw === 'AB' ||
+          statusRaw === 'ABS' ||
+          statusRaw === 'ABSENT';
+
+        let internalMarks = 0;
+        let externalMarks = 0;
+        let totalMarks = 0;
+
+        if (!isAb) {
+          if ((hasExplicitInternal || hasExplicitExternal) && (rawInternal > 0 || rawExternal > 0)) {
+            internalMarks = spec.maxInternal === 0 ? 0 : Math.max(0, Math.min(spec.maxInternal, Math.round(rawInternal)));
+            externalMarks =
+              spec.maxExternal === 0
+                ? 0
+                : Math.max(
+                    0,
+                    Math.min(
+                      spec.maxExternal,
+                      Math.round(spec.maxInternal === 0 && rawExternal === 0 ? rawInternal : rawExternal),
+                    ),
+                  );
+            totalMarks = marksRaw ? Math.max(0, Math.min(100, Number(marksRaw) || 0)) : internalMarks + externalMarks;
+            if (marksRaw && internalMarks + externalMarks !== totalMarks) {
+              const adjusted = splitMarksByPaperSpec(totalMarks, spec, false);
+              internalMarks = adjusted.internalMarks;
+              externalMarks = adjusted.externalMarks;
+            }
+          } else {
+            const rawTotal = marksRaw ? Number(marksRaw) || 0 : rawInternal + rawExternal;
+            const split = splitMarksByPaperSpec(rawTotal, spec, false);
+            internalMarks = split.internalMarks;
+            externalMarks = split.externalMarks;
+            totalMarks = split.totalMarks;
+          }
+        }
+
+        const graded = gradeFromMarks(totalMarks, regNo, student.batch, isAb);
+        const status: PaperResultRecord['status'] = isAb
+          ? 'AB'
+          : ['P', 'PASS', 'PASSED'].includes(statusRaw)
+            ? 'Pass'
+            : ['F', 'FAIL', 'FAILED'].includes(statusRaw)
+              ? 'Fail'
+              : graded.status;
+        const grade = isAb ? 'AB' : status === 'Fail' ? 'F' : graded.grade;
+        const gradePoint = status === 'Pass' ? graded.gradePoint : 0;
+        const id = sanitizeId(`${regNo}-${paperCode}`);
+        const sessionLabel = truncateStr(row['session'] ?? defaultSession, 32) || defaultSession;
+        const existingRes = results.find((r) => r.id === id);
+
+        importedRecords.push({
+          id,
+          ownerId: existingRes?.ownerId || user?.id,
+          studentId: sanitizeId(student.id || regNo),
+          regNo,
+          studentName: student.fullName,
+          course,
+          semester: sem,
+          session: sessionLabel,
+          paperCode,
+          subject: subjectTitle,
+          internalMarks,
+          externalMarks,
+          totalMarks,
+          credits: Number(row['credits'] ?? spec.credits) || spec.credits,
+          grade,
+          gradePoint,
+          status,
+          clearedThrough:
+            status === 'Pass'
+              ? (truncateStr(row['clearedThrough'] ?? 'Regular', 40) as PaperResultRecord['clearedThrough'])
+              : 'Not cleared',
+          clearedDate: status === 'Pass' ? sessionLabel : 'Not cleared',
+          attempts: 1,
+        });
+      }
+
+      if (importedRecords.length > 0) {
+        const mergedResultsById = new Map(results.map((r) => [r.id, r]));
+        for (const rec of importedRecords) mergedResultsById.set(rec.id, rec);
+        const allMergedResults = Array.from(mergedResultsById.values());
+
+        const touchedRegs = new Set(importedRecords.map((r) => sanitizeId(r.regNo)));
+        const updatedStudentsList: StudentRecord[] = [];
+        let autoDiscontinuedCount = 0;
+
+        const combinedStudents = [...students];
+        const existingIds = new Set(students.map((s) => sanitizeId(s.regNo)));
+        for (const stub of missingStudents.values()) {
+          if (!existingIds.has(sanitizeId(stub.regNo))) {
+            combinedStudents.push(stub);
+          }
+        }
+        const nextStudents = combinedStudents.map((s) => {
+          if (s.deleted || !touchedRegs.has(sanitizeId(s.regNo))) return s;
+          const stuPapers = allMergedResults.filter(
+            (r) => sanitizeId(r.regNo) === sanitizeId(s.regNo) || r.studentId === s.id,
+          );
+          const stats = summarizeStudentPapers(stuPapers, s.course, s.regNo, s.batch);
+          const evalRes = evaluateStudentDiscontinuation(stuPapers);
+
+          let nextStatus = s.status;
+          let discontinuedReason = s.discontinuedReason || '';
+          let discontinuedSemester = s.discontinuedSemester || 0;
+
+          if (s.status !== 'Discontinued' && !s.statusManuallyEdited) {
+            if (evalRes.discontinued) {
+              nextStatus = 'Discontinued';
+              discontinuedReason = evalRes.reason;
+              discontinuedSemester = evalRes.semester || 0;
+              autoDiscontinuedCount++;
+            } else {
+              discontinuedReason = '';
+              discontinuedSemester = 0;
+              nextStatus =
+                stats.arrearsCount > 0
+                  ? 'Arrears'
+                  : stats.semestersEntered >= stats.totalSemesters
+                    ? 'Final'
+                    : 'Provisional';
+            }
+          }
+
+          const updated: StudentRecord = {
+            ...s,
+            semestersEntered: Math.max(stats.semestersEntered, s.semestersEntered || 0),
+            totalSemesters: stats.totalSemesters,
+            arrearsCount: stats.arrearsCount,
+            cgpa: stats.cgpa,
+            percentage: stats.percentage,
+            studentClass: stats.studentClass,
+            status: nextStatus,
+            discontinuedReason,
+            discontinuedSemester,
+          };
+          updatedStudentsList.push(updated);
+          return updated;
+        });
+
+        const studentUpdatesMap = new Map<string, StudentRecord>();
+        for (const stub of missingStudents.values()) studentUpdatesMap.set(stub.id, stub);
+        for (const stu of updatedStudentsList) studentUpdatesMap.set(stu.id, stu);
+
+        const dedupedResults = Array.from(new Map(importedRecords.map((r) => [r.id, r])).values());
+
+        const importRes = await apiFetch<{ autoLinkedExams?: number }>('/api/results/bulk-import', {
+          method: 'POST',
+          body: JSON.stringify({
+            students: Array.from(studentUpdatesMap.values()),
+            papers: dedupedResults,
+          }),
+        });
+
+        setResults(allMergedResults);
+        setStudents(nextStudents);
+
+        if (importRes.autoLinkedExams && importRes.autoLinkedExams > 0) {
+          apiFetch<{ exams: ExamScheduleRecord[] }>('/api/exams')
+            .then((r) => setExamSchedules(r.exams || []))
+            .catch(() => {});
+        }
+
+        const discNote =
+          autoDiscontinuedCount > 0
+            ? ` (${autoDiscontinuedCount} flagged Discontinued due to all-AB)`
+            : '';
+        const examNote =
+          importRes.autoLinkedExams && importRes.autoLinkedExams > 0
+            ? ` · Auto-linked ${importRes.autoLinkedExams} exam timetable${importRes.autoLinkedExams === 1 ? '' : 's'}`
+            : '';
+        showToast(`Imported ${importedRecords.length} paper results${discNote}${examNote}`);
+      }
+
+      return { imported: importedRecords.length };
+    },
+    [apiFetch, hasPermission, results, showToast, students, user?.id],
+  );
+
+  const saveManualResults = useCallback(
+    async (input: {
+      studentId: string;
+      semester: number;
+      session: string;
+      isRegularSemesterEntry?: boolean;
+      papers: {
+        id?: string;
+        paperCode: string;
+        subject: string;
+        internalMarks: number;
+        externalMarks: number;
+        credits: number;
+        isAbsent: boolean;
+        overrideGrade?: string;
+        attemptMode: 'Regular' | 'Supplementary' | 'Revaluation';
+        attempts?: number;
+      }[];
+    }): Promise<{ savedCount: number; cgpa: number; arrearsCount: number; autoDiscontinued: boolean }> => {
+      if (!hasPermission('canAdd') && !hasPermission('canEdit')) {
+        const err = new Error('You do not have permission to add or edit results.');
+        showToast(err.message);
+        throw err;
+      }
+      const target = activeStudents.find((s) => s.id === input.studentId || s.regNo === input.studentId);
+      if (!target) throw new Error('Student record not found.');
+
+      const semester = Math.max(1, Math.min(10, Number(input.semester) || 1));
+      const fallbackSession = currentAcademicSession();
+      const session = truncateStr(input.session || fallbackSession, 32) || fallbackSession;
+      const cKey = courseKeyOf(target.course, target.regNo);
+      const existingForStudent = results.filter(
+        (r) => r.studentId === target.id || r.regNo === target.regNo,
+      );
+
+      const savedPapers: PaperResultRecord[] = [];
+      for (let i = 0; i < input.papers.length; i++) {
+        const p = input.papers[i];
+        const subject = truncateStr(p.subject, 140);
+        const paperCode = truncateStr(p.paperCode || `P${semester}0${i + 1}`, 24);
+        if (!subject || !paperCode) continue;
+
+        const existingMatch =
+          (p.id ? existingForStudent.find((e) => e.id === p.id) : undefined) ||
+          existingForStudent.find(
+            (e) =>
+              e.semester === semester &&
+              (e.paperCode.toLowerCase() === paperCode.toLowerCase() ||
+                normKey(e.subject) === normKey(subject)),
+          );
+
+        const spec = resolvePaperMaxMarks(cKey, semester, subject, extractPaperNoFromCode(paperCode));
+        const internalMarks =
+          p.isAbsent || spec.maxInternal === 0
+            ? 0
+            : Math.max(0, Math.min(spec.maxInternal, Math.round(Number(p.internalMarks) || 0)));
+        const externalMarks =
+          p.isAbsent || spec.maxExternal === 0
+            ? 0
+            : Math.max(0, Math.min(spec.maxExternal, Math.round(Number(p.externalMarks) || 0)));
+        const rawTotal = p.isAbsent ? 0 : Math.max(0, Math.min(100, internalMarks + externalMarks));
+
+        const computed = gradeFromMarks(rawTotal, target.regNo, target.batch, p.isAbsent);
+        const override = p.overrideGrade && p.overrideGrade !== 'AUTO' ? p.overrideGrade.trim().toUpperCase() : '';
+
+        let finalGrade = computed.grade;
+        let finalGp = computed.gradePoint;
+        let finalStatus: PaperResultRecord['status'] = computed.status;
+        let finalTotal = rawTotal;
+        let finalInt = internalMarks;
+        let finalExt = externalMarks;
+
+        if (override) {
+          if (override === 'AB' || override === 'ABS') {
+            finalGrade = 'AB';
+            finalGp = 0;
+            finalStatus = 'AB';
+            finalTotal = 0;
+            finalInt = 0;
+            finalExt = 0;
+          } else if (override === 'F' || override === 'FAIL') {
+            finalGrade = 'F';
+            finalGp = 0;
+            finalStatus = 'Fail';
+            if (finalTotal >= 40 || finalTotal === 0) {
+              const split = splitMarksByPaperSpec(approximateMarksForGrade('F'), spec, false);
+              finalTotal = split.totalMarks;
+              finalInt = split.internalMarks;
+              finalExt = split.externalMarks;
+            }
+          } else {
+            finalGrade = override;
+            const gp = gradePointForLetter(override, computed.scale) || gradePointForLetter(override, 'old');
+            finalGp = gp;
+            finalStatus = 'Pass';
+            if (finalTotal < 40) {
+              const split = splitMarksByPaperSpec(approximateMarksForGrade(override), spec, false);
+              finalTotal = split.totalMarks;
+              finalInt = split.internalMarks;
+              finalExt = split.externalMarks;
+            }
+          }
+        }
+
+        const credits = Math.max(1, Math.min(10, Number(p.credits) || spec.credits));
+        const attempts = Math.max(1, Number(p.attempts) || (existingMatch ? existingMatch.attempts : 1));
+        const id = sanitizeId(existingMatch?.id || `${target.regNo}-${paperCode}`);
+
+        savedPapers.push({
+          id,
+          ownerId: existingMatch?.ownerId || user?.id,
+          studentId: sanitizeId(target.id),
+          regNo: target.regNo,
+          studentName: target.fullName,
+          course: target.course,
+          semester,
+          session,
+          paperCode,
+          subject,
+          internalMarks: finalInt,
+          externalMarks: finalExt,
+          totalMarks: finalTotal,
+          credits,
+          grade: finalGrade,
+          status: finalStatus,
+          clearedThrough: finalStatus === 'Pass' ? p.attemptMode : 'Not cleared',
+          clearedDate: finalStatus === 'Pass' ? session : 'Not cleared',
+          attempts,
+          history:
+            finalStatus === 'Pass'
+              ? `${finalGrade} (${p.attemptMode === 'Regular' ? 'Reg' : p.attemptMode === 'Supplementary' ? 'Supp' : 'RV'} ${session})`
+              : `${finalGrade} (${session})`,
+          gradePoint: finalGp,
+        });
+      }
+
+      if (savedPapers.length === 0) {
+        throw new Error('Add at least one paper with a subject name and paper code.');
+      }
+
+      const savedById = new Map(savedPapers.map((p) => [p.id, p]));
+      const mergedForStudentMap = new Map(existingForStudent.map((p) => [p.id, p]));
+      for (const p of savedPapers) mergedForStudentMap.set(p.id, p);
+      const mergedStudentPapers = Array.from(mergedForStudentMap.values());
+
+      const evalDiscontinuation = evaluateStudentDiscontinuation(mergedStudentPapers, {
+        isRegularBatchCheck: input.isRegularSemesterEntry,
+        expectedSemester: semester,
+      });
+
+      const stats = summarizeStudentPapers(
+        mergedStudentPapers,
+        target.course,
+        target.regNo,
+        target.batch,
+      );
+      const maxSem = Math.max(stats.semestersEntered, target.semestersEntered || 0);
+      const arrearsCount = stats.arrearsCount;
+      const cgpa = stats.cgpa;
+      const percentage = stats.percentage;
+      const studentClass = stats.studentClass;
+
+      let nextStatus = target.status;
+      let discontinuedReason = target.discontinuedReason || '';
+      let discontinuedSemester = target.discontinuedSemester || 0;
+      let autoDiscontinued = false;
+
+      if (target.status !== 'Discontinued' && !target.statusManuallyEdited) {
+        if (evalDiscontinuation.discontinued) {
+          nextStatus = 'Discontinued';
+          discontinuedReason = evalDiscontinuation.reason;
+          discontinuedSemester = evalDiscontinuation.semester || semester;
+          autoDiscontinued = true;
+        } else {
+          discontinuedReason = '';
+          discontinuedSemester = 0;
+          nextStatus =
+            arrearsCount > 0
+              ? 'Arrears'
+              : maxSem >= stats.totalSemesters
+                ? 'Final'
+                : 'Provisional';
+        }
+      }
+
+      const updatedStudent: StudentRecord = {
+        ...target,
+        semestersEntered: maxSem,
+        totalSemesters: stats.totalSemesters,
+        arrearsCount,
+        cgpa,
+        percentage,
+        studentClass,
+        status: nextStatus,
+        discontinuedReason,
+        discontinuedSemester,
+        lastSynced: `Entered manually on ${new Date().toLocaleDateString('en-GB', {
+          day: 'numeric',
+          month: 'short',
+          year: 'numeric',
+        })}`,
+      };
+
+      const saveRes = await apiFetch<{ autoLinkedExams?: number }>('/api/results/save-manual', {
+        method: 'POST',
+        body: JSON.stringify({ student: updatedStudent, papers: savedPapers }),
+      });
+
+      setResults((prev) => {
+        const existingUpdated = prev.map((r) => savedById.get(r.id) || r);
+        const prevIds = new Set(prev.map((r) => r.id));
+        const brandNew = savedPapers.filter((p) => !prevIds.has(p.id));
+        return [...brandNew, ...existingUpdated];
+      });
+      setStudents((prev) => prev.map((s) => (s.id === target.id ? updatedStudent : s)));
+
+      if (saveRes.autoLinkedExams && saveRes.autoLinkedExams > 0) {
+        apiFetch<{ exams: ExamScheduleRecord[] }>('/api/exams')
+          .then((r) => setExamSchedules(r.exams || []))
+          .catch(() => {});
+      }
+
+      showToast(
+        autoDiscontinued
+          ? `Saved ${savedPapers.length} paper(s) for ${target.fullName} — flagged Discontinued (${discontinuedReason})`
+          : `Saved ${savedPapers.length} paper result(s) for ${target.fullName} (Sem ${semester})${
+              saveRes.autoLinkedExams ? ' · Exam result date auto-detected' : ''
+            }`,
+      );
+
+      return {
+        savedCount: savedPapers.length,
+        cgpa,
+        arrearsCount,
+        autoDiscontinued,
+      };
+    },
+    [activeStudents, apiFetch, hasPermission, results, showToast, user?.id],
+  );
+
+  const applyAknuFetchedStudent = useCallback(
+    async (
+      regNo: string,
+      fetched: { rows: AknuIncomingRow[]; name: string; partial: boolean; note: string },
+      options?: { isRegularBatchCheck?: boolean; expectedSemester?: number },
+    ): Promise<{
+      student: StudentRecord;
+      added: number;
+      updated: number;
+      kept: number;
+      autoDiscontinued: boolean;
+    }> => {
+      const existingStudent = students.find((s) => s.regNo === regNo || s.id === sanitizeId(regNo));
+      const decoded = decodeRegNo(regNo);
+      const studentId = existingStudent?.id || sanitizeId(regNo);
+      const studentName = existingStudent?.fullName || fetched.name || `Student ${regNo}`;
+      const course = existingStudent?.course || decoded.courseDisplay || 'LL.B. (3-Year)';
+      const batch = existingStudent?.batch || decoded.batchLabel || defaultBatchForCourse(course);
+
+      const existingPapers = results.filter((r) => r.regNo === regNo || r.studentId === studentId);
+      const folded = foldAknuRowsToPapers(
+        studentId,
+        regNo,
+        studentName,
+        course,
+        batch,
+        fetched.rows,
+        existingPapers,
+      );
+
+      const mergedMap = new Map(existingPapers.map((p) => [p.id, p]));
+      for (const p of folded.papers) mergedMap.set(p.id, p);
+      const mergedStudentPapers = Array.from(mergedMap.values());
+
+      const evalDiscontinuation = evaluateStudentDiscontinuation(mergedStudentPapers, {
+        isRegularBatchCheck: options?.isRegularBatchCheck,
+        expectedSemester: options?.expectedSemester,
+        fetchNotFound: fetched.rows.length === 0 && existingPapers.length === 0,
+      });
+
+      const stats = summarizeStudentPapers(mergedStudentPapers, course, regNo, batch);
+      const maxSem = Math.max(stats.semestersEntered, existingStudent?.semestersEntered || 0);
+      const totalArrears = stats.arrearsCount;
+
+      let nextStatus: StudentStatus;
+      let discontinuedReason = existingStudent?.discontinuedReason || '';
+      let discontinuedSemester = existingStudent?.discontinuedSemester || 0;
+      let autoDiscontinued = false;
+
+      if (existingStudent?.status === 'Discontinued' || existingStudent?.statusManuallyEdited) {
+        nextStatus = existingStudent.status;
+      } else if (evalDiscontinuation.discontinued) {
+        nextStatus = 'Discontinued';
+        discontinuedReason = evalDiscontinuation.reason;
+        discontinuedSemester = evalDiscontinuation.semester || 0;
+        autoDiscontinued = true;
+      } else if (mergedStudentPapers.length > 0) {
+        discontinuedReason = '';
+        discontinuedSemester = 0;
+        nextStatus =
+          totalArrears > 0
+            ? 'Arrears'
+            : maxSem >= stats.totalSemesters
+              ? 'Final'
+              : 'Provisional';
+      } else {
+        nextStatus = existingStudent?.status || 'Provisional';
+      }
+
+      const baseStudent =
+        existingStudent ||
+        buildStudentRecordDefaults({
+          id: studentId,
+          ownerId: user?.id,
+          regNo,
+          fullName: studentName,
+          course,
+          batch,
+          lastSynced: 'Synced from AKNU portal',
+        });
+
+      const updatedStudent: StudentRecord = {
+        ...baseStudent,
+        semestersEntered: maxSem,
+        totalSemesters: stats.totalSemesters,
+        arrearsCount:
+          mergedStudentPapers.length > 0 ? totalArrears : existingStudent?.arrearsCount || 0,
+        cgpa: mergedStudentPapers.length > 0 ? stats.cgpa : existingStudent?.cgpa || 0,
+        percentage:
+          mergedStudentPapers.length > 0 ? stats.percentage : existingStudent?.percentage || 0,
+        studentClass:
+          mergedStudentPapers.length > 0
+            ? stats.studentClass
+            : existingStudent?.studentClass || 'Not evaluated',
+        status: nextStatus,
+        discontinuedReason,
+        discontinuedSemester,
+        lastSynced: `Synced from AKNU on ${new Date().toLocaleDateString('en-GB', {
+          day: 'numeric',
+          month: 'short',
+          year: 'numeric',
+        })} · ${autoDiscontinued ? 'Discontinued check' : fetched.partial ? 'Partial' : 'Verified'}`,
+      };
+      updatedStudent.flaggedIssue = deriveIssue(updatedStudent);
+
+      if (folded.papers.length > 0 || autoDiscontinued) {
+        const aknuSaveRes = await apiFetch<{ autoLinkedExams?: number }>('/api/aknu/save', {
+          method: 'POST',
+          body: JSON.stringify({
+            student: updatedStudent,
+            papers: folded.papers,
+          }),
+        });
+        if (aknuSaveRes.autoLinkedExams && aknuSaveRes.autoLinkedExams > 0) {
+          apiFetch<{ exams: ExamScheduleRecord[] }>('/api/exams')
+            .then((r) => setExamSchedules(r.exams || []))
+            .catch(() => {});
+        }
+      }
+
+      if (folded.papers.length > 0) {
+        setResults((prev) => {
+          const byId = new Map(prev.map((r) => [r.id, r]));
+          for (const p of folded.papers) byId.set(p.id, p);
+          return Array.from(byId.values());
+        });
+      }
+
+      setStudents((prev) => {
+        const exists = prev.some((s) => s.id === updatedStudent.id || s.regNo === regNo);
+        if (exists) {
+          return prev.map((s) =>
+            s.id === updatedStudent.id || s.regNo === regNo ? updatedStudent : s,
+          );
+        }
+        return [updatedStudent, ...prev];
+      });
+
+      return {
+        student: updatedStudent,
+        added: folded.added,
+        updated: folded.updated,
+        kept: folded.kept,
+        autoDiscontinued,
+      };
+    },
+    [apiFetch, results, students, user?.id],
+  );
+
+  const lookupAknuLive = useCallback(
+    async (regNo: string, includeAll: boolean): Promise<AknuLookupResponse> => {
+      return apiFetch<AknuLookupResponse>(
+        `/api/aknu/lookup?reg=${encodeURIComponent(regNo.trim())}&all=${includeAll ? '1' : '0'}`,
+      );
+    },
+    [apiFetch],
+  );
+
+  const saveAknuLookupToRecords = useCallback(
+    async (
+      regNo: string,
+      parsed: { rows: AknuIncomingRow[]; name: string; partial: boolean; note: string },
+      options?: { isRegularBatchCheck?: boolean; expectedSemester?: number },
+    ) => {
+      if (!hasPermission('canAknuSync')) {
+        const err = new Error('You do not have permission to save AKNU results to records.');
+        showToast(err.message);
+        throw err;
+      }
+      const res = await applyAknuFetchedStudent(regNo.trim(), parsed, options);
+      showToast(
+        res.autoDiscontinued
+          ? `Saved ${res.student.fullName} — flagged Discontinued (${res.student.discontinuedReason})`
+          : `Saved ${parsed.rows.length} AKNU row(s) for ${res.student.fullName} (${res.added} new, ${res.updated} updated, ${res.kept} marks kept)`,
+      );
+      return {
+        studentId: res.student.id,
+        added: res.added,
+        updated: res.updated,
+        kept: res.kept,
+      };
+    },
+    [applyAknuFetchedStudent, hasPermission, showToast],
+  );
+
+  const fetchSingleStudentFromAknu = useCallback(
+    async (
+      studentId: string,
+      options?: { isRegularBatchCheck?: boolean; expectedSemester?: number },
+    ) => {
+      if (!hasPermission('canAknuSync')) {
+        const err = new Error('You do not have permission to run AKNU sync.');
+        showToast(err.message);
+        throw err;
+      }
+      const stu = activeStudents.find((s) => s.id === studentId || s.regNo === studentId);
+      if (!stu) throw new Error('Student not found');
+      const res = await apiFetch<{
+        rows: AknuIncomingRow[];
+        name: string;
+        partial: boolean;
+        note: string;
+      }>(`/api/aknu/fetch?regNo=${encodeURIComponent(stu.regNo)}`, {
+        method: 'POST',
+      });
+      const applied = await applyAknuFetchedStudent(stu.regNo, res, options);
+      showToast(
+        applied.autoDiscontinued
+          ? `${stu.fullName} flagged Discontinued (${applied.student.discontinuedReason})`
+          : res.rows.length > 0
+            ? `AKNU fetched ${res.rows.length} rows (${applied.added} added, ${applied.updated} updated, ${applied.kept} kept)`
+            : res.note || 'No published AKNU results found for this register number',
+      );
+      return {
+        papers: res.rows.length,
+        added: applied.added,
+        updated: applied.updated,
+        kept: applied.kept,
+        partial: res.partial,
+        note: res.note,
+      };
+    },
+    [activeStudents, apiFetch, applyAknuFetchedStudent, hasPermission, showToast],
+  );
+
+  const cancelAknuSync = useCallback(async () => {
+    try {
+      const res = await apiFetch<{ job: AknuBatchJobStatus | null }>('/api/aknu/cancel', {
+        method: 'POST',
+      });
+      if (res.job) setAknuJob(res.job);
+      showToast('Cancelling AKNU sync...');
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : 'Unable to cancel sync');
+    }
+  }, [apiFetch, showToast]);
+
+  const runSelectedAknuSync = useCallback(
+    async (options: {
+      regNos: string[];
+      regularRegNos: string[];
+      expectedSemester?: number;
+      labelCourse: string;
+      labelBatch: string;
+    }): Promise<SyncLogRecord & { discontinuedCount: number }> => {
+      if (!hasPermission('canAknuSync')) {
+        const err = new Error('You do not have permission to run AKNU batch sync.');
+        showToast(err.message);
+        throw err;
+      }
+      const uniqueRegs = Array.from(
+        new Set(options.regNos.map((r) => r.trim()).filter((r) => /^\d{8,14}$/.test(r))),
+      );
+      if (uniqueRegs.length === 0) {
+        throw new Error('Select at least one student with an 8–14 digit AKNU register number.');
+      }
+      const regularSet = new Set(options.regularRegNos.map((r) => r.trim()));
+
+      const start = await apiFetch<{ job: AknuBatchJobStatus }>('/api/aknu/sync', {
+        method: 'POST',
+        body: JSON.stringify({ regNos: uniqueRegs }),
+      });
+
+      let jobState = start.job;
+      setAknuJob(jobState);
+
+      while (jobState.running) {
+        await new Promise((r) => setTimeout(r, 800));
+        const poll = await apiFetch<{ job: AknuBatchJobStatus | null }>('/api/aknu/status');
+        if (!poll.job) break;
+        jobState = poll.job;
+        setAknuJob(jobState);
+      }
+
+      let autoDiscontinuedCount = 0;
+      const handledRegs = new Set<string>();
+
+      if (jobState.resultsByReg) {
+        for (const [reg, fetched] of Object.entries(jobState.resultsByReg)) {
+          handledRegs.add(reg);
+          const applied = await applyAknuFetchedStudent(reg, fetched, {
+            isRegularBatchCheck: regularSet.has(reg),
+            expectedSemester: options.expectedSemester,
+          });
+          if (applied.autoDiscontinued) autoDiscontinuedCount++;
+        }
+      }
+
+      for (const errItem of jobState.errors) {
+        if (handledRegs.has(errItem.regNo)) continue;
+        if (!regularSet.has(errItem.regNo)) continue;
+        if (/404|not found|no result/i.test(errItem.error)) {
+          const applied = await applyAknuFetchedStudent(
+            errItem.regNo,
+            { rows: [], name: '', partial: false, note: errItem.error },
+            { isRegularBatchCheck: true, expectedSemester: options.expectedSemester },
+          );
+          if (applied.autoDiscontinued) autoDiscontinuedCount++;
+        }
+      }
+
+      const okCount = jobState.ok;
+      const errCount = jobState.failed;
+      const hasPartial = jobState.partial > 0 || errCount > 0;
+
+      const newLog: SyncLogRecord = {
+        id: sanitizeId(`sync-${Date.now()}`),
+        course: options.labelCourse,
+        batch: options.labelBatch,
+        studentsSynced: okCount,
+        note: `${okCount} fetched · ${autoDiscontinuedCount} discontinued · ${errCount} error(s)`,
+        status: hasPartial ? 'Partial' : 'Up to date',
+        syncedAt: 'Just now',
+      };
+
+      await apiFetch('/api/sync-logs', {
+        method: 'POST',
+        body: JSON.stringify(newLog),
+      });
+
+      setSyncLogs((prev) => [newLog, ...prev]);
+
+      showToast(
+        autoDiscontinuedCount > 0
+          ? `AKNU synced ${okCount} students (${autoDiscontinuedCount} flagged Discontinued)`
+          : `AKNU portal sync completed for ${okCount} students`,
+      );
+      return { ...newLog, discontinuedCount: autoDiscontinuedCount };
+    },
+    [apiFetch, applyAknuFetchedStudent, hasPermission, showToast],
+  );
+
+  const runAknuSync = useCallback(
+    async (course: string, batchFilter: string, which: string): Promise<SyncLogRecord> => {
+      const targetStudents = activeStudents.filter((s) => {
+        if (course !== 'All courses' && s.course !== course) return false;
+        if (batchFilter !== 'All batches' && s.batch !== batchFilter) return false;
+        if (which.includes('not fetched') && !s.lastSynced.includes('pending')) return false;
+        return true;
+      });
+
+      const numericRegs = targetStudents
+        .map((s) => s.regNo.trim())
+        .filter((r) => /^\d{8,14}$/.test(r));
+
+      if (numericRegs.length === 0) {
+        const newLog: SyncLogRecord = {
+          id: sanitizeId(`sync-${Date.now()}`),
+          course,
+          batch: batchFilter,
+          studentsSynced: targetStudents.length,
+          note: `${targetStudents.length} baseline record(s) verified (no 8–14 digit AKNU numbers)`,
+          status: 'Up to date',
+          syncedAt: 'Just now',
+        };
+        setSyncLogs((prev) => [newLog, ...prev]);
+        showToast(`Verified ${targetStudents.length} records in filter`);
+        return newLog;
+      }
+
+      return runSelectedAknuSync({
+        regNos: numericRegs,
+        regularRegNos: numericRegs,
+        labelCourse: course,
+        labelBatch: batchFilter,
+      });
+    },
+    [activeStudents, runSelectedAknuSync, showToast],
+  );
+
+  const parseReadmissionOrder = useCallback(
+    async (input: {
+      fileName: string;
+      mimeType: string;
+      dataBase64: string;
+      defaultAcademicYear?: string;
+      mode?: 'offline-ollama' | 'offline-fast' | 'local';
+    }): Promise<ParsedReadmissionOrder> => {
+      if (!hasPermission('canEdit') && !hasPermission('canBulkUpload')) {
+        const err = new Error('Edit or Bulk Upload permission is required to read university orders.');
+        showToast(err.message);
+        throw err;
+      }
+      const resp = await apiFetch<{ order: ParsedReadmissionOrder }>('/api/readmissions/parse', {
+        method: 'POST',
+        body: JSON.stringify(input),
+      });
+      return resp.order;
+    },
+    [apiFetch, hasPermission, showToast],
+  );
+
+  const applyReadmissionUpdates = useCallback(
+    async (input: {
+      orderNo: string;
+      orderDate: string;
+      academicYear: string;
+      subject?: string;
+      parserUsed?: string;
+      entries?: SavedReadmissionOrderEntry[];
+      sourceFile?: {
+        fileName: string;
+        mimeType: string;
+        dataBase64: string;
+      } | null;
+      items: ReadmissionApplyItem[];
+      corrections?: ReadmissionCorrectionInput[];
+    }): Promise<{
+      updatedCount: number;
+      addedCount: number;
+      historyAddedCount?: number;
+      skippedDuplicateHistoryCount?: number;
+      savedCorrectionsCount?: number;
+      savedOrder?: SavedReadmissionOrder;
+    }> => {
+      if (!hasPermission('canEdit') && !hasPermission('canBulkUpload')) {
+        const err = new Error('Edit or Bulk Upload permission is required to apply readmission updates.');
+        showToast(err.message);
+        throw err;
+      }
+      if (input.items.length === 0) {
+        throw new Error('Select at least one student row to apply.');
+      }
+
+      const byId = new Map(students.map((s) => [s.id, s]));
+      const byReg = new Map(students.map((s) => [cleanRegNoDigits(s.regNo), s]));
+      const payloadStudents: StudentRecord[] = [];
+      const syncStamp = `AKNU Readmission Order${input.orderNo ? ` (${input.orderNo})` : ''}${
+        input.orderDate ? ` · ${input.orderDate}` : ''
+      }`;
+
+      for (const item of input.items) {
+        const cleanReg = cleanRegNoDigits(item.regNo) || item.regNo.trim();
+        const existing =
+          (item.existingStudentId ? byId.get(item.existingStudentId) : undefined) ||
+          byReg.get(cleanReg);
+
+        const isTransferOut = item.transferStatus === 'Transferred Out';
+        const effectiveCourse = item.course || existing?.course || '';
+        const effectiveAy = item.readmittedAcademicYear || input.academicYear;
+        const computedContinuing =
+          !isTransferOut && effectiveAy && item.readmittedSemester
+            ? computeContinuingBatch(
+                effectiveCourse,
+                effectiveAy,
+                item.readmittedSemester,
+                cleanReg,
+              )?.continuingBatch || ''
+            : '';
+        const candidateContinuing =
+          item.continuingBatch && item.continuingBatch !== item.originalBatch
+            ? item.continuingBatch
+            : computedContinuing || item.continuingBatch;
+        const effectiveBatch = isTransferOut
+          ? existing?.batch || item.originalBatch || item.continuingBatch
+          : candidateContinuing || existing?.batch || item.originalBatch;
+
+        const preservedOriginalBatch =
+          existing?.originalBatch ||
+          (existing && existing.batch !== effectiveBatch ? existing.batch : '') ||
+          (item.originalBatch && item.originalBatch !== effectiveBatch ? item.originalBatch : '');
+
+        if (existing) {
+          const nextStudent: StudentRecord = {
+            ...existing,
+            course: item.course || existing.course,
+            batch: effectiveBatch,
+            originalBatch: preservedOriginalBatch || existing.originalBatch || '',
+            status: item.targetStatus,
+            discontinuedReason: isTransferOut
+              ? `Transferred out on TC to ${item.transferCollege || 'another college'}${
+                  item.orderNo ? ` (${item.orderNo})` : ''
+                }`
+              : item.targetStatus === 'Discontinued'
+                ? existing.discontinuedReason || 'Discontinued'
+                : '',
+            discontinuedSemester: isTransferOut
+              ? item.readmittedSemester || existing.discontinuedSemester || 0
+              : item.targetStatus === 'Discontinued'
+                ? existing.discontinuedSemester || 0
+                : 0,
+            breakOfStudyAvailed:
+              !isTransferOut && Boolean(item.breakOfStudyYears || existing.breakOfStudyAvailed),
+            statusManuallyEdited: true,
+            readmissionOrderNo: item.orderNo || input.orderNo,
+            readmissionDate: item.orderDate || input.orderDate,
+            readmittedAcademicYear: item.readmittedAcademicYear || input.academicYear,
+            readmittedSemester: item.readmittedSemester || 0,
+            breakOfStudyYears: item.breakOfStudyYears || '',
+            readmissionRemarks: item.readmissionRemarks || '',
+            transferStatus: item.transferStatus,
+            transferCollege: item.transferCollege || '',
+            lastSynced: syncStamp,
+          };
+          nextStudent.flaggedIssue = deriveIssue(nextStudent);
+          payloadStudents.push(nextStudent);
+        } else {
+          const id = sanitizeId(cleanReg || item.fullName);
+          const created = buildStudentRecordDefaults({
+            id,
+            ownerId: user?.id,
+            regNo: cleanReg,
+            fullName: item.fullName.trim().replace(/\s+/g, ' '),
+            course: item.course,
+            batch: effectiveBatch,
+            lastSynced: syncStamp,
+            overrides: {
+              status: item.targetStatus,
+              originalBatch: preservedOriginalBatch,
+              discontinuedReason: isTransferOut
+                ? `Transferred out on TC to ${item.transferCollege || 'another college'}`
+                : '',
+              discontinuedSemester: isTransferOut ? item.readmittedSemester || 0 : 0,
+              breakOfStudyAvailed: Boolean(item.breakOfStudyYears),
+              statusManuallyEdited: true,
+              readmissionOrderNo: item.orderNo || input.orderNo,
+              readmissionDate: item.orderDate || input.orderDate,
+              readmittedAcademicYear: item.readmittedAcademicYear || input.academicYear,
+              readmittedSemester: item.readmittedSemester || 0,
+              breakOfStudyYears: item.breakOfStudyYears || '',
+              readmissionRemarks: item.readmissionRemarks || '',
+              transferStatus: item.transferStatus,
+              transferCollege: item.transferCollege || '',
+            },
+          });
+          payloadStudents.push(created);
+        }
+      }
+
+      const resp = await apiFetch<{
+        updatedCount: number;
+        addedCount: number;
+        historyAddedCount?: number;
+        skippedDuplicateHistoryCount?: number;
+        savedCorrectionsCount?: number;
+        students: StudentRecord[];
+        savedOrder?: SavedReadmissionOrder;
+      }>('/api/readmissions/apply', {
+        method: 'POST',
+        body: JSON.stringify({
+          orderNo: input.orderNo,
+          orderDate: input.orderDate,
+          academicYear: input.academicYear,
+          subject: input.subject || '',
+          parserUsed: input.parserUsed || 'local-pdf',
+          entries: input.entries || [],
+          sourceFile: input.sourceFile || null,
+          updates: payloadStudents,
+          corrections: input.corrections || [],
+        }),
+      });
+
+      const savedList = resp.students || payloadStudents;
+      const savedById = new Map(savedList.map((s) => [s.id, s]));
+      setStudents((prev) => {
+        const updatedExisting = prev.map((s) => savedById.get(s.id) || s);
+        const existingIds = new Set(prev.map((s) => s.id));
+        const newlyAdded = savedList.filter((s) => !existingIds.has(s.id));
+        return [...newlyAdded, ...updatedExisting];
+      });
+
+      if (resp.savedOrder) {
+        setSavedReadmissionOrders((prev) => [resp.savedOrder!, ...prev.filter((o) => o.id !== resp.savedOrder!.id)]);
+      }
+
+      showToast(
+        `Saved readmission order: ${resp.updatedCount} student(s) updated${
+          resp.addedCount > 0 ? `, ${resp.addedCount} added` : ''
+        }${resp.savedCorrectionsCount ? ` · ${resp.savedCorrectionsCount} correction(s) learned` : ''}`,
+      );
+      return {
+        updatedCount: resp.updatedCount,
+        addedCount: resp.addedCount,
+        historyAddedCount: resp.historyAddedCount,
+        skippedDuplicateHistoryCount: resp.skippedDuplicateHistoryCount,
+        savedCorrectionsCount: resp.savedCorrectionsCount,
+        savedOrder: resp.savedOrder,
+      };
+    },
+    [apiFetch, hasPermission, showToast, students, user?.id],
+  );
+
+  const refreshReadmissionOrders = useCallback(async () => {
+    const resp = await apiFetch<{ orders: SavedReadmissionOrder[] }>('/api/readmissions/orders');
+    setSavedReadmissionOrders(resp.orders || []);
+  }, [apiFetch]);
+
+  const fetchReadmissionOrderFile = useCallback(
+    async (orderId: string): Promise<{ blob: Blob; mimeType: string; fileName: string }> => {
+      const token = tokenRef.current;
+      const res = await fetch(`/api/readmissions/orders/${encodeURIComponent(orderId)}/file`, {
+        method: 'GET',
+        credentials: 'same-origin',
+        headers: {
+          'X-Requested-With': 'RGIL-Portal',
+          ...(token ? { Authorization: `Bearer ${token}` } : {}),
+        },
+      });
+      if (res.status === 401 && (token || hasSessionRef.current)) {
+        clearClientSession();
+        throw new Error('Session expired. Please sign in again.');
+      }
+      if (!res.ok) {
+        let errMsg = `Could not load order copy (HTTP ${res.status})`;
+        try {
+          const j = (await res.json()) as { error?: string };
+          if (j.error) errMsg = j.error;
+        } catch {
+          // ignore
+        }
+        throw new Error(errMsg);
+      }
+      const blob = await res.blob();
+      const mimeType = res.headers.get('Content-Type') || blob.type || 'application/octet-stream';
+      const cd = res.headers.get('Content-Disposition') || '';
+      const nameMatch = /filename="([^"]+)"/i.exec(cd);
+      const fileName = nameMatch ? nameMatch[1] : `readmission-order-${orderId}`;
+      return { blob, mimeType, fileName };
+    },
+    [clearClientSession],
+  );
+
+  const deleteSavedReadmissionOrder = useCallback(
+    async (orderId: string) => {
+      if (!hasPermission('canDelete')) {
+        const err = new Error('Delete permission is required to remove saved university orders.');
+        showToast(err.message);
+        throw err;
+      }
+      await apiFetch(`/api/readmissions/orders/${encodeURIComponent(orderId)}`, {
+        method: 'DELETE',
+      });
+      setSavedReadmissionOrders((prev) => prev.filter((o) => o.id !== orderId));
+      showToast('Removed saved readmission order from archive.');
+    },
+    [apiFetch, hasPermission, showToast],
+  );
+
+  const fetchStudentReadmissionHistory = useCallback(
+    async (studentId: string): Promise<ReadmissionHistoryRecord[]> => {
+      if (!studentId) return [];
+      const resp = await apiFetch<{ history: ReadmissionHistoryRecord[] }>(
+        `/api/students/${encodeURIComponent(studentId)}/readmission-history`,
+      );
+      return resp.history || [];
+    },
+    [apiFetch],
+  );
+
+  const fetchReadmissionCorrections = useCallback(async (): Promise<ReadmissionCorrectionRecord[]> => {
+    const resp = await apiFetch<{ corrections: ReadmissionCorrectionRecord[] }>(
+      '/api/readmissions/corrections',
+    );
+    return resp.corrections || [];
+  }, [apiFetch]);
+
+  const deleteReadmissionCorrection = useCallback(
+    async (id: string) => {
+      await apiFetch(`/api/readmissions/corrections/${encodeURIComponent(id)}`, {
+        method: 'DELETE',
+      });
+      showToast('Removed saved correction pattern.');
+    },
+    [apiFetch, showToast],
+  );
+
+  const fileToBase64 = (file: File): Promise<string> =>
+    new Promise((resolve, reject) => {
+      const reader = new FileReader();
+      reader.onload = () => {
+        const res = typeof reader.result === 'string' ? reader.result : '';
+        const commaIdx = res.indexOf(',');
+        resolve(commaIdx >= 0 ? res.slice(commaIdx + 1) : res);
+      };
+      reader.onerror = () => reject(new Error(`Unable to read file "${file.name}".`));
+      reader.readAsDataURL(file);
+    });
+
+  const bulkUploadStudentPhotos = useCallback(
+    async (
+      files: File[],
+      onProgress?: (done: number, total: number) => void,
+    ): Promise<BulkPhotoUploadResult> => {
+      if (!hasPermission('canBulkUpload') && !hasPermission('canEdit')) {
+        const err = new Error('You do not have permission to upload student photographs.');
+        showToast(err.message);
+        throw err;
+      }
+
+      const matched: BulkPhotoMatchedItem[] = [];
+      const unmatched: BulkPhotoUnmatchedItem[] = [];
+      const invalid: BulkPhotoInvalidItem[] = [];
+
+      const BATCH_SIZE = 10;
+      const total = files.length;
+      let processed = 0;
+      const photoUrlByStudentId = new Map<string, string>();
+
+      for (let i = 0; i < files.length; i += BATCH_SIZE) {
+        const slice = files.slice(i, i + BATCH_SIZE);
+        const payloadPhotos: Array<{ fileName: string; dataBase64: string }> = [];
+
+        for (const f of slice) {
+          if (f.size > 5 * 1024 * 1024) {
+            invalid.push({
+              fileName: f.name,
+              reason: 'File exceeds the 5 MB limit per photograph.',
+            });
+            continue;
+          }
+          try {
+            const dataBase64 = await fileToBase64(f);
+            payloadPhotos.push({ fileName: f.name, dataBase64 });
+          } catch {
+            invalid.push({ fileName: f.name, reason: 'Could not read image file.' });
+          }
+        }
+
+        if (payloadPhotos.length > 0) {
+          const resp = await apiFetch<BulkPhotoUploadResult>('/api/students/photos/bulk', {
+            method: 'POST',
+            body: JSON.stringify({ photos: payloadPhotos }),
+          });
+          for (const m of resp.matched || []) {
+            matched.push(m);
+            photoUrlByStudentId.set(m.studentId, m.photoUrl);
+          }
+          for (const u of resp.unmatched || []) unmatched.push(u);
+          for (const inv of resp.invalid || []) invalid.push(inv);
+        }
+
+        processed = Math.min(total, i + slice.length);
+        onProgress?.(processed, total);
+      }
+
+      if (photoUrlByStudentId.size > 0) {
+        setStudents((prev) =>
+          prev.map((s) => {
+            const url = photoUrlByStudentId.get(s.id);
+            return url ? { ...s, passportPhotoUrl: url } : s;
+          }),
+        );
+        showToast(
+          `Uploaded ${matched.length} student photo${matched.length === 1 ? '' : 's'}${
+            unmatched.length > 0 ? ` (${unmatched.length} unmatched)` : ''
+          }.`,
+        );
+      } else {
+        showToast('No photos matched an active student Register Number.');
+      }
+
+      return { matched, unmatched, invalid };
+    },
+    [apiFetch, hasPermission, showToast],
+  );
+
+  const uploadStudentPhoto = useCallback(
+    async (studentId: string, file: File): Promise<string> => {
+      if (!hasPermission('canEdit')) {
+        const err = new Error('You do not have permission to edit student photographs.');
+        showToast(err.message);
+        throw err;
+      }
+      if (file.size > 5 * 1024 * 1024) {
+        throw new Error('Photograph must be 5 MB or smaller.');
+      }
+      const dataBase64 = await fileToBase64(file);
+      const resp = await apiFetch<{ studentId: string; photoUrl: string }>(
+        `/api/students/${encodeURIComponent(studentId)}/photo`,
+        {
+          method: 'PUT',
+          body: JSON.stringify({ fileName: file.name, dataBase64 }),
+        },
+      );
+      setStudents((prev) =>
+        prev.map((s) =>
+          s.id === studentId || s.id === resp.studentId
+            ? { ...s, passportPhotoUrl: resp.photoUrl }
+            : s,
+        ),
+      );
+      showToast('Student photograph updated.');
+      return resp.photoUrl;
+    },
+    [apiFetch, hasPermission, showToast],
+  );
+
+  const deleteStudentPhoto = useCallback(
+    async (studentId: string): Promise<void> => {
+      if (!hasPermission('canEdit')) {
+        const err = new Error('You do not have permission to edit student photographs.');
+        showToast(err.message);
+        throw err;
+      }
+      await apiFetch(`/api/students/${encodeURIComponent(studentId)}/photo`, {
+        method: 'DELETE',
+      });
+      setStudents((prev) =>
+        prev.map((s) => (s.id === studentId ? { ...s, passportPhotoUrl: '' } : s)),
+      );
+      showToast('Student photograph removed.');
+    },
+    [apiFetch, hasPermission, showToast],
+  );
+
+  const refreshExamSchedules = useCallback(async () => {
+    const resp = await apiFetch<{ exams: ExamScheduleRecord[] }>('/api/exams');
+    setExamSchedules(resp.exams || []);
+  }, [apiFetch]);
+
+  const parseExamTimetable = useCallback(
+    async (input: {
+      fileName: string;
+      mimeType: string;
+      dataBase64: string;
+    }): Promise<ParsedTimetableResponse> => {
+      return apiFetch<ParsedTimetableResponse>('/api/exams/parse-timetable', {
+        method: 'POST',
+        body: JSON.stringify(input),
+      });
+    },
+    [apiFetch],
+  );
+
+  const saveExamSchedules = useCallback(
+    async (input: {
+      schedules: Array<{
+        existingExamId?: string;
+        replaceExisting?: boolean;
+        revisionNote?: string;
+        title?: string;
+        course: string;
+        batch: string;
+        semester: number;
+        academicYear?: string;
+        examSession?: string;
+        examTime?: string;
+        regulationWef?: string;
+        timetableDate?: string;
+        firstExamDate?: string;
+        lastExamDate: string;
+        resultDeclarationDate?: string;
+        papers?: ExamPaperSlot[];
+        notes?: string;
+      }>;
+      sourceFile?: { fileName: string; mimeType: string; dataBase64: string } | null;
+    }): Promise<ExamScheduleRecord[]> => {
+      if (!hasPermission('canAdd') && !hasPermission('canEdit') && !hasPermission('canBulkUpload')) {
+        const err = new Error('You do not have permission to save examination schedules.');
+        showToast(err.message);
+        throw err;
+      }
+      const resp = await apiFetch<{
+        exams: ExamScheduleRecord[];
+        createdCount?: number;
+        revisedCount?: number;
+      }>('/api/exams', {
+        method: 'POST',
+        body: JSON.stringify(input),
+      });
+      const saved = resp.exams || [];
+      setExamSchedules((prev) => {
+        const byId = new Map(prev.map((e) => [e.id, e]));
+        for (const item of saved) byId.set(item.id, item);
+        return Array.from(byId.values()).sort((a, b) =>
+          b.lastExamDate.localeCompare(a.lastExamDate),
+        );
+      });
+      const rev = resp.revisedCount || 0;
+      const crt = resp.createdCount || 0;
+      if (rev > 0 && crt > 0) {
+        showToast(`Saved ${crt} new and updated ${rev} revised examination schedule(s).`);
+      } else if (rev > 0) {
+        showToast(`Updated ${rev} revised examination timetable${rev === 1 ? '' : 's'} in place.`);
+      } else {
+        showToast(`Saved ${saved.length} examination schedule${saved.length === 1 ? '' : 's'}.`);
+      }
+      return saved;
+    },
+    [apiFetch, hasPermission, showToast],
+  );
+
+  const syncExamsFromStoredResults = useCallback(async (): Promise<{ linkedCount: number }> => {
+    if (!hasPermission('canEdit') && !hasPermission('canAknuSync') && !hasPermission('canBulkUpload')) {
+      const err = new Error('Edit, AKNU Sync, or Bulk Upload permission is required.');
+      showToast(err.message);
+      throw err;
+    }
+    const resp = await apiFetch<{ linkedCount: number; exams: ExamScheduleRecord[] }>(
+      '/api/exams/sync-from-results',
+      { method: 'POST' },
+    );
+    setExamSchedules(resp.exams || []);
+    if (resp.linkedCount > 0) {
+      showToast(
+        `Recognized stored results for ${resp.linkedCount} examination schedule${
+          resp.linkedCount === 1 ? '' : 's'
+        } and calculated turnaround days.`,
+      );
+    } else {
+      showToast('All uploaded timetables are already up to date with stored results.');
+    }
+    return { linkedCount: resp.linkedCount || 0 };
+  }, [apiFetch, hasPermission, showToast]);
+
+  const updateExamSchedule = useCallback(
+    async (
+      examId: string,
+      patch: Partial<{
+        title: string;
+        course: string;
+        batch: string;
+        semester: number;
+        academicYear: string;
+        examSession: string;
+        examTime: string;
+        regulationWef: string;
+        firstExamDate: string;
+        lastExamDate: string;
+        resultDeclarationDate: string;
+        papers: ExamPaperSlot[];
+        notes: string;
+      }>,
+    ): Promise<ExamScheduleRecord> => {
+      if (!hasPermission('canEdit')) {
+        const err = new Error('You do not have permission to update examination schedules.');
+        showToast(err.message);
+        throw err;
+      }
+      const resp = await apiFetch<{ exam: ExamScheduleRecord }>(
+        `/api/exams/${encodeURIComponent(examId)}`,
+        {
+          method: 'PUT',
+          body: JSON.stringify(patch),
+        },
+      );
+      setExamSchedules((prev) => prev.map((e) => (e.id === examId ? resp.exam : e)));
+      showToast(
+        resp.exam.daysToResult !== null
+          ? `Result date saved (${resp.exam.daysToResult} days after last exam).`
+          : 'Examination schedule updated.',
+      );
+      return resp.exam;
+    },
+    [apiFetch, hasPermission, showToast],
+  );
+
+  const deleteExamSchedule = useCallback(
+    async (examId: string): Promise<void> => {
+      if (!hasPermission('canDelete') && !hasPermission('canEdit')) {
+        const err = new Error('You do not have permission to delete examination schedules.');
+        showToast(err.message);
+        throw err;
+      }
+      await apiFetch(`/api/exams/${encodeURIComponent(examId)}`, { method: 'DELETE' });
+      setExamSchedules((prev) => prev.filter((e) => e.id !== examId));
+      showToast('Examination schedule deleted.');
+    },
+    [apiFetch, hasPermission, showToast],
+  );
+
+  const fetchExamTimetableFile = useCallback(
+    async (examId: string): Promise<{ blob: Blob; mimeType: string; fileName: string }> => {
+      const token = tokenRef.current;
+      const res = await fetch(`/api/exams/${encodeURIComponent(examId)}/file`, {
+        credentials: 'same-origin',
+        headers: {
+          'X-Requested-With': 'RGIL-Portal',
+          ...(token ? { Authorization: `Bearer ${token}` } : {}),
+        },
+      });
+      if (!res.ok) {
+        const errJson = (await res.json().catch(() => ({}))) as { error?: string };
+        throw new Error(errJson.error || 'Unable to download timetable file.');
+      }
+      const blob = await res.blob();
+      const mimeType = res.headers.get('Content-Type') || blob.type || 'application/pdf';
+      const disp = res.headers.get('Content-Disposition') || '';
+      const fnMatch = /filename="?([^"]+)"?/i.exec(disp);
+      const fileName = fnMatch ? fnMatch[1] : `exam-timetable-${examId}.pdf`;
+      return { blob, mimeType, fileName };
+    },
+    [],
+  );
+
+  const bulkApplyStudentPatches = useCallback(
+    async (
+      updates: Array<{ studentId: string; patch: Partial<StudentRecord> }>,
+      reason: string,
+    ): Promise<number> => {
+      if (!hasPermission('canEdit')) {
+        const err = new Error('You do not have permission to bulk-update student records.');
+        showToast(err.message);
+        throw err;
+      }
+      if (updates.length === 0) return 0;
+      const patchMap = new Map(updates.map((u) => [u.studentId, u.patch]));
+      const toPersist: StudentRecord[] = [];
+      const nextStudents = students.map((s) => {
+        if (s.deleted) return s;
+        const p = patchMap.get(s.id);
+        if (!p) return s;
+        // Preserve Discontinued guardrail
+        const safePatch = { ...p };
+        if (s.status === 'Discontinued' && safePatch.status && safePatch.status !== 'Discontinued') {
+          delete safePatch.status;
+        }
+        const merged: StudentRecord = { ...s, ...safePatch };
+        merged.flaggedIssue = deriveIssue(merged);
+        toPersist.push(merged);
+        return merged;
+      });
+
+      if (toPersist.length === 0) return 0;
+      await apiFetch('/api/students/batch-edit', {
+        method: 'POST',
+        body: JSON.stringify({ students: toPersist, reason }),
+      });
+      setStudents(nextStudents);
+      showToast(`Updated ${toPersist.length} student record${toPersist.length === 1 ? '' : 's'}.`);
+      return toPersist.length;
+    },
+    [apiFetch, hasPermission, showToast, students],
+  );
+
+  const fetchLocalLlmStatus = useCallback(async () => {
+    return apiFetch<{
+      online: boolean;
+      baseUrl: string;
+      configuredModel: string;
+      activeModel: string;
+      modelInstalled: boolean;
+      installedModels: Array<{
+        name: string;
+        sizeBytes: number;
+        parameterSize: string;
+        quantization: string;
+        modifiedAt: string;
+      }>;
+      recommendedModels: Array<{ name: string; sizeLabel: string; note: string }>;
+      error: string | null;
+      embeddingModel?: string | null;
+      dbProfile?: Record<string, unknown>;
+      schemaSummary?: Record<string, unknown>;
+      ragDocumentCount?: number;
+      ragChunkCount?: number;
+      webKnowledgeCount?: number;
+    }>('/api/local-llm/status');
+  }, [apiFetch]);
+
+  const selectLocalLlmModel = useCallback(
+    async (model: string): Promise<string> => {
+      const resp = await apiFetch<{ activeModel: string }>('/api/local-llm/select-model', {
+        method: 'POST',
+        body: JSON.stringify({ model }),
+      });
+      showToast(`Active local LLM switched to ${resp.activeModel}`);
+      return resp.activeModel;
+    },
+    [apiFetch, showToast],
+  );
+
+  const askLocalLlm = useCallback(
+    async (input: {
+      mode: 'search' | 'summary' | 'notice';
+      prompt?: string;
+      noticeType?: string;
+      cohortCourse?: string;
+      cohortBatch?: string;
+      overrideFilters?: Record<string, unknown>;
+      allowWebLearning?: boolean;
+    }): Promise<Record<string, unknown>> => {
+      return apiFetch<Record<string, unknown>>('/api/local-llm/ask', {
+        method: 'POST',
+        body: JSON.stringify(input),
+      });
+    },
+    [apiFetch],
+  );
+
+  const sendAiChatMessage = useCallback(
+    async (input: {
+      conversationId?: string;
+      prompt: string;
+      attachment?: { fileName: string; mimeType?: string; dataBase64: string } | null;
+      overrideFilters?: Record<string, unknown> | null;
+    }): Promise<Record<string, unknown>> => {
+      return apiFetch<Record<string, unknown>>('/api/local-llm/chat', {
+        method: 'POST',
+        body: JSON.stringify(input),
+      });
+    },
+    [apiFetch],
+  );
+
+  const fetchAiConversations = useCallback(async (): Promise<Array<Record<string, unknown>>> => {
+    const resp = await apiFetch<{ conversations?: Array<Record<string, unknown>> }>(
+      '/api/local-llm/conversations',
+    );
+    return Array.isArray(resp.conversations) ? resp.conversations : [];
+  }, [apiFetch]);
+
+  const createAiConversation = useCallback(
+    async (title?: string): Promise<Record<string, unknown>> => {
+      const resp = await apiFetch<{ conversation: Record<string, unknown> }>(
+        '/api/local-llm/conversations',
+        {
+          method: 'POST',
+          body: JSON.stringify({ title }),
+        },
+      );
+      return resp.conversation;
+    },
+    [apiFetch],
+  );
+
+  const fetchAiConversationMessages = useCallback(
+    async (
+      conversationId: string,
+    ): Promise<{ conversation: Record<string, unknown>; messages: Array<Record<string, unknown>> }> => {
+      const resp = await apiFetch<{
+        conversation: Record<string, unknown>;
+        messages?: Array<Record<string, unknown>>;
+      }>(`/api/local-llm/conversations/${encodeURIComponent(conversationId)}`);
+      return {
+        conversation: resp.conversation,
+        messages: Array.isArray(resp.messages) ? resp.messages : [],
+      };
+    },
+    [apiFetch],
+  );
+
+  const deleteAiConversation = useCallback(
+    async (conversationId: string): Promise<void> => {
+      await apiFetch(`/api/local-llm/conversations/${encodeURIComponent(conversationId)}`, {
+        method: 'DELETE',
+      });
+      showToast('Conversation deleted.');
+    },
+    [apiFetch, showToast],
+  );
+
+  const submitAiMessageFeedback = useCallback(
+    async (input: {
+      messageId: string;
+      rating: -1 | 0 | 1;
+      note?: string;
+      approveAsMemory?: boolean;
+    }): Promise<Record<string, unknown>> => {
+      const resp = await apiFetch<Record<string, unknown>>(
+        `/api/local-llm/messages/${encodeURIComponent(input.messageId)}/feedback`,
+        {
+          method: 'POST',
+          body: JSON.stringify({
+            rating: input.rating,
+            note: input.note,
+            approveAsMemory: input.approveAsMemory,
+          }),
+        },
+      );
+      showToast(
+        input.approveAsMemory
+          ? 'Verified and saved to trusted AI memory.'
+          : input.rating > 0
+            ? 'Feedback recorded: marked helpful.'
+            : 'Feedback recorded.',
+      );
+      return resp;
+    },
+    [apiFetch, showToast],
+  );
+
+  const fetchAiRagDocuments = useCallback(async (): Promise<Array<Record<string, unknown>>> => {
+    const resp = await apiFetch<{ documents?: Array<Record<string, unknown>> }>(
+      '/api/local-llm/rag/documents',
+    );
+    return Array.isArray(resp.documents) ? resp.documents : [];
+  }, [apiFetch]);
+
+  const indexAiRagDocument = useCallback(
+    async (input: {
+      title?: string;
+      docType?: string;
+      sourceName?: string;
+      contentText?: string;
+      fileName?: string;
+      mimeType?: string;
+      dataBase64?: string;
+    }): Promise<Record<string, unknown>> => {
+      const resp = await apiFetch<{ document: Record<string, unknown> }>(
+        '/api/local-llm/rag/documents',
+        {
+          method: 'POST',
+          body: JSON.stringify(input),
+        },
+      );
+      showToast('Indexed document into local RAG knowledge base.');
+      return resp.document;
+    },
+    [apiFetch, showToast],
+  );
+
+  const deleteAiRagDocument = useCallback(
+    async (id: string): Promise<void> => {
+      await apiFetch(`/api/local-llm/rag/documents/${encodeURIComponent(id)}`, {
+        method: 'DELETE',
+      });
+      showToast('Removed document from local knowledge base.');
+    },
+    [apiFetch, showToast],
+  );
+
+  const fetchAiSchema = useCallback(
+    async (refresh = false): Promise<Record<string, unknown>> => {
+      const resp = await apiFetch<{ schema: Record<string, unknown> }>(
+        `/api/local-llm/schema${refresh ? '?refresh=1' : ''}`,
+      );
+      return resp.schema;
+    },
+    [apiFetch],
+  );
+
+  const fetchLocalLlmMemories = useCallback(async (): Promise<Array<Record<string, unknown>>> => {
+    const resp = await apiFetch<{ memories?: Array<Record<string, unknown>> }>('/api/local-llm/memories');
+    return Array.isArray(resp.memories) ? resp.memories : [];
+  }, [apiFetch]);
+
+  const saveLocalLlmMemory = useCallback(
+    async (input: {
+      kind: 'query_example' | 'term_rule' | 'insight_note';
+      questionPattern: string;
+      filters: Record<string, unknown>;
+      ruleNote?: string;
+    }): Promise<Record<string, unknown>> => {
+      const resp = await apiFetch<{ memory: Record<string, unknown> }>('/api/local-llm/memories', {
+        method: 'POST',
+        body: JSON.stringify(input),
+      });
+      showToast('Saved to Local AI Learning Memory.');
+      return resp.memory;
+    },
+    [apiFetch, showToast],
+  );
+
+  const deleteLocalLlmMemory = useCallback(
+    async (id: string): Promise<void> => {
+      await apiFetch(`/api/local-llm/memories/${encodeURIComponent(id)}`, {
+        method: 'DELETE',
+      });
+      showToast('Removed learned AI rule.');
+    },
+    [apiFetch, showToast],
+  );
+
+  const fetchLocalLlmKnowledge = useCallback(async (): Promise<Array<Record<string, unknown>>> => {
+    const resp = await apiFetch<{ knowledge?: Array<Record<string, unknown>> }>('/api/local-llm/knowledge');
+    return Array.isArray(resp.knowledge) ? resp.knowledge : [];
+  }, [apiFetch]);
+
+  const researchExternalTopic = useCallback(
+    async (input: { topic: string; sourceUrl?: string }): Promise<Record<string, unknown>> => {
+      const resp = await apiFetch<Record<string, unknown>>('/api/local-llm/research', {
+        method: 'POST',
+        body: JSON.stringify(input),
+      });
+      showToast('Gathered external knowledge and saved locally.');
+      return resp;
+    },
+    [apiFetch, showToast],
+  );
+
+  const runAutonomousWebLearning = useCallback(
+    async (maxTopics = 4): Promise<Record<string, unknown>> => {
+      const resp = await apiFetch<Record<string, unknown>>('/api/local-llm/knowledge/auto-learn', {
+        method: 'POST',
+        body: JSON.stringify({ maxTopics }),
+      });
+      const learnedArr = Array.isArray(resp.learned) ? resp.learned : [];
+      showToast(
+        learnedArr.length > 0
+          ? `Autonomously learned ${learnedArr.length} new topic(s) from public sources.`
+          : 'Knowledge base is already up to date.',
+      );
+      return resp;
+    },
+    [apiFetch, showToast],
+  );
+
+  const deleteLocalLlmKnowledge = useCallback(
+    async (id: string): Promise<void> => {
+      await apiFetch(`/api/local-llm/knowledge/${encodeURIComponent(id)}`, {
+        method: 'DELETE',
+      });
+      showToast('Removed learned knowledge item.');
+    },
+    [apiFetch, showToast],
+  );
+
+  const value: RecordsContextValue = {
+    user,
+    authReady,
+    needsInitialSetup,
+    isSuperAdmin,
+    permissions,
+    hasPermission,
+    isLoadingRecords,
+    initializeSuperAdmin,
+    signIn,
+    signOutUser,
+    changeOwnCredentials,
+    staffUsers,
+    auditLogs,
+    refreshStaffUsers,
+    refreshAuditLogs,
+    createStaffUser,
+    updateStaffUser,
+    deleteStaffUser,
+    revokeStaffSessions,
+    currentPage,
+    selectedStudentId,
+    studentPreset,
+    navigate,
+    students,
+    activeStudents,
+    results,
+    syncLogs,
+    selectedStudent,
+    flaggedStudents,
+    decemberBirthdays,
+    cohortSummaries,
+    metrics,
+    addStudent,
+    updateStudent,
+    setStudentDiscontinuation,
+    reEvaluateStudentStatus,
+    deleteStudent,
+    mergeFieldValues,
+    autoTidyRecords,
+    bulkImportStudents,
+    bulkImportResults,
+    bulkUploadStudentPhotos,
+    uploadStudentPhoto,
+    deleteStudentPhoto,
+    parseReadmissionOrder,
+    applyReadmissionUpdates,
+    savedReadmissionOrders,
+    refreshReadmissionOrders,
+    fetchReadmissionOrderFile,
+    deleteSavedReadmissionOrder,
+    fetchStudentReadmissionHistory,
+    fetchReadmissionCorrections,
+    deleteReadmissionCorrection,
+    examSchedules,
+    refreshExamSchedules,
+    parseExamTimetable,
+    saveExamSchedules,
+    syncExamsFromStoredResults,
+    updateExamSchedule,
+    deleteExamSchedule,
+    fetchExamTimetableFile,
+    fetchLocalLlmStatus,
+    selectLocalLlmModel,
+    askLocalLlm,
+    sendAiChatMessage,
+    fetchAiConversations,
+    createAiConversation,
+    fetchAiConversationMessages,
+    deleteAiConversation,
+    submitAiMessageFeedback,
+    fetchAiRagDocuments,
+    indexAiRagDocument,
+    deleteAiRagDocument,
+    fetchAiSchema,
+    fetchLocalLlmMemories,
+    saveLocalLlmMemory,
+    deleteLocalLlmMemory,
+    fetchLocalLlmKnowledge,
+    researchExternalTopic,
+    runAutonomousWebLearning,
+    deleteLocalLlmKnowledge,
+    bulkApplyStudentPatches,
+    saveManualResults,
+    aknuJob,
+    runAknuSync,
+    runSelectedAknuSync,
+    cancelAknuSync,
+    fetchSingleStudentFromAknu,
+    lookupAknuLive,
+    saveAknuLookupToRecords,
+    toast,
+    showToast,
+  };
+
+  return <RecordsContext.Provider value={value}>{children}</RecordsContext.Provider>;
+};
+
+export function useRecords(): RecordsContextValue {
+  const ctx = useContext(RecordsContext);
+  if (!ctx) throw new Error('useRecords must be used within RecordsProvider');
+  return ctx;
+}

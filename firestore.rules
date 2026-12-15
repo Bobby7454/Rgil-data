@@ -1,0 +1,338 @@
+rules_version = '2';
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+    // Global safety net: default deny
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // --- Global Primitives ---
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function isValidEmailId(id) {
+      return id is string && id.size() >= 3 && id.size() <= 120 && id.matches('^[a-z0-9._%+\\-]+@[a-z0-9.\\-]+\\.[a-z]{2,}$');
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isVerified() {
+      return isSignedIn() && request.auth.token.email_verified == true;
+    }
+
+    function isAdmin() {
+      return isVerified() && (
+        (request.auth.token.email is string && request.auth.token.email.lower() == 'venkataramadevi50@gmail.com') ||
+        exists(/databases/$(database)/documents/admins/$(request.auth.uid))
+      );
+    }
+
+    function isAuthorizedStaff() {
+      return isAdmin() || (
+        isVerified() &&
+        request.auth.token.email is string &&
+        exists(/databases/$(database)/documents/authorizedUsers/$(request.auth.token.email.lower()))
+      );
+    }
+
+    function isOptString(data, key, maxLen) {
+      return !(key in data) || (data[key] is string && data[key].size() <= maxLen);
+    }
+
+    function isOptNumber(data, key) {
+      return !(key in data) || (data[key] is number);
+    }
+
+    function isOptBool(data, key) {
+      return !(key in data) || (data[key] is bool);
+    }
+
+    // --- Validation Blueprints ---
+    function isValidStudent(data) {
+      return data.keys().hasAll([
+        'id', 'ownerId', 'regNo', 'fullName', 'course', 'batch', 'status', 'deleted', 'createdAt', 'updatedAt'
+      ]) &&
+      data.keys().hasOnly([
+        'id', 'ownerId', 'regNo', 'admissionNo', 'fullName', 'course', 'batch', 'status',
+        'cgpa', 'percentage', 'studentClass', 'semestersEntered', 'totalSemesters', 'arrearsCount',
+        'discontinuedReason', 'discontinuedSemester', 'breakOfStudyAvailed', 'statusManuallyEdited',
+        'lawcetHallTicket', 'lawcetRank', 'admissionCategory', 'scholarship',
+        'gender', 'dob', 'age', 'bloodGroup', 'caste', 'subCaste', 'aadhaarMasked', 'apaarId',
+        'fatherName', 'motherName', 'parentMobile', 'occupation',
+        'doorStreet', 'areaMandal', 'district', 'state', 'pinCode', 'mobile', 'email',
+        'interInstitution', 'interBoardYear', 'interGroup', 'interMarks', 'interPercentage',
+        'sscSchool', 'sscBoardYear', 'sscMedium', 'sscHallTicket', 'sscGpa',
+        'flaggedIssue', 'lastSynced', 'deleted', 'createdAt', 'updatedAt'
+      ]) &&
+      isValidId(data.id) &&
+      isValidId(data.ownerId) &&
+      data.regNo is string && data.regNo.size() >= 1 && data.regNo.size() <= 32 &&
+      data.fullName is string && data.fullName.size() >= 1 && data.fullName.size() <= 120 &&
+      data.course is string && data.course.size() >= 1 && data.course.size() <= 60 &&
+      data.batch is string && data.batch.size() >= 1 && data.batch.size() <= 32 &&
+      data.status in ['Final', 'Provisional', 'Arrears', 'Discontinued'] &&
+      data.deleted is bool &&
+      data.createdAt is timestamp &&
+      data.updatedAt is timestamp &&
+      isOptString(data, 'admissionNo', 40) &&
+      isOptNumber(data, 'cgpa') &&
+      isOptNumber(data, 'percentage') &&
+      isOptString(data, 'studentClass', 40) &&
+      isOptNumber(data, 'semestersEntered') &&
+      isOptNumber(data, 'totalSemesters') &&
+      isOptNumber(data, 'arrearsCount') &&
+      isOptString(data, 'discontinuedReason', 160) &&
+      isOptNumber(data, 'discontinuedSemester') &&
+      isOptBool(data, 'breakOfStudyAvailed') &&
+      isOptBool(data, 'statusManuallyEdited') &&
+      isOptString(data, 'lawcetHallTicket', 32) &&
+      isOptNumber(data, 'lawcetRank') &&
+      isOptString(data, 'admissionCategory', 60) &&
+      isOptString(data, 'scholarship', 80) &&
+      isOptString(data, 'gender', 24) &&
+      isOptString(data, 'dob', 32) &&
+      isOptNumber(data, 'age') &&
+      isOptString(data, 'bloodGroup', 16) &&
+      isOptString(data, 'caste', 32) &&
+      isOptString(data, 'subCaste', 60) &&
+      isOptString(data, 'aadhaarMasked', 24) &&
+      isOptString(data, 'apaarId', 32) &&
+      isOptString(data, 'fatherName', 120) &&
+      isOptString(data, 'motherName', 120) &&
+      isOptString(data, 'parentMobile', 24) &&
+      isOptString(data, 'occupation', 80) &&
+      isOptString(data, 'doorStreet', 120) &&
+      isOptString(data, 'areaMandal', 80) &&
+      isOptString(data, 'district', 80) &&
+      isOptString(data, 'state', 60) &&
+      isOptString(data, 'pinCode', 12) &&
+      isOptString(data, 'mobile', 24) &&
+      isOptString(data, 'email', 120) &&
+      isOptString(data, 'interInstitution', 120) &&
+      isOptString(data, 'interBoardYear', 40) &&
+      isOptString(data, 'interGroup', 60) &&
+      isOptString(data, 'interMarks', 32) &&
+      isOptString(data, 'interPercentage', 16) &&
+      isOptString(data, 'sscSchool', 120) &&
+      isOptString(data, 'sscBoardYear', 40) &&
+      isOptString(data, 'sscMedium', 32) &&
+      isOptString(data, 'sscHallTicket', 32) &&
+      isOptString(data, 'sscGpa', 16) &&
+      isOptString(data, 'flaggedIssue', 60) &&
+      isOptString(data, 'lastSynced', 60);
+    }
+
+    function isValidPaperResult(data) {
+      return data.keys().hasAll([
+        'id', 'ownerId', 'studentId', 'regNo', 'studentName', 'course',
+        'semester', 'paperCode', 'subject', 'status', 'createdAt', 'updatedAt'
+      ]) &&
+      data.keys().hasOnly([
+        'id', 'ownerId', 'studentId', 'regNo', 'studentName', 'course',
+        'semester', 'session', 'paperCode', 'subject',
+        'internalMarks', 'externalMarks', 'totalMarks', 'credits',
+        'grade', 'status', 'clearedThrough', 'clearedDate', 'attempts',
+        'history', 'gradePoint', 'createdAt', 'updatedAt'
+      ]) &&
+      isValidId(data.id) &&
+      isValidId(data.ownerId) &&
+      isValidId(data.studentId) &&
+      data.regNo is string && data.regNo.size() >= 1 && data.regNo.size() <= 32 &&
+      data.studentName is string && data.studentName.size() >= 1 && data.studentName.size() <= 120 &&
+      data.course is string && data.course.size() >= 1 && data.course.size() <= 60 &&
+      data.semester is number &&
+      data.paperCode is string && data.paperCode.size() >= 1 && data.paperCode.size() <= 24 &&
+      data.subject is string && data.subject.size() >= 1 && data.subject.size() <= 140 &&
+      data.status in ['Pass', 'Fail', 'AB'] &&
+      data.createdAt is timestamp &&
+      data.updatedAt is timestamp &&
+      isOptString(data, 'session', 32) &&
+      isOptNumber(data, 'internalMarks') &&
+      isOptNumber(data, 'externalMarks') &&
+      isOptNumber(data, 'totalMarks') &&
+      isOptNumber(data, 'credits') &&
+      isOptString(data, 'grade', 8) &&
+      isOptString(data, 'clearedThrough', 40) &&
+      isOptString(data, 'clearedDate', 32) &&
+      isOptNumber(data, 'attempts') &&
+      isOptString(data, 'history', 240) &&
+      isOptNumber(data, 'gradePoint');
+    }
+
+    function isValidSyncLog(data) {
+      return data.keys().hasAll([
+        'id', 'ownerId', 'course', 'batch', 'studentsSynced', 'note', 'status', 'createdAt'
+      ]) &&
+      data.keys().hasOnly([
+        'id', 'ownerId', 'course', 'batch', 'studentsSynced', 'note', 'status', 'createdAt'
+      ]) &&
+      isValidId(data.id) &&
+      isValidId(data.ownerId) &&
+      data.course is string && data.course.size() >= 1 && data.course.size() <= 60 &&
+      data.batch is string && data.batch.size() >= 1 && data.batch.size() <= 32 &&
+      data.studentsSynced is number &&
+      data.note is string && data.note.size() <= 120 &&
+      data.status in ['Up to date', 'Partial'] &&
+      data.createdAt is timestamp;
+    }
+
+    function isValidAdminUser(data) {
+      return data.keys().hasAll(['email', 'createdAt']) &&
+      data.keys().hasOnly(['email', 'createdAt']) &&
+      data.email is string && data.email.size() >= 3 && data.email.size() <= 120 &&
+      data.createdAt is timestamp;
+    }
+
+    function isValidAuthorizedUser(data) {
+      return data.keys().hasAll(['email', 'role', 'addedBy', 'createdAt', 'updatedAt']) &&
+      data.keys().hasOnly(['email', 'role', 'addedBy', 'createdAt', 'updatedAt']) &&
+      data.email is string && data.email.size() >= 3 && data.email.size() <= 120 &&
+      data.role in ['admin', 'registrar'] &&
+      data.addedBy is string && data.addedBy.size() >= 3 && data.addedBy.size() <= 120 &&
+      data.createdAt is timestamp &&
+      data.updatedAt is timestamp;
+    }
+
+    // --- Collection Rules ---
+
+    // Students collection (PII -> restricted strictly to approved RGIL staff)
+    match /students/{studentId} {
+      allow get: if isValidId(studentId) && isAuthorizedStaff();
+      allow list: if isAuthorizedStaff();
+
+      allow create: if isAuthorizedStaff() &&
+        isValidId(studentId) &&
+        isValidStudent(incoming()) &&
+        incoming().id == studentId &&
+        incoming().ownerId == request.auth.uid &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time;
+
+      allow update: if isAuthorizedStaff() &&
+        isValidId(studentId) &&
+        isValidStudent(incoming()) &&
+        incoming().id == existing().id &&
+        incoming().ownerId == existing().ownerId &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().updatedAt == request.time &&
+        (
+          isAdmin() ||
+          // Action: Edit profile, status, discontinuation or fix data corrections
+          incoming().diff(existing()).affectedKeys().hasOnly([
+            'admissionNo', 'fullName', 'course', 'batch', 'status',
+            'discontinuedReason', 'discontinuedSemester', 'breakOfStudyAvailed', 'statusManuallyEdited',
+            'lawcetHallTicket', 'lawcetRank', 'admissionCategory', 'scholarship',
+            'gender', 'dob', 'age', 'bloodGroup', 'caste', 'subCaste', 'aadhaarMasked', 'apaarId',
+            'fatherName', 'motherName', 'parentMobile', 'occupation',
+            'doorStreet', 'areaMandal', 'district', 'state', 'pinCode', 'mobile', 'email',
+            'interInstitution', 'interBoardYear', 'interGroup', 'interMarks', 'interPercentage',
+            'sscSchool', 'sscBoardYear', 'sscMedium', 'sscHallTicket', 'sscGpa',
+            'flaggedIssue', 'updatedAt'
+          ]) ||
+          // Action: Recalculate academic summary / AKNU sync
+          incoming().diff(existing()).affectedKeys().hasOnly([
+            'status', 'cgpa', 'percentage', 'studentClass', 'semestersEntered',
+            'totalSemesters', 'arrearsCount', 'discontinuedReason', 'discontinuedSemester',
+            'breakOfStudyAvailed', 'statusManuallyEdited', 'lastSynced', 'updatedAt'
+          ]) ||
+          // Action: Soft-delete / archive toggle
+          incoming().diff(existing()).affectedKeys().hasOnly(['deleted', 'updatedAt'])
+        );
+
+      allow delete: if isAuthorizedStaff() && isValidId(studentId);
+    }
+
+    // Paper results collection (restricted strictly to approved RGIL staff)
+    match /results/{resultId} {
+      allow get: if isValidId(resultId) && isAuthorizedStaff();
+      allow list: if isAuthorizedStaff();
+
+      allow create: if isAuthorizedStaff() &&
+        isValidId(resultId) &&
+        isValidPaperResult(incoming()) &&
+        incoming().id == resultId &&
+        incoming().ownerId == request.auth.uid &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time &&
+        existsAfter(/databases/$(database)/documents/students/$(incoming().studentId));
+
+      allow update: if isAuthorizedStaff() &&
+        isValidId(resultId) &&
+        isValidPaperResult(incoming()) &&
+        incoming().id == existing().id &&
+        incoming().ownerId == existing().ownerId &&
+        incoming().studentId == existing().studentId &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().updatedAt == request.time &&
+        (
+          isAdmin() ||
+          incoming().diff(existing()).affectedKeys().hasOnly([
+            'studentName', 'course', 'semester', 'session', 'paperCode', 'subject',
+            'internalMarks', 'externalMarks', 'totalMarks', 'credits',
+            'grade', 'status', 'clearedThrough', 'clearedDate', 'attempts',
+            'history', 'gradePoint', 'updatedAt'
+          ])
+        );
+
+      allow delete: if isAuthorizedStaff() && isValidId(resultId);
+    }
+
+    // AKNU sync history logs (restricted strictly to approved RGIL staff)
+    match /syncLogs/{logId} {
+      allow get: if isValidId(logId) && isAuthorizedStaff();
+      allow list: if isAuthorizedStaff();
+
+      allow create: if isAuthorizedStaff() &&
+        isValidId(logId) &&
+        isValidSyncLog(incoming()) &&
+        incoming().id == logId &&
+        incoming().ownerId == request.auth.uid &&
+        incoming().createdAt == request.time;
+
+      allow update: if false;
+      allow delete: if isAuthorizedStaff() && isValidId(logId);
+    }
+
+    // Admins registry
+    match /admins/{adminId} {
+      allow get: if isValidId(adminId) && isSignedIn() && (request.auth.uid == adminId || isAdmin());
+      allow list: if isAdmin();
+      allow create, update: if isAdmin() && isValidId(adminId) && isValidAdminUser(incoming()) && incoming().createdAt == request.time;
+      allow delete: if isAdmin() && isValidId(adminId);
+    }
+
+    // Authorized RGIL institutional staff email allowlist
+    match /authorizedUsers/{emailId} {
+      allow get: if isValidEmailId(emailId) && (
+        isAdmin() ||
+        (isVerified() && request.auth.token.email is string && request.auth.token.email.lower() == emailId)
+      );
+      allow list: if isAdmin();
+      allow create: if isAdmin() &&
+        isValidEmailId(emailId) &&
+        isValidAuthorizedUser(incoming()) &&
+        incoming().email.lower() == emailId &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time;
+      allow update: if isAdmin() &&
+        isValidEmailId(emailId) &&
+        isValidAuthorizedUser(incoming()) &&
+        incoming().email.lower() == emailId &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().updatedAt == request.time;
+      allow delete: if isAdmin() && isValidEmailId(emailId);
+    }
+  }
+}

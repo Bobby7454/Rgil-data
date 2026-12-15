@@ -1,0 +1,448 @@
+import * as XLSX from 'xlsx';
+import {
+  normKey,
+  STUDENT_FORM_HEADERS,
+  STUDENT_FORM_ORDER,
+  STUDENT_HEADER_RULES,
+} from '../data/aknuCatalog';
+import type { PaperResultRecord, StudentRecord } from '../types/academic';
+
+function formatCellText(v: unknown): string {
+  if (v instanceof Date) {
+    const d = new Date(v.getTime() + 12 * 3600 * 1000);
+    const p = (n: number) => String(n).padStart(2, '0');
+    return `${p(d.getUTCDate())}/${p(d.getUTCMonth() + 1)}/${d.getUTCFullYear()}`;
+  }
+  const s = v === undefined || v === null ? '' : String(v).trim();
+  if (!s) return '';
+  if (/^[-–—]+$/.test(s) || /^(n\/?a|nil|null)$/i.test(s)) return '';
+  return s;
+}
+
+export function downloadStudentsTemplate(): void {
+  const sampleRowsRaw: Record<string, string>[] = [
+    {
+      regNo: '249029700001',
+      admissionNo: 'RGIL/2024/LLB/001',
+      course: 'LL.B. (3-Year)',
+      batch: '2024–27',
+      lawcetHallTicket: '2410104521',
+      lawcetRank: '1245',
+      fullName: 'LAKSHMI NARAYANA',
+      gender: 'Female',
+      dob: '15/06/2002',
+      aadhaarMasked: 'XXXX XXXX 1234',
+      aadhaarName: 'LAKSHMI NARAYANA',
+      identificationMarks: '1. A mole on the right cheek 2. A mole on the left forearm',
+      apaarId: '123456789012',
+      bloodGroup: 'O+',
+      caste: 'OC',
+      subCaste: 'Kapu',
+      scholarship: 'Yes',
+      admissionCategory: 'Convener',
+      specialCategory: 'None',
+      fatherName: 'VENKATA RAO',
+      motherName: 'SITA DEVI',
+      parentMobile: '98480 54321',
+      occupation: 'Agriculture',
+      degreeCourseName: 'B.Com',
+      degreeBranch: 'Computer Applications',
+      degreeHallTicket: '210456789',
+      degreeCgpaPercentage: '8.2 CGPA',
+      degreePassedYearMonth: 'May 2024',
+      degreeCollegeName: 'PR Government College, Kakinada',
+      degreeUniversity: 'Adikavi Nannaya University',
+      interBoardName: 'BIEAP (Board of Intermediate Education, AP)',
+      interOtherBoardName: '',
+      interHallTicket: '1904215678',
+      interMarks: '885 / 1000',
+      interPassedYearMonth: 'Apr 2021',
+      interInstitution: 'Narayana Junior College, Kakinada',
+      sscBoardName: 'BSEAP (Board of Secondary Education, AP)',
+      sscOtherBoardName: '',
+      sscHallTicket: '1901234567',
+      sscGpa: '9.5 GPA',
+      sscPassedYearMonth: 'Mar 2019',
+      sscSchool: 'ZPH School, Kakinada',
+      mobile: '98480 12345',
+      alternateMobile: '98480 54321',
+      email: 'lakshmi.narayana@example.com',
+      doorNo: '12-4-56',
+      street: 'Main Road',
+      areaLocation: 'Sarpavaram',
+      villageTown: 'Kakinada',
+      mandal: 'Kakinada Rural',
+      district: 'Kakinada',
+      state: 'Andhra Pradesh',
+      pinCode: '533005',
+    },
+    {
+      regNo: '249029600001',
+      admissionNo: 'RGIL/2024/BALLB/001',
+      course: 'B.A. LL.B. (5-Year)',
+      batch: '2024–29',
+      lawcetHallTicket: '2420107845',
+      lawcetRank: '890',
+      fullName: 'SAI KIRAN KUMAR',
+      gender: 'Male',
+      dob: '22/08/2006',
+      aadhaarMasked: 'XXXX XXXX 5678',
+      aadhaarName: 'SAI KIRAN KUMAR',
+      identificationMarks: '1. A scar on the forehead 2. A mole on the right shoulder',
+      apaarId: '987654321098',
+      bloodGroup: 'B+',
+      caste: 'BC-B',
+      subCaste: 'Goud',
+      scholarship: 'No',
+      admissionCategory: 'Management',
+      specialCategory: 'EWS (Economically Weaker Section)',
+      fatherName: 'SURESH BABU',
+      motherName: 'PADMAVATHI',
+      parentMobile: '98481 22334',
+      occupation: 'Business',
+      degreeCourseName: '',
+      degreeBranch: '',
+      degreeHallTicket: '',
+      degreeCgpaPercentage: '',
+      degreePassedYearMonth: '',
+      degreeCollegeName: '',
+      degreeUniversity: '',
+      interBoardName: 'BIEAP (Board of Intermediate Education, AP)',
+      interOtherBoardName: '',
+      interHallTicket: '2204891234',
+      interMarks: '912 / 1000',
+      interPassedYearMonth: 'Apr 2024',
+      interInstitution: 'Aditya Junior College, Kakinada',
+      sscBoardName: 'BSEAP (Board of Secondary Education, AP)',
+      sscOtherBoardName: '',
+      sscHallTicket: '2201987654',
+      sscGpa: '9.8 GPA',
+      sscPassedYearMonth: 'Mar 2022',
+      sscSchool: 'Bhashyam High School, Kakinada',
+      mobile: '98481 11223',
+      alternateMobile: '98481 22334',
+      email: 'saikiran.kumar@example.com',
+      doorNo: '4-1-22',
+      street: 'Temple Street',
+      areaLocation: 'Bhanugudi',
+      villageTown: 'Kakinada',
+      mandal: 'Kakinada Urban',
+      district: 'Kakinada',
+      state: 'Andhra Pradesh',
+      pinCode: '533003',
+    },
+  ];
+
+  const headers = STUDENT_FORM_ORDER.map((f) => STUDENT_FORM_HEADERS[f]);
+  const rows = sampleRowsRaw.map((sample) => {
+    const row: Record<string, string> = {};
+    for (const field of STUDENT_FORM_ORDER) {
+      const header = STUDENT_FORM_HEADERS[field];
+      row[header] = sample[field] || '';
+    }
+    return row;
+  });
+
+  const wb = XLSX.utils.book_new();
+  const ws = XLSX.utils.json_to_sheet(rows, { header: headers });
+  ws['!cols'] = headers.map((h) => ({ wch: Math.min(42, Math.max(16, h.length + 3)) }));
+  XLSX.utils.book_append_sheet(wb, ws, 'Students');
+
+  const guideRows = [
+    {
+      Field: 'Register Number & FULL NAME AS PER SSC',
+      'Allowed / Recommended Values': 'Required for every student row (or LAWCET Hall Ticket if Register Number is not yet allotted)',
+      Notes: 'Delete the two sample rows before uploading your real student roster.',
+    },
+    {
+      Field: 'COURSE',
+      'Allowed / Recommended Values': 'LL.B. (3-Year)  |  B.A. LL.B. (5-Year)',
+      Notes: 'Determines qualifying examination (Degree for 3-Year LL.B.; Intermediate for 5-Year B.A. LL.B.).',
+    },
+    {
+      Field: 'Batch',
+      'Allowed / Recommended Values': '3-Year LL.B.: 2024–27, 2025–28  |  5-Year B.A. LL.B.: 2024–29, 2025–30',
+      Notes: 'Must match the 3-year or 5-year span of the selected course.',
+    },
+    {
+      Field: 'ELIGIBLE FOR SCHOLARSHIP? (Yes/No)',
+      'Allowed / Recommended Values': 'Yes  |  No',
+      Notes: 'Used by scholarship eligibility tracking and reports.',
+    },
+    {
+      Field: 'ADMISSION QUOTA',
+      'Allowed / Recommended Values': 'Convener  |  Management  |  Spot  (or custom quota)',
+      Notes: 'Matches the Admission Quota dropdown in the registration form.',
+    },
+    {
+      Field: 'SPECIAL CATEGORY',
+      'Allowed / Recommended Values': 'None  |  CAP (Children of Armed Personnel)  |  PH (Physically Handicapped)  |  EWS (Economically Weaker Section)  |  NCC  |  Sports  (or custom)',
+      Notes: 'Leave blank or enter None if not applicable.',
+    },
+    {
+      Field: 'Degree Columns (7 columns)',
+      'Allowed / Recommended Values': 'Fill for LL.B. (3-Year) students only',
+      Notes: 'Leave blank for B.A. LL.B. (5-Year) students (qualifying exam is Intermediate / 10+2).',
+    },
+    {
+      Field: 'INTERMEDIATE/DIPLOMA BOARD NAME',
+      'Allowed / Recommended Values': 'BIEAP (Board of Intermediate Education, AP) | TS BIE | SBTET AP | CBSE | ISC / CISCE | NIOS | Other',
+      Notes: 'If Other, enter the board name in INTERMEDIATE/DIPLOMA OTHER BOARD NAME.',
+    },
+    {
+      Field: '10TH/SSC BOARD NAME',
+      'Allowed / Recommended Values': 'BSEAP (Board of Secondary Education, AP) | TS BSE | CBSE | ICSE / CISCE | NIOS | Other',
+      Notes: 'If Other, enter the board name in 10TH/SSC OTHER BOARD NAME.',
+    },
+    {
+      Field: 'Student Photographs',
+      'Allowed / Recommended Values': 'Not required in Excel',
+      Notes: 'Upload student photos in bulk under Bulk Upload -> Student Photos (Bulk by Reg.No) named as <RegisterNumber>.jpg or .png.',
+    },
+  ];
+  const wsGuide = XLSX.utils.json_to_sheet(guideRows);
+  wsGuide['!cols'] = [{ wch: 36 }, { wch: 62 }, { wch: 64 }];
+  XLSX.utils.book_append_sheet(wb, wsGuide, 'Guide & Allowed Values');
+
+  XLSX.writeFile(wb, 'rgil-students-template.xlsx');
+}
+
+export function downloadResultsTemplate(): void {
+  const sampleRows = [
+    {
+      regNo: '249029700001',
+      semester: 1,
+      paperNo: 1,
+      subjectName: 'Law of Contracts-I',
+      internal: 22,
+      external: 58,
+      status: '',
+      session: 'Apr 2025',
+    },
+  ];
+  const wb = XLSX.utils.book_new();
+  const ws = XLSX.utils.json_to_sheet(sampleRows);
+  XLSX.utils.book_append_sheet(wb, ws, 'Results');
+  XLSX.writeFile(wb, 'rgil-results-template.xlsx');
+}
+
+export function downloadReadmissionTemplate(): void {
+  const sampleRows = [
+    {
+      'S.No': 1,
+      'Order No': 'No.AKNU/CDC/LLB & BA LLB/Break/Transfer/2025-26/05',
+      'Order Date': '19.01.2026',
+      'Regd. No': '239029700046',
+      'Student Name': 'Kakarla Jyothi Priya',
+      'Prev Course': 'II LL.B',
+      'Prev Academic Year': '2024-25',
+      'Prev Semester': 'III Sem',
+      'Prev College': 'Rajiv Gandhi Institute of Law, Kakinada',
+      'Break of Study': '2024-25',
+      'Target Course': 'II LL.B',
+      'Target Academic Year': '2025-26',
+      'Target Semester': 'IV Sem',
+      'Target College': 'Rajiv Gandhi Institute of Law, Kakinada',
+      Remarks: 'Eligible for IV Semester and Need to write backlog exams if any',
+    },
+  ];
+  const wb = XLSX.utils.book_new();
+  const ws = XLSX.utils.json_to_sheet(sampleRows);
+  XLSX.utils.book_append_sheet(wb, ws, 'Readmissions');
+  XLSX.writeFile(wb, 'aknu-readmission-order-template.xlsx');
+}
+
+export function exportFullWorkbook(
+  students: StudentRecord[],
+  results: PaperResultRecord[],
+): void {
+  const activeStudents = students.filter((s) => !s.deleted);
+  const studentsSheetData = activeStudents.map((s) => ({
+    'Register Number': s.regNo,
+    'Admission Number': s.admissionNo,
+    COURSE: s.course,
+    Batch: s.batch,
+    'Original Batch': s.originalBatch || '',
+    Status: s.status,
+    'AP LAWCET HALL TICKET NUMBER': s.lawcetHallTicket,
+    'AP LAWCET RANK': s.lawcetRank || '',
+    'FULL NAME AS PER SSC (IN CAPITAL LETTERS)': s.fullName,
+    GENDER: s.gender,
+    'DATE OF BIRTH (DD/MM/YYYY)': s.dob,
+    'AADHAAR NUMBER': s.aadhaarMasked,
+    'NAME AS PER AADHAAR CARD': s.aadhaarName || '',
+    'IDENTIFICATION MARKS (Moles as per SSC)': s.identificationMarks || '',
+    'APAAR ID': s.apaarId,
+    'BLOOD GROUP': s.bloodGroup,
+    CASTE: s.caste,
+    'SUB-CASTE': s.subCaste,
+    'ELIGIBLE FOR SCHOLARSHIP? (Yes/No)': s.scholarship,
+    'ADMISSION QUOTA': s.admissionCategory || '',
+    'SPECIAL CATEGORY': s.specialCategory || 'None',
+    'FATHER’S NAME AS PER APPLICANT’S SSC/10TH BOARD': s.fatherName,
+    'MOTHER’S NAME AS PER APPLICANT’S SSC/10TH BOARD': s.motherName,
+    'PARENT MOBILE NUMBER': s.parentMobile || '',
+    'PARENT OCCUPATION': s.occupation || '',
+    'NAME OF THE DEGREE COURSE': s.degreeCourseName || '',
+    'DEGREE BRANCH/ SPECIALIZATION': s.degreeBranch || '',
+    'DEGREE HALL TICKET NUMBER': s.degreeHallTicket || '',
+    'DEGREE CGPA / PERCENTAGE': s.degreeCgpaPercentage || '',
+    'DEGREE PASSED OUT YEAR & MONTH': s.degreePassedYearMonth || '',
+    'DEGREE COLLEGE NAME': s.degreeCollegeName || '',
+    'NAME OF THE UNIVERSITY': s.degreeUniversity || '',
+    'INTERMEDIATE/DIPLOMA BOARD NAME': s.interBoardName || '',
+    'INTERMEDIATE/DIPLOMA OTHER BOARD NAME': s.interOtherBoardName || '',
+    'INTERMEDIATE/DIPLOMA HALL TICKET NUMBER': s.interHallTicket || '',
+    'INTERMEDIATE/DIPLOMA CGPA / MARKS': s.interMarks,
+    'INTERMEDIATE/DIPLOMA PASSED OUT YEAR & MONTH': s.interPassedYearMonth || '',
+    'INTERMEDIATE/DIPLOMA COLLEGE NAME': s.interInstitution,
+    '10TH/SSC BOARD NAME': s.sscBoardName || '',
+    '10TH/SSC OTHER BOARD NAME': s.sscOtherBoardName || '',
+    '10TH/SSC HALL TICKET NUMBER': s.sscHallTicket,
+    '10TH/SSC CGPA / MARKS': s.sscGpa,
+    '10TH/SSC PASSED OUT YEAR & MONTH': s.sscPassedYearMonth || '',
+    '10TH/SSC SCHOOL NAME': s.sscSchool,
+    'MOBILE NUMBER': s.mobile,
+    'ALTERNATE MOBILE NUMBER / WHATSAPP NUMBER': s.alternateMobile || s.parentMobile || '',
+    'EMAIL ID': s.email || s.formEmail || '',
+    'Door No': s.doorNo || '',
+    Street: s.street || '',
+    'Area/Location': s.areaLocation || '',
+    'Village/Town': s.villageTown || '',
+    Mandal: s.mandal || '',
+    District: s.district,
+    State: s.state,
+    'PIN Code': s.pinCode,
+    'Transfer / Readmission': s.transferStatus || '',
+    'Readmission Order No': s.readmissionOrderNo || '',
+    'Readmitted Sem / AY':
+      s.readmittedSemester || s.readmittedAcademicYear
+        ? `${s.readmittedSemester ? `Sem ${s.readmittedSemester}` : ''}${s.readmittedSemester && s.readmittedAcademicYear ? ' · ' : ''}${s.readmittedAcademicYear || ''}`
+        : '',
+  }));
+
+  const resultsSheetData = results.map((r) => ({
+    'Register Number': r.regNo,
+    'Student Name': r.studentName,
+    Course: r.course,
+    Semester: r.semester,
+    Session: r.session,
+    'Paper Code': r.paperCode,
+    Subject: r.subject,
+    Internal: r.internalMarks,
+    External: r.externalMarks,
+    'Total Marks': r.totalMarks,
+    Credits: r.credits,
+    Grade: r.grade,
+    Status: r.status,
+    'Cleared Through': r.clearedThrough,
+    'Cleared Date': r.clearedDate,
+    Attempts: r.attempts,
+    'Attempt History': r.history || `${r.grade} (${r.clearedThrough})`,
+  }));
+
+  const summarySheetData = activeStudents.map((s) => ({
+    'Register Number': s.regNo,
+    'Student Name': s.fullName,
+    Course: s.course,
+    Batch: s.batch,
+    'Original Batch': s.originalBatch || '',
+    'Semesters Entered': s.semestersEntered,
+    'Arrears Count': s.arrearsCount,
+    CGPA: s.cgpa,
+    Percentage: `${s.percentage}%`,
+    Class: s.studentClass,
+    Status: s.status,
+    'Transfer / Readmission': s.transferStatus || '',
+    'Readmission Order No': s.readmissionOrderNo || '',
+    'Discontinued Reason': s.discontinuedReason || '',
+    'Break of Study Availed': s.breakOfStudyAvailed ? 'Yes' : 'No',
+  }));
+
+  const wb = XLSX.utils.book_new();
+  XLSX.utils.book_append_sheet(wb, XLSX.utils.json_to_sheet(studentsSheetData), 'Students');
+  XLSX.utils.book_append_sheet(wb, XLSX.utils.json_to_sheet(resultsSheetData), 'Results');
+  XLSX.utils.book_append_sheet(wb, XLSX.utils.json_to_sheet(summarySheetData), 'Summary');
+  XLSX.writeFile(wb, 'results-export.xlsx');
+}
+
+export function exportFilteredStudents(students: StudentRecord[]): void {
+  const rows = students.map((s) => ({
+    'Register No.': s.regNo,
+    'Student Name': s.fullName,
+    Course: s.course,
+    Batch: s.batch,
+    'Original Batch': s.originalBatch || '',
+    Mobile: s.mobile,
+    District: s.district,
+    Caste: s.caste,
+    CGPA: s.cgpa,
+    Arrears: s.arrearsCount,
+    Status: s.status,
+    'Transfer / Readmission': s.transferStatus || '',
+    'Readmission Order No': s.readmissionOrderNo || '',
+    'Discontinued Reason': s.discontinuedReason || '',
+  }));
+  const wb = XLSX.utils.book_new();
+  XLSX.utils.book_append_sheet(wb, XLSX.utils.json_to_sheet(rows), 'Students');
+  XLSX.writeFile(wb, 'rgil-students-filtered.xlsx');
+}
+
+export function exportFilteredResults(results: PaperResultRecord[]): void {
+  const rows = results.map((r) => ({
+    'Register No.': r.regNo,
+    Student: r.studentName,
+    Semester: r.semester,
+    'Paper Code': r.paperCode,
+    Paper: r.subject,
+    Marks: `${r.totalMarks} / 100`,
+    Grade: r.grade,
+    'Cleared Through': r.clearedThrough,
+    'Attempt History': r.history || '',
+    Status: r.status,
+  }));
+  const wb = XLSX.utils.book_new();
+  XLSX.utils.book_append_sheet(wb, XLSX.utils.json_to_sheet(rows), 'Results');
+  XLSX.writeFile(wb, 'rgil-results-filtered.xlsx');
+}
+
+export function mapStudentSpreadsheetRows(rawRows: Record<string, unknown>[]): Record<string, string>[] {
+  if (rawRows.length === 0) return [];
+  const headers = Object.keys(rawRows[0]);
+  const colMap: Record<string, string> = {};
+  for (const h of headers) {
+    const n = normKey(h);
+    const match = STUDENT_HEADER_RULES.find(([, re]) => re.test(n));
+    if (match && !Object.values(colMap).includes(match[0])) {
+      colMap[h] = match[0];
+    }
+  }
+  return rawRows.map((row) => {
+    const out: Record<string, string> = {};
+    for (const [origCol, val] of Object.entries(row)) {
+      const mapped = colMap[origCol];
+      if (mapped) {
+        out[mapped] = formatCellText(val);
+      } else {
+        out[origCol] = formatCellText(val);
+      }
+    }
+    return out;
+  });
+}
+
+export async function parseSpreadsheetFile(file: File): Promise<Record<string, unknown>[]> {
+  const buffer = await file.arrayBuffer();
+  const wb = XLSX.read(buffer, { type: 'array', cellDates: true });
+  const firstSheet = wb.SheetNames[0];
+  if (!firstSheet) return [];
+  const ws = wb.Sheets[firstSheet];
+  const raw = XLSX.utils.sheet_to_json<Record<string, unknown>>(ws, { defval: '' });
+  return raw.map((row) => {
+    const next: Record<string, unknown> = {};
+    for (const [k, v] of Object.entries(row)) {
+      next[k] = v instanceof Date ? formatCellText(v) : v;
+    }
+    return next;
+  });
+}

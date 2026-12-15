@@ -1,0 +1,160 @@
+{
+  "entities": {
+    "Student": {
+      "title": "Student",
+      "description": "RGIL institutional student admission, demographic, parent, educational, and summary academic record.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 64, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "ownerId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "regNo": { "type": "string", "minLength": 1, "maxLength": 32 },
+        "admissionNo": { "type": "string", "maxLength": 40 },
+        "fullName": { "type": "string", "minLength": 1, "maxLength": 120 },
+        "course": { "type": "string", "minLength": 1, "maxLength": 60 },
+        "batch": { "type": "string", "minLength": 1, "maxLength": 32 },
+        "status": { "type": "string", "enum": ["Final", "Provisional", "Arrears", "Discontinued"], "maxLength": 24 },
+        "cgpa": { "type": "number" },
+        "percentage": { "type": "number" },
+        "studentClass": { "type": "string", "maxLength": 40 },
+        "semestersEntered": { "type": "number" },
+        "totalSemesters": { "type": "number" },
+        "arrearsCount": { "type": "number" },
+        "discontinuedReason": { "type": "string", "maxLength": 160 },
+        "discontinuedSemester": { "type": "number" },
+        "breakOfStudyAvailed": { "type": "boolean" },
+        "statusManuallyEdited": { "type": "boolean" },
+        "lawcetHallTicket": { "type": "string", "maxLength": 32 },
+        "lawcetRank": { "type": "number" },
+        "admissionCategory": { "type": "string", "maxLength": 60 },
+        "scholarship": { "type": "string", "maxLength": 80 },
+        "gender": { "type": "string", "maxLength": 24 },
+        "dob": { "type": "string", "maxLength": 32 },
+        "age": { "type": "number" },
+        "bloodGroup": { "type": "string", "maxLength": 16 },
+        "caste": { "type": "string", "maxLength": 32 },
+        "subCaste": { "type": "string", "maxLength": 60 },
+        "aadhaarMasked": { "type": "string", "maxLength": 24 },
+        "apaarId": { "type": "string", "maxLength": 32 },
+        "fatherName": { "type": "string", "maxLength": 120 },
+        "motherName": { "type": "string", "maxLength": 120 },
+        "parentMobile": { "type": "string", "maxLength": 24 },
+        "occupation": { "type": "string", "maxLength": 80 },
+        "doorStreet": { "type": "string", "maxLength": 120 },
+        "areaMandal": { "type": "string", "maxLength": 80 },
+        "district": { "type": "string", "maxLength": 80 },
+        "state": { "type": "string", "maxLength": 60 },
+        "pinCode": { "type": "string", "maxLength": 12 },
+        "mobile": { "type": "string", "maxLength": 24 },
+        "email": { "type": "string", "maxLength": 120 },
+        "interInstitution": { "type": "string", "maxLength": 120 },
+        "interBoardYear": { "type": "string", "maxLength": 40 },
+        "interGroup": { "type": "string", "maxLength": 60 },
+        "interMarks": { "type": "string", "maxLength": 32 },
+        "interPercentage": { "type": "string", "maxLength": 16 },
+        "sscSchool": { "type": "string", "maxLength": 120 },
+        "sscBoardYear": { "type": "string", "maxLength": 40 },
+        "sscMedium": { "type": "string", "maxLength": 32 },
+        "sscHallTicket": { "type": "string", "maxLength": 32 },
+        "sscGpa": { "type": "string", "maxLength": 16 },
+        "flaggedIssue": { "type": "string", "maxLength": 60 },
+        "lastSynced": { "type": "string", "maxLength": 60 },
+        "deleted": { "type": "boolean" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "ownerId", "regNo", "fullName", "course", "batch", "status", "deleted", "createdAt", "updatedAt"]
+    },
+    "PaperResult": {
+      "title": "PaperResult",
+      "description": "Individual semester paper attempt record for a student.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 64, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "ownerId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "studentId": { "type": "string", "minLength": 1, "maxLength": 64, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "regNo": { "type": "string", "minLength": 1, "maxLength": 32 },
+        "studentName": { "type": "string", "minLength": 1, "maxLength": 120 },
+        "course": { "type": "string", "minLength": 1, "maxLength": 60 },
+        "semester": { "type": "number" },
+        "session": { "type": "string", "maxLength": 32 },
+        "paperCode": { "type": "string", "minLength": 1, "maxLength": 24 },
+        "subject": { "type": "string", "minLength": 1, "maxLength": 140 },
+        "internalMarks": { "type": "number" },
+        "externalMarks": { "type": "number" },
+        "totalMarks": { "type": "number" },
+        "credits": { "type": "number" },
+        "grade": { "type": "string", "maxLength": 8 },
+        "status": { "type": "string", "enum": ["Pass", "Fail", "AB"], "maxLength": 12 },
+        "clearedThrough": { "type": "string", "maxLength": 40 },
+        "clearedDate": { "type": "string", "maxLength": 32 },
+        "attempts": { "type": "number" },
+        "history": { "type": "string", "maxLength": 240 },
+        "gradePoint": { "type": "number" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "ownerId", "studentId", "regNo", "studentName", "course", "semester", "paperCode", "subject", "status", "createdAt", "updatedAt"]
+    },
+    "SyncLog": {
+      "title": "SyncLog",
+      "description": "AKNU university portal synchronization audit entry.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 64, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "ownerId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "course": { "type": "string", "minLength": 1, "maxLength": 60 },
+        "batch": { "type": "string", "minLength": 1, "maxLength": 32 },
+        "studentsSynced": { "type": "number" },
+        "note": { "type": "string", "maxLength": 120 },
+        "status": { "type": "string", "enum": ["Up to date", "Partial"], "maxLength": 24 },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "ownerId", "course", "batch", "studentsSynced", "note", "status", "createdAt"]
+    },
+    "AdminUser": {
+      "title": "AdminUser",
+      "description": "Designated RGIL registrar administrator document keyed by UID.",
+      "type": "object",
+      "properties": {
+        "email": { "type": "string", "maxLength": 120 },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["email", "createdAt"]
+    },
+    "AuthorizedUser": {
+      "title": "AuthorizedUser",
+      "description": "Institutional staff email allowlist document keyed by lowercase email address.",
+      "type": "object",
+      "properties": {
+        "email": { "type": "string", "minLength": 3, "maxLength": 120 },
+        "role": { "type": "string", "enum": ["admin", "registrar"], "maxLength": 24 },
+        "addedBy": { "type": "string", "minLength": 3, "maxLength": 120 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["email", "role", "addedBy", "createdAt", "updatedAt"]
+    }
+  },
+  "firestore": {
+    "/students/{studentId}": {
+      "schema": { "$ref": "#/entities/Student" },
+      "description": "Student master records restricted strictly to authorized RGIL institutional staff."
+    },
+    "/results/{resultId}": {
+      "schema": { "$ref": "#/entities/PaperResult" },
+      "description": "Paper-level examination attempt records restricted strictly to authorized RGIL institutional staff."
+    },
+    "/syncLogs/{logId}": {
+      "schema": { "$ref": "#/entities/SyncLog" },
+      "description": "AKNU portal sync log history restricted strictly to authorized RGIL institutional staff."
+    },
+    "/admins/{adminId}": {
+      "schema": { "$ref": "#/entities/AdminUser" },
+      "description": "Trusted institutional registrar administrators."
+    },
+    "/authorizedUsers/{emailId}": {
+      "schema": { "$ref": "#/entities/AuthorizedUser" },
+      "description": "Approved RGIL staff email allowlist controlling portal, database, and AKNU API access."
+    }
+  }
+}

@@ -1,0 +1,229 @@
+@import "tailwindcss";
+
+@theme {
+  --color-success: #1E6F50;
+  --color-on-success: #FFFFFF;
+  --color-success-container: #D6F5E8;
+  --color-on-success-container: #0B4630;
+  --color-warning: #8A5A00;
+  --color-on-warning: #FFFFFF;
+  --color-warning-container: #FFF0CC;
+  --color-on-warning-container: #4D3100;
+
+  --color-light-primary: #292E52;
+  --color-light-on-primary: #FFFFFF;
+  --color-light-primary-container: #40456A;
+  --color-light-on-primary-container: #AFB3DF;
+  --color-light-secondary: #386472;
+  --color-light-on-secondary: #FFFFFF;
+  --color-light-secondary-container: #BCEAFA;
+  --color-light-on-secondary-container: #3E6A78;
+  --color-light-tertiary: #6E5D28;
+  --color-light-on-tertiary: #FFFFFF;
+  --color-light-tertiary-container: #BFAA6D;
+  --color-light-on-tertiary-container: #4D3E0B;
+  --color-light-error: #BA1A1A;
+  --color-light-on-error: #FFFFFF;
+  --color-light-error-container: #FFDAD6;
+  --color-light-on-error-container: #93000A;
+  --color-light-background: #FCF8FC;
+  --color-light-on-background: #1B1B1E;
+  --color-light-surface: #FCF8FC;
+  --color-light-surface-dim: #DCD9DD;
+  --color-light-surface-bright: #FCF8FC;
+  --color-light-surface-container-lowest: #FFFFFF;
+  --color-light-surface-container-low: #F6F2F6;
+  --color-light-surface-container: #F0EDF0;
+  --color-light-surface-container-high: #EAE7EB;
+  --color-light-surface-container-highest: #E5E1E5;
+  --color-light-on-surface: #1B1B1E;
+  --color-light-surface-variant: #E3E1EB;
+  --color-light-on-surface-variant: #46464E;
+  --color-light-outline: #77767F;
+  --color-light-outline-variant: #C7C5CF;
+  --color-light-inverse-surface: #303033;
+  --color-light-inverse-on-surface: #F3F0F3;
+  --color-light-inverse-primary: #BFC4F0;
+
+  --radius-xs: 4px;
+  --radius-sm: 6px;
+  --radius-md: 8px;
+  --radius-lg: 12px;
+
+  --spacing-gutter-xs: 4px;
+  --spacing-gutter-sm: 8px;
+  --spacing-gutter-md: 16px;
+  --spacing-gutter-lg: 24px;
+  --spacing-gutter-xl: 32px;
+
+  --font-display: "Source Serif 4", Georgia, serif;
+  --font-headline: "Source Serif 4", Georgia, serif;
+  --font-title: "Source Sans 3", system-ui, sans-serif;
+  --font-body: "Source Sans 3", system-ui, sans-serif;
+  --font-label: "Source Sans 3", system-ui, sans-serif;
+  --font-mono: "Source Code Pro", ui-monospace, monospace;
+}
+
+@layer utilities {
+  .text-headline-lg {
+    font-size: 28px;
+    line-height: 36px;
+    letter-spacing: -0.25px;
+    font-weight: 700;
+  }
+  .text-headline-md {
+    font-size: 22px;
+    line-height: 28px;
+    letter-spacing: 0px;
+    font-weight: 600;
+  }
+  .text-title-lg {
+    font-size: 18px;
+    line-height: 24px;
+    letter-spacing: 0px;
+    font-weight: 600;
+  }
+  .text-title-md {
+    font-size: 16px;
+    line-height: 22px;
+    letter-spacing: 0px;
+    font-weight: 600;
+  }
+  .text-body-lg {
+    font-size: 15px;
+    line-height: 22px;
+    letter-spacing: 0px;
+    font-weight: 400;
+  }
+  .text-body-md {
+    font-size: 14px;
+    line-height: 20px;
+    letter-spacing: 0px;
+    font-weight: 400;
+  }
+  .text-label-lg {
+    font-size: 14px;
+    line-height: 20px;
+    letter-spacing: 0.1px;
+    font-weight: 600;
+  }
+  .text-label-md {
+    font-size: 12px;
+    line-height: 16px;
+    letter-spacing: 0.4px;
+    font-weight: 600;
+  }
+  .text-label-sm {
+    font-size: 11px;
+    line-height: 14px;
+    letter-spacing: 0.5px;
+    font-weight: 600;
+  }
+  .text-mono-md {
+    font-size: 13px;
+    line-height: 18px;
+    letter-spacing: 0px;
+    font-weight: 500;
+  }
+  .duration-state-change {
+    transition-duration: 120ms;
+  }
+  .ease-state-change {
+    transition-timing-function: ease-out;
+  }
+}
+
+.material-symbols-outlined {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+  inline-size: 1em;
+  block-size: 1em;
+  line-height: 1 !important;
+  box-sizing: content-box;
+  overflow: hidden;
+  white-space: nowrap;
+  direction: ltr;
+  vertical-align: middle;
+  font-variation-settings: 'FILL' 0, 'wght' 400, 'GRAD' 0, 'opsz' 24;
+}
+
+body {
+  background-color: #FCF8FC;
+  color: #1B1B1E;
+  font-family: "Source Sans 3", system-ui, sans-serif;
+}
+
+@page {
+  size: A4 portrait;
+  margin: 10mm;
+}
+
+@media print {
+  html,
+  body {
+    background: #ffffff !important;
+    color: #111827 !important;
+    margin: 0 !important;
+    padding: 0 !important;
+    -webkit-print-color-adjust: exact !important;
+    print-color-adjust: exact !important;
+  }
+
+  aside,
+  .no-print {
+    display: none !important;
+  }
+
+  main {
+    padding: 0 !important;
+    max-width: 100% !important;
+  }
+
+  body.cmm-print-active > *:not(#cmm-print-portal) {
+    display: none !important;
+  }
+
+  body.cmm-print-active #cmm-print-portal {
+    position: static !important;
+    inset: auto !important;
+    display: block !important;
+    background: #ffffff !important;
+    backdrop-filter: none !important;
+    overflow: visible !important;
+    height: auto !important;
+  }
+
+  body.cmm-print-active .cmm-scroll-stage {
+    overflow: visible !important;
+    background: #ffffff !important;
+    padding: 0 !important;
+  }
+
+  body.cmm-print-active #cmm-print-sheet {
+    width: 100% !important;
+    max-width: none !important;
+    min-height: auto !important;
+    margin: 0 !important;
+    padding: 0 !important;
+    border: none !important;
+    box-shadow: none !important;
+  }
+
+  .cmm-sem-block,
+  .cmm-summary-block,
+  .cmm-signature-block {
+    break-inside: avoid;
+    page-break-inside: avoid;
+  }
+
+  #cmm-print-sheet thead {
+    display: table-header-group;
+  }
+
+  #cmm-print-sheet tr {
+    break-inside: avoid;
+    page-break-inside: avoid;
+  }
+}

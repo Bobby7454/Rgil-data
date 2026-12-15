@@ -1,0 +1,509 @@
+<!DOCTYPE html><html lang="en"><head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>RGIL Student Records — Student Details</title>
+  <script src="https://cdn.tailwindcss.com?plugins=forms,container-queries"></script>
+  <script id="tailwind-config" data-stitch-original-src="156708da5abce5b7===../../tailwind.config.js">/** @type {import('tailwindcss').Config} */
+globalThis.tailwind = globalThis.tailwind || {};
+globalThis.tailwind.config = {
+  darkMode: 'class',
+  theme: {
+    extend: {
+      colors: {
+        'success': '#1E6F50',
+        'on-success': '#FFFFFF',
+        'success-container': '#D6F5E8',
+        'on-success-container': '#0B4630',
+        'warning': '#8A5A00',
+        'on-warning': '#FFFFFF',
+        'warning-container': '#FFF0CC',
+        'on-warning-container': '#4D3100',
+        'light-primary': '#292E52',
+        'light-on-primary': '#FFFFFF',
+        'light-primary-container': '#40456A',
+        'light-on-primary-container': '#AFB3DF',
+        'light-secondary': '#386472',
+        'light-on-secondary': '#FFFFFF',
+        'light-secondary-container': '#BCEAFA',
+        'light-on-secondary-container': '#3E6A78',
+        'light-tertiary': '#6E5D28',
+        'light-on-tertiary': '#FFFFFF',
+        'light-tertiary-container': '#BFAA6D',
+        'light-on-tertiary-container': '#4D3E0B',
+        'light-error': '#BA1A1A',
+        'light-on-error': '#FFFFFF',
+        'light-error-container': '#FFDAD6',
+        'light-on-error-container': '#93000A',
+        'light-background': '#FCF8FC',
+        'light-on-background': '#1B1B1E',
+        'light-surface': '#FCF8FC',
+        'light-surface-dim': '#DCD9DD',
+        'light-surface-bright': '#FCF8FC',
+        'light-surface-container-lowest': '#FFFFFF',
+        'light-surface-container-low': '#F6F2F6',
+        'light-surface-container': '#F0EDF0',
+        'light-surface-container-high': '#EAE7EB',
+        'light-surface-container-highest': '#E5E1E5',
+        'light-on-surface': '#1B1B1E',
+        'light-surface-variant': '#E3E1EB',
+        'light-on-surface-variant': '#46464E',
+        'light-outline': '#77767F',
+        'light-outline-variant': '#C7C5CF',
+        'light-inverse-surface': '#303033',
+        'light-inverse-on-surface': '#F3F0F3',
+        'light-inverse-primary': '#BFC4F0',
+        'light-shadow': '#000000',
+        'light-scrim': '#000000',
+        'dark-primary': '#BFC4F0',
+        'dark-on-primary': '#292E51',
+        'dark-primary-container': '#40456A',
+        'dark-on-primary-container': '#AFB3DF',
+        'dark-secondary': '#A1CDDD',
+        'dark-on-secondary': '#003642',
+        'dark-secondary-container': '#1E4C5A',
+        'dark-on-secondary-container': '#8FBCCC',
+        'dark-tertiary': '#DCC586',
+        'dark-on-tertiary': '#3C2F00',
+        'dark-tertiary-container': '#BFAA6D',
+        'dark-on-tertiary-container': '#4D3E0B',
+        'dark-error': '#FFB4AB',
+        'dark-on-error': '#690005',
+        'dark-error-container': '#93000A',
+        'dark-on-error-container': '#FFDAD6',
+        'dark-background': '#131316',
+        'dark-on-background': '#E5E1E5',
+        'dark-surface': '#131316',
+        'dark-surface-dim': '#131316',
+        'dark-surface-bright': '#39393C',
+        'dark-surface-container-lowest': '#0E0E11',
+        'dark-surface-container-low': '#1B1B1E',
+        'dark-surface-container': '#1F1F22',
+        'dark-surface-container-high': '#2A2A2C',
+        'dark-surface-container-highest': '#353437',
+        'dark-on-surface': '#E5E1E5',
+        'dark-surface-variant': '#46464E',
+        'dark-on-surface-variant': '#C7C5CF',
+        'dark-outline': '#919099',
+        'dark-outline-variant': '#46464E',
+        'dark-inverse-surface': '#E5E1E5',
+        'dark-inverse-on-surface': '#303033',
+        'dark-inverse-primary': '#575C82',
+        'dark-shadow': '#000000',
+        'dark-scrim': '#000000',
+      },
+      borderRadius: {
+        'xs': '4px',
+        'sm': '6px',
+        'DEFAULT': '8px',
+        'md': '8px',
+        'lg': '12px',
+        'full': '9999px',
+      },
+      spacing: {
+        'gutter-xs': '4px',
+        'gutter-sm': '8px',
+        'gutter-md': '16px',
+        'gutter-lg': '24px',
+        'gutter-xl': '32px',
+        'section': '24px',
+        'page-margin': '24px',
+      },
+      fontFamily: {
+        'display': ['"Source Serif 4"', 'sans-serif'],
+        'headline': ['"Source Serif 4"', 'sans-serif'],
+        'title': ['"Source Sans 3"', 'sans-serif'],
+        'body': ['"Source Sans 3"', 'sans-serif'],
+        'label': ['"Source Sans 3"', 'sans-serif'],
+        'mono': ['"Source Code Pro"', 'monospace'],
+      },
+      fontSize: {
+        'display-lg': ['36px', { lineHeight: '44px', letterSpacing: '-0.5px', fontWeight: '700' }],
+        'display-lg-mobile': ['28px', { lineHeight: '36px', letterSpacing: '-0.25px', fontWeight: '700' }],
+        'headline-lg': ['28px', { lineHeight: '36px', letterSpacing: '-0.25px', fontWeight: '700' }],
+        'headline-md': ['22px', { lineHeight: '28px', letterSpacing: '0px', fontWeight: '600' }],
+        'title-lg': ['18px', { lineHeight: '24px', letterSpacing: '0px', fontWeight: '600' }],
+        'title-md': ['16px', { lineHeight: '22px', letterSpacing: '0px', fontWeight: '600' }],
+        'body-lg': ['15px', { lineHeight: '22px', letterSpacing: '0px', fontWeight: '400' }],
+        'body-md': ['14px', { lineHeight: '20px', letterSpacing: '0px', fontWeight: '400' }],
+        'label-lg': ['14px', { lineHeight: '20px', letterSpacing: '0.1px', fontWeight: '600' }],
+        'label-md': ['12px', { lineHeight: '16px', letterSpacing: '0.4px', fontWeight: '600' }],
+        'label-sm': ['11px', { lineHeight: '14px', letterSpacing: '0.5px', fontWeight: '600' }],
+        'mono-md': ['13px', { lineHeight: '18px', letterSpacing: '0px', fontWeight: '500' }],
+      },
+      transitionDuration: {
+        'state-change': '120ms',
+        'surface-enter': '200ms',
+      },
+      transitionDelay: {
+        'state-change': '0ms',
+        'surface-enter': '0ms',
+      },
+      transitionTimingFunction: {
+        'state-change': 'ease-out',
+        'surface-enter': 'cubic-bezier(0.2, 0, 0, 1)',
+      },
+    },
+  },
+};
+if (typeof module !== 'undefined') module.exports = globalThis.tailwind.config;
+</script>
+  <link href="https://fonts.googleapis.com/css2?family=Source+Code+Pro:wght@500&amp;family=Source+Sans+3:wght@400;600;700&amp;family=Source+Serif+4:wght@600;700&amp;display=swap" rel="stylesheet">
+  <link href="https://fonts.googleapis.com/css2?family=Material+Symbols+Outlined:wght,FILL@100..700,0..1&amp;display=block" rel="stylesheet">
+  <style>
+    .material-symbols-outlined, .material-symbols-rounded, .material-symbols-sharp, .material-icons {
+      display: inline-block; width: 1em; height: 1em; line-height: 1 !important;
+      box-sizing: content-box; overflow: hidden; white-space: nowrap; direction: ltr; vertical-align: middle;
+    }
+  </style>
+</head>
+<body class="bg-light-background text-light-on-background font-body antialiased">
+  <div class="min-h-screen flex flex-col lg:flex-row">
+    <!-- Persistent Institutional Sidebar -->
+    <aside class="w-full lg:w-64 lg:min-h-screen shrink-0 bg-light-primary text-light-on-primary flex flex-col justify-between p-gutter-md gap-gutter-lg border-b lg:border-b-0 lg:border-r border-light-primary-container">
+      <div class="flex flex-col gap-gutter-lg">
+        <div class="flex items-center gap-gutter-sm px-2 py-1.5 border-b border-light-primary-container pb-gutter-md">
+          <div class="w-9 h-9 rounded-sm bg-light-tertiary-container text-light-on-tertiary-container flex items-center justify-center shrink-0">
+            <span class="material-symbols-outlined text-[20px]" aria-hidden="true">balance</span>
+          </div>
+          <div class="min-w-0">
+            <div class="font-headline text-title-md text-light-on-primary leading-tight" data-design-text-token="title-md">RGIL</div>
+            <div class="font-body text-label-md text-light-on-primary-container" data-design-text-token="label-md">Student records &amp; results</div>
+          </div>
+        </div>
+
+        <nav aria-label="Primary navigation" class="flex lg:flex-col gap-gutter-xs overflow-x-auto lg:overflow-visible">
+          <a href="#dashboard" class="flex items-center gap-gutter-sm px-3 py-2 rounded-sm text-light-on-primary hover:bg-light-primary-container shrink-0 transition-colors duration-state-change">
+            <span class="material-symbols-outlined text-[18px]" aria-hidden="true">dashboard</span>
+            <span class="font-label text-label-lg" data-design-text-token="label-lg">Dashboard</span>
+          </a>
+          <a href="#students" aria-current="page" class="flex items-center gap-gutter-sm px-3 py-2 rounded-sm bg-light-surface-container-lowest text-light-primary shrink-0 transition-colors duration-state-change">
+            <span class="material-symbols-outlined text-[18px]" aria-hidden="true">groups</span>
+            <span class="font-label text-label-lg" data-design-text-token="label-lg">Students</span>
+          </a>
+          <a href="#results" class="flex items-center gap-gutter-sm px-3 py-2 rounded-sm text-light-on-primary hover:bg-light-primary-container shrink-0 transition-colors duration-state-change">
+            <span class="material-symbols-outlined text-[18px]" aria-hidden="true">menu_book</span>
+            <span class="font-label text-label-lg" data-design-text-token="label-lg">Results</span>
+          </a>
+          <a href="#corrections" class="flex items-center justify-between gap-gutter-sm px-3 py-2 rounded-sm text-light-on-primary hover:bg-light-primary-container shrink-0 transition-colors duration-state-change">
+            <span class="flex items-center gap-gutter-sm">
+              <span class="material-symbols-outlined text-[18px]" aria-hidden="true">edit_note</span>
+              <span class="font-label text-label-lg" data-design-text-token="label-lg">Corrections</span>
+            </span>
+            <span data-component-id="badge-numeric" data-component-type="badge" data-component-variant="numeric" role="status" class="inline-flex items-center justify-center min-w-6 px-1.5 py-0.5 rounded-full bg-light-error-container text-light-on-error-container tabular-nums">
+              <span class="font-label text-label-md" data-design-text-token="label-md">14</span>
+            </span>
+          </a>
+          <a href="#upload" class="flex items-center gap-gutter-sm px-3 py-2 rounded-sm text-light-on-primary hover:bg-light-primary-container shrink-0 transition-colors duration-state-change">
+            <span class="material-symbols-outlined text-[18px]" aria-hidden="true">upload_file</span>
+            <span class="font-label text-label-lg" data-design-text-token="label-lg">Bulk upload</span>
+          </a>
+          <a href="#aknu" class="flex items-center gap-gutter-sm px-3 py-2 rounded-sm text-light-on-primary hover:bg-light-primary-container shrink-0 transition-colors duration-state-change">
+            <span class="material-symbols-outlined text-[18px]" aria-hidden="true">sync</span>
+            <span class="font-label text-label-lg" data-design-text-token="label-lg">Fetch from AKNU</span>
+          </a>
+          <a href="#export" class="flex items-center gap-gutter-sm px-3 py-2 rounded-sm text-light-on-primary hover:bg-light-primary-container shrink-0 transition-colors duration-state-change">
+            <span class="material-symbols-outlined text-[18px]" aria-hidden="true">download</span>
+            <span class="font-label text-label-lg" data-design-text-token="label-lg">Export</span>
+          </a>
+        </nav>
+      </div>
+
+      <div class="hidden lg:flex flex-col gap-gutter-sm pt-gutter-md border-t border-light-primary-container">
+        <button type="button" class="flex items-center gap-gutter-sm px-3 py-2 rounded-sm text-light-on-primary-container hover:bg-light-primary-container hover:text-light-on-primary transition-colors duration-state-change cursor-pointer">
+          <span class="material-symbols-outlined text-[18px]" aria-hidden="true">logout</span>
+          <span class="font-label text-label-lg" data-design-text-token="label-lg">Sign out</span>
+        </button>
+        <p class="px-3 font-body text-label-md text-light-on-primary-container" data-design-text-token="label-md">AKNU 2024–25 regulations</p>
+      </div>
+    </aside>
+
+    <!-- Main Workspace -->
+    <main class="flex-1 min-w-0 p-gutter-lg max-w-[1440px] flex flex-col gap-gutter-md">
+      <!-- Contextual Detail Header -->
+      <header class="flex flex-col gap-gutter-md pb-gutter-md border-b border-light-outline-variant">
+        <div>
+          <a href="#students" class="inline-flex items-center gap-gutter-xs text-light-primary hover:underline">
+            <span class="material-symbols-outlined text-[16px]" aria-hidden="true">arrow_back</span>
+            <span class="font-label text-label-md" data-design-text-token="label-md">Back to Students</span>
+          </a>
+        </div>
+
+        <div class="flex flex-col md:flex-row md:items-center md:justify-between gap-gutter-md">
+          <div class="flex items-center gap-gutter-md min-w-0">
+            <div class="w-12 h-12 rounded bg-light-primary text-light-on-primary flex items-center justify-center shrink-0">
+              <span class="font-headline text-title-lg" data-design-text-token="title-lg">SR</span>
+            </div>
+            <div class="min-w-0">
+              <div class="flex flex-wrap items-center gap-gutter-sm">
+                <h1 class="font-headline text-headline-lg text-light-on-surface text-balance" data-design-text-token="headline-lg">Srinivasa Rao</h1>
+                <span class="inline-flex items-center px-2.5 py-0.5 rounded-xs bg-success-container text-on-success-container font-label text-label-md" data-design-text-token="label-md">Final</span>
+              </div>
+              <p class="font-body text-body-md text-light-on-surface-variant text-pretty" data-design-text-token="body-md">
+                Reg. 21082014 · Adm. RGIL/2021/014 · B.A. LL.B. (5-Year) · Batch 2021–26 · OC
+              </p>
+            </div>
+          </div>
+
+          <div class="flex flex-wrap items-center gap-gutter-sm shrink-0">
+            <button type="button" class="inline-flex items-center gap-gutter-xs px-3 py-2 rounded-sm bg-light-surface-container-lowest text-light-primary border border-light-outline-variant hover:bg-light-surface-container-low transition-colors duration-state-change cursor-pointer">
+              <span class="material-symbols-outlined text-[18px]" aria-hidden="true">sync</span>
+              <span class="font-label text-label-md" data-design-text-token="label-md">Fetch from AKNU</span>
+            </button>
+            <button type="button" class="inline-flex items-center gap-gutter-xs px-3 py-2 rounded-sm bg-light-surface-container-lowest text-light-primary border border-light-outline-variant hover:bg-light-surface-container-low transition-colors duration-state-change cursor-pointer">
+              <span class="material-symbols-outlined text-[18px]" aria-hidden="true">print</span>
+              <span class="font-label text-label-md" data-design-text-token="label-md">Print</span>
+            </button>
+            <button type="button" class="inline-flex items-center gap-gutter-xs px-4 py-2 rounded-sm bg-light-primary text-light-on-primary hover:bg-light-primary-container transition-colors duration-state-change cursor-pointer">
+              <span class="material-symbols-outlined text-[18px]" aria-hidden="true">edit</span>
+              <span class="font-label text-label-lg" data-design-text-token="label-lg">Edit details</span>
+            </button>
+          </div>
+        </div>
+      </header>
+
+      <!-- Overall 6-Metric Summary Strip -->
+      <section aria-label="Academic summary" class="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-gutter-sm">
+        <div class="bg-light-surface-container-lowest border border-light-outline-variant rounded p-gutter-md flex flex-col gap-gutter-xs">
+          <span class="font-label text-label-md text-light-on-surface-variant" data-design-text-token="label-md">Status</span>
+          <span class="font-title text-title-lg text-success" data-design-text-token="title-lg">Final</span>
+        </div>
+        <div class="bg-light-surface-container-lowest border border-light-outline-variant rounded p-gutter-md flex flex-col gap-gutter-xs">
+          <span class="font-label text-label-md text-light-on-surface-variant" data-design-text-token="label-md">CGPA</span>
+          <span class="font-title text-title-lg text-light-primary tabular-nums" data-design-text-token="title-lg">9.42</span>
+        </div>
+        <div class="bg-light-surface-container-lowest border border-light-outline-variant rounded p-gutter-md flex flex-col gap-gutter-xs">
+          <span class="font-label text-label-md text-light-on-surface-variant" data-design-text-token="label-md">Percentage</span>
+          <span class="font-title text-title-lg text-light-on-surface tabular-nums" data-design-text-token="title-lg">89.49%</span>
+        </div>
+        <div class="bg-light-surface-container-lowest border border-light-outline-variant rounded p-gutter-md flex flex-col gap-gutter-xs">
+          <span class="font-label text-label-md text-light-on-surface-variant" data-design-text-token="label-md">Class</span>
+          <span class="font-title text-title-lg text-light-on-surface" data-design-text-token="title-lg">Distinction</span>
+        </div>
+        <div class="bg-light-surface-container-lowest border border-light-outline-variant rounded p-gutter-md flex flex-col gap-gutter-xs">
+          <span class="font-label text-label-md text-light-on-surface-variant" data-design-text-token="label-md">Semesters entered</span>
+          <span class="font-title text-title-lg text-light-on-surface tabular-nums" data-design-text-token="title-lg">6 / 6</span>
+        </div>
+        <div class="bg-light-surface-container-lowest border border-light-outline-variant rounded p-gutter-md flex flex-col gap-gutter-xs">
+          <span class="font-label text-label-md text-light-on-surface-variant" data-design-text-token="label-md">Arrears</span>
+          <span class="font-title text-title-lg text-light-on-surface tabular-nums" data-design-text-token="title-lg">0</span>
+        </div>
+      </section>
+
+      <!-- Detail View Tabs -->
+      <div role="tablist" aria-label="Student record sections" class="flex items-center gap-gutter-md border-b border-light-outline-variant">
+        <button type="button" role="tab" aria-selected="true" class="inline-flex items-center gap-gutter-xs px-1 py-2.5 border-b-2 border-light-primary text-light-primary cursor-pointer">
+          <span class="material-symbols-outlined text-[18px]" aria-hidden="true">badge</span>
+          <span class="font-label text-label-lg" data-design-text-token="label-lg">Student Details</span>
+        </button>
+        <button type="button" role="tab" aria-selected="false" class="inline-flex items-center gap-gutter-xs px-1 py-2.5 border-b-2 border-transparent text-light-on-surface-variant hover:text-light-on-surface cursor-pointer">
+          <span class="material-symbols-outlined text-[18px]" aria-hidden="true">menu_book</span>
+          <span class="font-label text-label-lg" data-design-text-token="label-lg">Results (6 Semesters)</span>
+        </button>
+      </div>
+
+      <!-- Tab Panel: Student Whole Details -->
+      <div role="tabpanel" class="flex flex-col gap-gutter-md">
+        <!-- Student Information -->
+        <section aria-labelledby="sec-student-info" class="bg-light-surface-container-lowest border border-light-outline-variant rounded p-gutter-md flex flex-col gap-gutter-md">
+          <div class="flex items-center justify-between gap-gutter-sm pb-gutter-sm border-b border-light-outline-variant">
+            <h2 id="sec-student-info" class="font-title text-title-md text-light-on-surface" data-design-text-token="title-md">Student information</h2>
+            <span class="font-label text-label-md text-light-on-surface-variant" data-design-text-token="label-md">Admission &amp; identity</span>
+          </div>
+
+          <dl class="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-x-gutter-lg gap-y-gutter-md">
+            <div class="flex flex-col gap-gutter-xs">
+              <dt class="font-label text-label-md text-light-on-surface-variant" data-design-text-token="label-md">Full name</dt>
+              <dd class="font-body text-body-md text-light-on-surface" data-design-text-token="body-md">Srinivasa Rao</dd>
+            </div>
+            <div class="flex flex-col gap-gutter-xs">
+              <dt class="font-label text-label-md text-light-on-surface-variant" data-design-text-token="label-md">Register number</dt>
+              <dd class="font-mono text-mono-md text-light-primary tabular-nums" data-design-text-token="mono-md">21082014</dd>
+            </div>
+            <div class="flex flex-col gap-gutter-xs">
+              <dt class="font-label text-label-md text-light-on-surface-variant" data-design-text-token="label-md">Admission number</dt>
+              <dd class="font-mono text-mono-md text-light-on-surface tabular-nums" data-design-text-token="mono-md">RGIL/2021/014</dd>
+            </div>
+            <div class="flex flex-col gap-gutter-xs">
+              <dt class="font-label text-label-md text-light-on-surface-variant" data-design-text-token="label-md">Course &amp; batch</dt>
+              <dd class="font-body text-body-md text-light-on-surface" data-design-text-token="body-md">B.A. LL.B. (5-Year) · 2021–26</dd>
+            </div>
+            <div class="flex flex-col gap-gutter-xs">
+              <dt class="font-label text-label-md text-light-on-surface-variant" data-design-text-token="label-md">AP LAWCET hall ticket</dt>
+              <dd class="font-mono text-mono-md text-light-on-surface tabular-nums" data-design-text-token="mono-md">2104889120</dd>
+            </div>
+            <div class="flex flex-col gap-gutter-xs">
+              <dt class="font-label text-label-md text-light-on-surface-variant" data-design-text-token="label-md">AP LAWCET rank</dt>
+              <dd class="font-mono text-mono-md text-light-on-surface tabular-nums" data-design-text-token="mono-md">142</dd>
+            </div>
+            <div class="flex flex-col gap-gutter-xs">
+              <dt class="font-label text-label-md text-light-on-surface-variant" data-design-text-token="label-md">Admission category</dt>
+              <dd class="font-body text-body-md text-light-on-surface" data-design-text-token="body-md">Convener</dd>
+            </div>
+            <div class="flex flex-col gap-gutter-xs">
+              <dt class="font-label text-label-md text-light-on-surface-variant" data-design-text-token="label-md">Scholarship</dt>
+              <dd class="font-body text-body-md text-light-on-surface" data-design-text-token="body-md">Jagananna Vidya Deevena</dd>
+            </div>
+            <div class="flex flex-col gap-gutter-xs">
+              <dt class="font-label text-label-md text-light-on-surface-variant" data-design-text-token="label-md">Gender</dt>
+              <dd class="font-body text-body-md text-light-on-surface" data-design-text-token="body-md">Male</dd>
+            </div>
+            <div class="flex flex-col gap-gutter-xs">
+              <dt class="font-label text-label-md text-light-on-surface-variant" data-design-text-token="label-md">Date of birth &amp; age</dt>
+              <dd class="font-body text-body-md text-light-on-surface tabular-nums" data-design-text-token="body-md">14 Aug 2003 (22 yrs)</dd>
+            </div>
+            <div class="flex flex-col gap-gutter-xs">
+              <dt class="font-label text-label-md text-light-on-surface-variant" data-design-text-token="label-md">Blood group</dt>
+              <dd class="font-body text-body-md text-light-on-surface" data-design-text-token="body-md">O+</dd>
+            </div>
+            <div class="flex flex-col gap-gutter-xs">
+              <dt class="font-label text-label-md text-light-on-surface-variant" data-design-text-token="label-md">Caste &amp; sub-caste</dt>
+              <dd class="font-body text-body-md text-light-on-surface" data-design-text-token="body-md">OC · Kapu</dd>
+            </div>
+            <div class="flex flex-col gap-gutter-xs">
+              <dt class="font-label text-label-md text-light-on-surface-variant" data-design-text-token="label-md">Aadhaar (masked)</dt>
+              <dd class="font-mono text-mono-md text-light-on-surface tabular-nums" data-design-text-token="mono-md">XXXX XXXX 4821</dd>
+            </div>
+            <div class="flex flex-col gap-gutter-xs">
+              <dt class="font-label text-label-md text-light-on-surface-variant" data-design-text-token="label-md">APAAR ID</dt>
+              <dd class="font-mono text-mono-md text-light-on-surface tabular-nums" data-design-text-token="mono-md">3910 4821 9042</dd>
+            </div>
+          </dl>
+        </section>
+
+        <!-- Parent Details & Address/Contact -->
+        <div class="grid grid-cols-1 lg:grid-cols-2 gap-gutter-md items-stretch">
+          <section aria-labelledby="sec-parent" class="bg-light-surface-container-lowest border border-light-outline-variant rounded p-gutter-md flex flex-col gap-gutter-md h-full">
+            <div class="flex items-center justify-between gap-gutter-sm pb-gutter-sm border-b border-light-outline-variant">
+              <h2 id="sec-parent" class="font-title text-title-md text-light-on-surface" data-design-text-token="title-md">Parent details</h2>
+              <span class="font-label text-label-md text-light-on-surface-variant" data-design-text-token="label-md">Guardian record</span>
+            </div>
+
+            <dl class="grid grid-cols-1 sm:grid-cols-2 gap-x-gutter-lg gap-y-gutter-md">
+              <div class="flex flex-col gap-gutter-xs">
+                <dt class="font-label text-label-md text-light-on-surface-variant" data-design-text-token="label-md">Father&#39;s name</dt>
+                <dd class="font-body text-body-md text-light-on-surface" data-design-text-token="body-md">Venkata Subba Rao</dd>
+              </div>
+              <div class="flex flex-col gap-gutter-xs">
+                <dt class="font-label text-label-md text-light-on-surface-variant" data-design-text-token="label-md">Mother&#39;s name</dt>
+                <dd class="font-body text-body-md text-light-on-surface" data-design-text-token="body-md">Lakshmi Narasamma</dd>
+              </div>
+              <div class="flex flex-col gap-gutter-xs">
+                <dt class="font-label text-label-md text-light-on-surface-variant" data-design-text-token="label-md">Parent mobile</dt>
+                <dd class="font-mono text-mono-md text-light-on-surface tabular-nums" data-design-text-token="mono-md">98480 33190</dd>
+              </div>
+              <div class="flex flex-col gap-gutter-xs">
+                <dt class="font-label text-label-md text-light-on-surface-variant" data-design-text-token="label-md">Occupation</dt>
+                <dd class="font-body text-body-md text-light-on-surface" data-design-text-token="body-md">State Government Employee</dd>
+              </div>
+            </dl>
+          </section>
+
+          <section aria-labelledby="sec-address" class="bg-light-surface-container-lowest border border-light-outline-variant rounded p-gutter-md flex flex-col gap-gutter-md h-full">
+            <div class="flex items-center justify-between gap-gutter-sm pb-gutter-sm border-b border-light-outline-variant">
+              <h2 id="sec-address" class="font-title text-title-md text-light-on-surface" data-design-text-token="title-md">Address and contact</h2>
+              <span class="font-label text-label-md text-light-on-surface-variant" data-design-text-token="label-md">Permanent residence</span>
+            </div>
+
+            <dl class="grid grid-cols-1 sm:grid-cols-2 gap-x-gutter-lg gap-y-gutter-md">
+              <div class="flex flex-col gap-gutter-xs">
+                <dt class="font-label text-label-md text-light-on-surface-variant" data-design-text-token="label-md">Door no. &amp; street</dt>
+                <dd class="font-body text-body-md text-light-on-surface" data-design-text-token="body-md">12-4-18, Ramaraopeta</dd>
+              </div>
+              <div class="flex flex-col gap-gutter-xs">
+                <dt class="font-label text-label-md text-light-on-surface-variant" data-design-text-token="label-md">Area &amp; mandal</dt>
+                <dd class="font-body text-body-md text-light-on-surface" data-design-text-token="body-md">Kakinada Urban</dd>
+              </div>
+              <div class="flex flex-col gap-gutter-xs">
+                <dt class="font-label text-label-md text-light-on-surface-variant" data-design-text-token="label-md">District &amp; state</dt>
+                <dd class="font-body text-body-md text-light-on-surface" data-design-text-token="body-md">Kakinada, Andhra Pradesh</dd>
+              </div>
+              <div class="flex flex-col gap-gutter-xs">
+                <dt class="font-label text-label-md text-light-on-surface-variant" data-design-text-token="label-md">PIN code</dt>
+                <dd class="font-mono text-mono-md text-light-on-surface tabular-nums" data-design-text-token="mono-md">533004</dd>
+              </div>
+              <div class="flex flex-col gap-gutter-xs">
+                <dt class="font-label text-label-md text-light-on-surface-variant" data-design-text-token="label-md">Student mobile</dt>
+                <dd class="font-mono text-mono-md text-light-on-surface tabular-nums" data-design-text-token="mono-md">98481 20411</dd>
+              </div>
+              <div class="flex flex-col gap-gutter-xs">
+                <dt class="font-label text-label-md text-light-on-surface-variant" data-design-text-token="label-md">Email address</dt>
+                <dd class="font-body text-body-md text-light-on-surface" data-design-text-token="body-md">srinivasa.rao21@rgil.edu.in</dd>
+              </div>
+            </dl>
+          </section>
+        </div>
+
+        <!-- Educational Details -->
+        <section aria-labelledby="sec-education" class="bg-light-surface-container-lowest border border-light-outline-variant rounded p-gutter-md flex flex-col gap-gutter-md">
+          <div class="flex items-center justify-between gap-gutter-sm pb-gutter-sm border-b border-light-outline-variant">
+            <h2 id="sec-education" class="font-title text-title-md text-light-on-surface" data-design-text-token="title-md">Educational details</h2>
+            <span class="font-label text-label-md text-light-on-surface-variant" data-design-text-token="label-md">Prior qualifying examinations</span>
+          </div>
+
+          <div class="grid grid-cols-1 md:grid-cols-2 gap-gutter-md items-stretch">
+            <div class="p-gutter-md rounded-sm bg-light-surface-container-low border border-light-outline-variant flex flex-col gap-gutter-sm h-full">
+              <div class="flex items-center justify-between gap-gutter-sm">
+                <span class="font-title text-title-md text-light-on-surface" data-design-text-token="title-md">Intermediate (10+2)</span>
+                <span class="font-mono text-mono-md text-light-primary tabular-nums" data-design-text-token="mono-md">94.2%</span>
+              </div>
+              <dl class="grid grid-cols-2 gap-x-gutter-md gap-y-gutter-xs">
+                <div>
+                  <dt class="font-label text-label-md text-light-on-surface-variant" data-design-text-token="label-md">Institution</dt>
+                  <dd class="font-body text-body-md text-light-on-surface" data-design-text-token="body-md">Sri Chaitanya Jr. College</dd>
+                </div>
+                <div>
+                  <dt class="font-label text-label-md text-light-on-surface-variant" data-design-text-token="label-md">Board &amp; year</dt>
+                  <dd class="font-body text-body-md text-light-on-surface tabular-nums" data-design-text-token="body-md">BIEAP · 2021</dd>
+                </div>
+                <div>
+                  <dt class="font-label text-label-md text-light-on-surface-variant" data-design-text-token="label-md">Group</dt>
+                  <dd class="font-body text-body-md text-light-on-surface" data-design-text-token="body-md">CEC (Civics, Econ., Comm.)</dd>
+                </div>
+                <div>
+                  <dt class="font-label text-label-md text-light-on-surface-variant" data-design-text-token="label-md">Marks</dt>
+                  <dd class="font-mono text-mono-md text-light-on-surface tabular-nums" data-design-text-token="mono-md">942 / 1000</dd>
+                </div>
+              </dl>
+            </div>
+
+            <div class="p-gutter-md rounded-sm bg-light-surface-container-low border border-light-outline-variant flex flex-col gap-gutter-sm h-full">
+              <div class="flex items-center justify-between gap-gutter-sm">
+                <span class="font-title text-title-md text-light-on-surface" data-design-text-token="title-md">10th / SSC</span>
+                <span class="font-mono text-mono-md text-light-primary tabular-nums" data-design-text-token="mono-md">GPA 9.8</span>
+              </div>
+              <dl class="grid grid-cols-2 gap-x-gutter-md gap-y-gutter-xs">
+                <div>
+                  <dt class="font-label text-label-md text-light-on-surface-variant" data-design-text-token="label-md">School</dt>
+                  <dd class="font-body text-body-md text-light-on-surface" data-design-text-token="body-md">Bhashyam High School</dd>
+                </div>
+                <div>
+                  <dt class="font-label text-label-md text-light-on-surface-variant" data-design-text-token="label-md">Board &amp; year</dt>
+                  <dd class="font-body text-body-md text-light-on-surface tabular-nums" data-design-text-token="body-md">BSEAP · 2019</dd>
+                </div>
+                <div>
+                  <dt class="font-label text-label-md text-light-on-surface-variant" data-design-text-token="label-md">Medium</dt>
+                  <dd class="font-body text-body-md text-light-on-surface" data-design-text-token="body-md">English</dd>
+                </div>
+                <div>
+                  <dt class="font-label text-label-md text-light-on-surface-variant" data-design-text-token="label-md">Hall ticket</dt>
+                  <dd class="font-mono text-mono-md text-light-on-surface tabular-nums" data-design-text-token="mono-md">1904118290</dd>
+                </div>
+              </dl>
+            </div>
+          </div>
+        </section>
+
+        <!-- Record Metadata & Isolated Destructive Action -->
+        <footer class="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-gutter-sm pt-gutter-sm border-t border-light-outline-variant">
+          <span class="font-body text-body-md text-light-on-surface-variant" data-design-text-token="body-md">Last synced from AKNU on 18 Mar 2025 · Verified</span>
+          <button type="button" class="inline-flex items-center gap-gutter-xs px-3 py-1.5 rounded-sm bg-light-surface-container-lowest text-light-error border border-light-outline-variant hover:bg-light-error-container hover:text-light-on-error-container transition-colors duration-state-change cursor-pointer self-start sm:self-auto">
+            <span class="material-symbols-outlined text-[18px]" aria-hidden="true">delete</span>
+            <span class="font-label text-label-md" data-design-text-token="label-md">Delete student</span>
+          </button>
+        </footer>
+      </div>
+    </main>
+  </div>
+
+
+</body></html>

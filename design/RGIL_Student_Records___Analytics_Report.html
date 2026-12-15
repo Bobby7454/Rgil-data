@@ -1,0 +1,718 @@
+<!DOCTYPE html><html lang="en"><head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>RGIL Student Records — Analytics Report</title>
+  <script src="https://cdn.tailwindcss.com?plugins=forms,container-queries"></script>
+  <script id="tailwind-config" data-stitch-original-src="156708da5abce5b7===../../tailwind.config.js">/** @type {import('tailwindcss').Config} */
+globalThis.tailwind = globalThis.tailwind || {};
+globalThis.tailwind.config = {
+  darkMode: 'class',
+  theme: {
+    extend: {
+      colors: {
+        'success': '#1E6F50',
+        'on-success': '#FFFFFF',
+        'success-container': '#D6F5E8',
+        'on-success-container': '#0B4630',
+        'warning': '#8A5A00',
+        'on-warning': '#FFFFFF',
+        'warning-container': '#FFF0CC',
+        'on-warning-container': '#4D3100',
+        'light-primary': '#292E52',
+        'light-on-primary': '#FFFFFF',
+        'light-primary-container': '#40456A',
+        'light-on-primary-container': '#AFB3DF',
+        'light-secondary': '#386472',
+        'light-on-secondary': '#FFFFFF',
+        'light-secondary-container': '#BCEAFA',
+        'light-on-secondary-container': '#3E6A78',
+        'light-tertiary': '#6E5D28',
+        'light-on-tertiary': '#FFFFFF',
+        'light-tertiary-container': '#BFAA6D',
+        'light-on-tertiary-container': '#4D3E0B',
+        'light-error': '#BA1A1A',
+        'light-on-error': '#FFFFFF',
+        'light-error-container': '#FFDAD6',
+        'light-on-error-container': '#93000A',
+        'light-background': '#FCF8FC',
+        'light-on-background': '#1B1B1E',
+        'light-surface': '#FCF8FC',
+        'light-surface-dim': '#DCD9DD',
+        'light-surface-bright': '#FCF8FC',
+        'light-surface-container-lowest': '#FFFFFF',
+        'light-surface-container-low': '#F6F2F6',
+        'light-surface-container': '#F0EDF0',
+        'light-surface-container-high': '#EAE7EB',
+        'light-surface-container-highest': '#E5E1E5',
+        'light-on-surface': '#1B1B1E',
+        'light-surface-variant': '#E3E1EB',
+        'light-on-surface-variant': '#46464E',
+        'light-outline': '#77767F',
+        'light-outline-variant': '#C7C5CF',
+        'light-inverse-surface': '#303033',
+        'light-inverse-on-surface': '#F3F0F3',
+        'light-inverse-primary': '#BFC4F0',
+        'light-shadow': '#000000',
+        'light-scrim': '#000000',
+        'dark-primary': '#BFC4F0',
+        'dark-on-primary': '#292E51',
+        'dark-primary-container': '#40456A',
+        'dark-on-primary-container': '#AFB3DF',
+        'dark-secondary': '#A1CDDD',
+        'dark-on-secondary': '#003642',
+        'dark-secondary-container': '#1E4C5A',
+        'dark-on-secondary-container': '#8FBCCC',
+        'dark-tertiary': '#DCC586',
+        'dark-on-tertiary': '#3C2F00',
+        'dark-tertiary-container': '#BFAA6D',
+        'dark-on-tertiary-container': '#4D3E0B',
+        'dark-error': '#FFB4AB',
+        'dark-on-error': '#690005',
+        'dark-error-container': '#93000A',
+        'dark-on-error-container': '#FFDAD6',
+        'dark-background': '#131316',
+        'dark-on-background': '#E5E1E5',
+        'dark-surface': '#131316',
+        'dark-surface-dim': '#131316',
+        'dark-surface-bright': '#39393C',
+        'dark-surface-container-lowest': '#0E0E11',
+        'dark-surface-container-low': '#1B1B1E',
+        'dark-surface-container': '#1F1F22',
+        'dark-surface-container-high': '#2A2A2C',
+        'dark-surface-container-highest': '#353437',
+        'dark-on-surface': '#E5E1E5',
+        'dark-surface-variant': '#46464E',
+        'dark-on-surface-variant': '#C7C5CF',
+        'dark-outline': '#919099',
+        'dark-outline-variant': '#46464E',
+        'dark-inverse-surface': '#E5E1E5',
+        'dark-inverse-on-surface': '#303033',
+        'dark-inverse-primary': '#575C82',
+        'dark-shadow': '#000000',
+        'dark-scrim': '#000000',
+      },
+      borderRadius: {
+        'xs': '4px',
+        'sm': '6px',
+        'DEFAULT': '8px',
+        'md': '8px',
+        'lg': '12px',
+        'full': '9999px',
+      },
+      spacing: {
+        'gutter-xs': '4px',
+        'gutter-sm': '8px',
+        'gutter-md': '16px',
+        'gutter-lg': '24px',
+        'gutter-xl': '32px',
+        'section': '24px',
+        'page-margin': '24px',
+      },
+      fontFamily: {
+        'display': ['"Source Serif 4"', 'sans-serif'],
+        'headline': ['"Source Serif 4"', 'sans-serif'],
+        'title': ['"Source Sans 3"', 'sans-serif'],
+        'body': ['"Source Sans 3"', 'sans-serif'],
+        'label': ['"Source Sans 3"', 'sans-serif'],
+        'mono': ['"Source Code Pro"', 'monospace'],
+      },
+      fontSize: {
+        'display-lg': ['36px', { lineHeight: '44px', letterSpacing: '-0.5px', fontWeight: '700' }],
+        'display-lg-mobile': ['28px', { lineHeight: '36px', letterSpacing: '-0.25px', fontWeight: '700' }],
+        'headline-lg': ['28px', { lineHeight: '36px', letterSpacing: '-0.25px', fontWeight: '700' }],
+        'headline-md': ['22px', { lineHeight: '28px', letterSpacing: '0px', fontWeight: '600' }],
+        'title-lg': ['18px', { lineHeight: '24px', letterSpacing: '0px', fontWeight: '600' }],
+        'title-md': ['16px', { lineHeight: '22px', letterSpacing: '0px', fontWeight: '600' }],
+        'body-lg': ['15px', { lineHeight: '22px', letterSpacing: '0px', fontWeight: '400' }],
+        'body-md': ['14px', { lineHeight: '20px', letterSpacing: '0px', fontWeight: '400' }],
+        'label-lg': ['14px', { lineHeight: '20px', letterSpacing: '0.1px', fontWeight: '600' }],
+        'label-md': ['12px', { lineHeight: '16px', letterSpacing: '0.4px', fontWeight: '600' }],
+        'label-sm': ['11px', { lineHeight: '14px', letterSpacing: '0.5px', fontWeight: '600' }],
+        'mono-md': ['13px', { lineHeight: '18px', letterSpacing: '0px', fontWeight: '500' }],
+      },
+      transitionDuration: {
+        'state-change': '120ms',
+        'surface-enter': '200ms',
+      },
+      transitionDelay: {
+        'state-change': '0ms',
+        'surface-enter': '0ms',
+      },
+      transitionTimingFunction: {
+        'state-change': 'ease-out',
+        'surface-enter': 'cubic-bezier(0.2, 0, 0, 1)',
+      },
+    },
+  },
+};
+if (typeof module !== 'undefined') module.exports = globalThis.tailwind.config;
+</script>
+  <link href="https://fonts.googleapis.com/css2?family=Source+Code+Pro:wght@500&amp;family=Source+Sans+3:wght@400;600;700&amp;family=Source+Serif+4:wght@600;700&amp;display=swap" rel="stylesheet">
+  <link href="https://fonts.googleapis.com/css2?family=Material+Symbols+Outlined:wght,FILL@100..700,0..1&amp;display=block" rel="stylesheet">
+  <style>
+    .material-symbols-outlined, .material-symbols-rounded, .material-symbols-sharp, .material-icons {
+      display: inline-block; width: 1em; height: 1em; line-height: 1 !important;
+      box-sizing: content-box; overflow: hidden; white-space: nowrap; direction: ltr; vertical-align: middle;
+    }
+  </style>
+</head>
+<body class="bg-light-background text-light-on-background font-body antialiased">
+  <div class="min-h-screen flex flex-col lg:flex-row">
+    <!-- Persistent Institutional Sidebar (matches Dashboard shell verbatim) -->
+    <aside class="w-full lg:w-64 lg:min-h-screen shrink-0 bg-light-primary text-light-on-primary flex flex-col justify-between p-gutter-md gap-gutter-lg border-b lg:border-b-0 lg:border-r border-light-primary-container">
+      <div class="flex flex-col gap-gutter-lg">
+        <!-- Brand Header -->
+        <div class="flex items-center gap-gutter-sm px-2 py-1.5 border-b border-light-primary-container pb-gutter-md">
+          <div class="w-9 h-9 rounded-sm bg-light-tertiary-container text-light-on-tertiary-container flex items-center justify-center shrink-0">
+            <span class="material-symbols-outlined text-[20px]" aria-hidden="true">balance</span>
+          </div>
+          <div class="min-w-0">
+            <div class="font-headline text-title-md text-light-on-primary leading-tight" data-design-text-token="title-md">RGIL</div>
+            <div class="font-body text-label-md text-light-on-primary-container" data-design-text-token="label-md">Student records &amp; results</div>
+          </div>
+        </div>
+
+        <!-- Primary Navigation -->
+        <nav aria-label="Primary navigation" class="flex lg:flex-col gap-gutter-xs overflow-x-auto lg:overflow-visible">
+          <a href="#dashboard" aria-current="page" class="flex items-center gap-gutter-sm px-3 py-2 rounded-sm bg-light-surface-container-lowest text-light-primary shrink-0 transition-colors duration-state-change">
+            <span class="material-symbols-outlined text-[18px]" aria-hidden="true">dashboard</span>
+            <span class="font-label text-label-lg" data-design-text-token="label-lg">Dashboard</span>
+          </a>
+          <a href="#students" class="flex items-center gap-gutter-sm px-3 py-2 rounded-sm text-light-on-primary hover:bg-light-primary-container shrink-0 transition-colors duration-state-change">
+            <span class="material-symbols-outlined text-[18px]" aria-hidden="true">groups</span>
+            <span class="font-label text-label-lg" data-design-text-token="label-lg">Students</span>
+          </a>
+          <a href="#results" class="flex items-center gap-gutter-sm px-3 py-2 rounded-sm text-light-on-primary hover:bg-light-primary-container shrink-0 transition-colors duration-state-change">
+            <span class="material-symbols-outlined text-[18px]" aria-hidden="true">menu_book</span>
+            <span class="font-label text-label-lg" data-design-text-token="label-lg">Results</span>
+          </a>
+          <a href="#corrections" class="flex items-center justify-between gap-gutter-sm px-3 py-2 rounded-sm text-light-on-primary hover:bg-light-primary-container shrink-0 transition-colors duration-state-change">
+            <span class="flex items-center gap-gutter-sm">
+              <span class="material-symbols-outlined text-[18px]" aria-hidden="true">edit_note</span>
+              <span class="font-label text-label-lg" data-design-text-token="label-lg">Corrections</span>
+            </span>
+            <!-- COMPONENT: badge-numeric -->
+            <span data-component-id="badge-numeric" data-component-type="badge" data-component-variant="numeric" role="status" class="inline-flex items-center justify-center min-w-6 px-1.5 py-0.5 rounded-full bg-light-error-container text-light-on-error-container tabular-nums">
+              <span class="font-label text-label-md" data-design-text-token="label-md">14</span>
+            </span>
+          </a>
+          <a href="#upload" class="flex items-center gap-gutter-sm px-3 py-2 rounded-sm text-light-on-primary hover:bg-light-primary-container shrink-0 transition-colors duration-state-change">
+            <span class="material-symbols-outlined text-[18px]" aria-hidden="true">upload_file</span>
+            <span class="font-label text-label-lg" data-design-text-token="label-lg">Bulk upload</span>
+          </a>
+          <a href="#aknu" class="flex items-center gap-gutter-sm px-3 py-2 rounded-sm text-light-on-primary hover:bg-light-primary-container shrink-0 transition-colors duration-state-change">
+            <span class="material-symbols-outlined text-[18px]" aria-hidden="true">sync</span>
+            <span class="font-label text-label-lg" data-design-text-token="label-lg">Fetch from AKNU</span>
+          </a>
+          <a href="#export" class="flex items-center gap-gutter-sm px-3 py-2 rounded-sm text-light-on-primary hover:bg-light-primary-container shrink-0 transition-colors duration-state-change">
+            <span class="material-symbols-outlined text-[18px]" aria-hidden="true">download</span>
+            <span class="font-label text-label-lg" data-design-text-token="label-lg">Export</span>
+          </a>
+        </nav>
+      </div>
+
+      <!-- Sidebar Footer -->
+      <div class="hidden lg:flex flex-col gap-gutter-sm pt-gutter-md border-t border-light-primary-container">
+        <button type="button" class="flex items-center gap-gutter-sm px-3 py-2 rounded-sm text-light-on-primary-container hover:bg-light-primary-container hover:text-light-on-primary transition-colors duration-state-change cursor-pointer">
+          <span class="material-symbols-outlined text-[18px]" aria-hidden="true">logout</span>
+          <span class="font-label text-label-lg" data-design-text-token="label-lg">Sign out</span>
+        </button>
+        <p class="px-3 font-body text-label-md text-light-on-primary-container" data-design-text-token="label-md">AKNU 2024–25 regulations</p>
+      </div>
+    </aside>
+
+    <!-- Main Workspace -->
+    <main class="flex-1 min-w-0 p-gutter-lg max-w-[1440px] flex flex-col gap-gutter-md">
+      <!-- Page Header -->
+      <header class="flex flex-col md:flex-row md:items-center md:justify-between gap-gutter-md pb-gutter-sm border-b border-light-outline-variant">
+        <div>
+          <div class="flex items-center gap-gutter-xs text-light-on-surface-variant mb-1">
+            <a href="#dashboard" class="font-label text-label-md hover:text-light-primary" data-design-text-token="label-md">Dashboard</a>
+            <span class="material-symbols-outlined text-[14px]" aria-hidden="true">chevron_right</span>
+            <span class="font-label text-label-md text-light-primary" data-design-text-token="label-md">Analytics Report</span>
+          </div>
+          <h1 class="font-headline text-headline-lg text-light-on-surface text-balance" data-design-text-token="headline-lg">Analytics Report</h1>
+          <p class="font-body text-body-md text-light-on-surface-variant text-pretty" data-design-text-token="body-md">
+            Comprehensive academic, examination, and demographic breakdown across 482 enrolled RGIL students.
+          </p>
+        </div>
+        <div class="flex flex-wrap items-center gap-gutter-sm">
+          <!-- COMPONENT: button-with-icon-secondary -->
+          <button data-component-id="button-with-icon-secondary" data-component-type="button" data-component-variant="secondary" type="button" class="inline-flex items-center justify-center gap-gutter-sm px-4 py-2 rounded-sm bg-light-surface-container-lowest text-light-primary border border-light-outline-variant hover:bg-light-surface-container-low focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-light-primary transition-colors duration-state-change ease-state-change cursor-pointer">
+            <span class="material-symbols-outlined text-[18px]" aria-hidden="true">download</span>
+            <span class="font-label text-label-lg" data-design-text-token="label-lg">Export summary</span>
+          </button>
+
+          <!-- COMPONENT: button-with-icon -->
+          <button data-component-id="button-with-icon" data-component-type="button" data-component-variant="with-icon" type="button" class="inline-flex items-center justify-center gap-gutter-sm px-4 py-2 rounded-sm bg-light-primary text-light-on-primary hover:bg-light-primary-container focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-light-primary transition-colors duration-state-change ease-state-change cursor-pointer">
+            <span class="material-symbols-outlined text-[18px]" aria-hidden="true">sync</span>
+            <span class="font-label text-label-lg" data-design-text-token="label-lg">Refresh AKNU stats</span>
+          </button>
+        </div>
+      </header>
+
+      <!-- Top 4-Metric Strip (Including Birthdays in December) -->
+      <section aria-label="Analytics highlights" class="grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-4 gap-gutter-md items-stretch">
+        <!-- COMPONENT: card-interactive -->
+        <a href="#results" data-component-id="card-interactive" data-component-type="card" data-component-variant="interactive" class="bg-light-surface-container-lowest border border-light-outline-variant rounded p-gutter-md flex flex-col gap-gutter-sm hover:border-light-primary hover:bg-light-surface-container-low transition-colors duration-state-change">
+          <header class="flex items-center justify-between gap-gutter-sm">
+            <span class="font-label text-label-md text-light-on-surface-variant uppercase" data-design-text-token="label-md">Paper pass rate</span>
+            <span class="material-symbols-outlined text-success text-[20px]" aria-hidden="true">check_circle</span>
+          </header>
+          <div class="flex items-baseline justify-between gap-gutter-sm">
+            <span class="font-headline text-headline-lg text-light-on-surface tabular-nums" data-design-text-token="headline-lg">86.2%</span>
+            <span class="font-label text-label-md text-light-on-surface-variant" data-design-text-token="label-md">4,812 passed</span>
+          </div>
+        </a>
+
+        <!-- COMPONENT: card-interactive -->
+        <a href="#students-ranked" data-component-id="card-interactive" data-component-type="card" data-component-variant="interactive" class="bg-light-surface-container-lowest border border-light-outline-variant rounded p-gutter-md flex flex-col gap-gutter-sm hover:border-light-primary hover:bg-light-surface-container-low transition-colors duration-state-change">
+          <header class="flex items-center justify-between gap-gutter-sm">
+            <span class="font-label text-label-md text-light-on-surface-variant uppercase" data-design-text-token="label-md">Average CGPA</span>
+            <span class="material-symbols-outlined text-light-primary text-[20px]" aria-hidden="true">workspace_premium</span>
+          </header>
+          <div class="flex items-baseline justify-between gap-gutter-sm">
+            <span class="font-headline text-headline-lg text-light-on-surface tabular-nums" data-design-text-token="headline-lg">7.78</span>
+            <span class="font-label text-label-md text-light-on-surface-variant" data-design-text-token="label-md">396 ranked students</span>
+          </div>
+        </a>
+
+        <!-- COMPONENT: card-interactive -->
+        <a href="#birthdays" data-component-id="card-interactive" data-component-type="card" data-component-variant="interactive" class="bg-light-surface-container-lowest border border-light-outline-variant rounded p-gutter-md flex flex-col gap-gutter-sm hover:border-light-primary hover:bg-light-surface-container-low transition-colors duration-state-change">
+          <header class="flex items-center justify-between gap-gutter-sm">
+            <span class="font-label text-label-md text-light-on-surface-variant uppercase" data-design-text-token="label-md">Birthdays in December</span>
+            <span class="material-symbols-outlined text-light-tertiary text-[20px]" aria-hidden="true">cake</span>
+          </header>
+          <div class="flex items-baseline justify-between gap-gutter-sm">
+            <span class="font-headline text-headline-lg text-light-on-surface tabular-nums" data-design-text-token="headline-lg">38</span>
+            <span class="font-label text-label-md text-light-tertiary" data-design-text-token="label-md">View student list</span>
+          </div>
+        </a>
+
+        <!-- COMPONENT: card-interactive -->
+        <a href="#corrections" data-component-id="card-interactive" data-component-type="card" data-component-variant="interactive" class="bg-light-surface-container-lowest border border-light-outline-variant rounded p-gutter-md flex flex-col gap-gutter-sm hover:border-light-primary hover:bg-light-surface-container-low transition-colors duration-state-change">
+          <header class="flex items-center justify-between gap-gutter-sm">
+            <span class="font-label text-label-md text-light-on-surface-variant uppercase" data-design-text-token="label-md">Data health</span>
+            <span class="material-symbols-outlined text-light-secondary text-[20px]" aria-hidden="true">verified_user</span>
+          </header>
+          <div class="flex items-baseline justify-between gap-gutter-sm">
+            <span class="font-headline text-headline-lg text-light-on-surface tabular-nums" data-design-text-token="headline-lg">97.1%</span>
+            <span class="font-label text-label-md text-light-error" data-design-text-token="label-md">14 records to fix</span>
+          </div>
+        </a>
+      </section>
+
+      <!-- Row 1: Examination Performance (How Papers Were Cleared + Pass Rate by Semester) -->
+      <section aria-label="Examination performance analytics" class="grid grid-cols-1 lg:grid-cols-2 gap-gutter-md items-stretch">
+        <!-- How Papers Were Cleared -->
+        <!-- COMPONENT: card-elevated -->
+        <article data-component-id="card-elevated" data-component-type="card" data-component-variant="elevated" class="bg-light-surface-container-lowest border border-light-outline-variant rounded p-gutter-md flex flex-col gap-gutter-md h-full">
+          <header class="flex items-center justify-between gap-gutter-sm">
+            <div>
+              <h2 class="font-title text-title-md text-light-on-surface" data-design-text-token="title-md">How papers were cleared</h2>
+              <p class="font-body text-body-md text-light-on-surface-variant" data-design-text-token="body-md">4,812 passed papers by examination mode</p>
+            </div>
+            <span class="material-symbols-outlined text-light-primary text-[20px]" aria-hidden="true">donut_large</span>
+          </header>
+
+          <div class="flex flex-col sm:flex-row items-center gap-gutter-lg">
+            <!-- SVG Donut -->
+            <svg viewBox="0 0 42 42" class="w-36 h-36 shrink-0" role="img" aria-label="Papers cleared breakdown">
+              <circle r="15.9155" cx="21" cy="21" fill="transparent" stroke="#EAE7EB" stroke-width="5"></circle>
+              <!-- Regular: 81.2% -->
+              <circle r="15.9155" cx="21" cy="21" fill="transparent" stroke="#292E52" stroke-width="5" stroke-dasharray="81.2 18.8" stroke-dashoffset="25"></circle>
+              <!-- Supplementary: 15.1% -->
+              <circle r="15.9155" cx="21" cy="21" fill="transparent" stroke="#8A5A00" stroke-width="5" stroke-dasharray="15.1 84.9" stroke-dashoffset="-56.2"></circle>
+              <!-- Revaluation: 3.7% -->
+              <circle r="15.9155" cx="21" cy="21" fill="transparent" stroke="#1E6F50" stroke-width="5" stroke-dasharray="3.7 96.3" stroke-dashoffset="-71.3"></circle>
+              <text x="21" y="20.5" text-anchor="middle" fill="#1B1B1E" font-size="6" font-weight="700">4,812</text>
+              <text x="21" y="25.5" text-anchor="middle" fill="#46464E" font-size="2.8" font-weight="600">PASSED</text>
+            </svg>
+
+            <div class="flex-1 w-full flex flex-col gap-gutter-sm">
+              <div class="flex items-center justify-between gap-gutter-sm py-1.5 border-b border-light-outline-variant">
+                <span class="flex items-center gap-gutter-sm">
+                  <span class="w-3 h-3 rounded-xs bg-light-primary shrink-0"></span>
+                  <span class="font-body text-body-md text-light-on-surface" data-design-text-token="body-md">Regular</span>
+                </span>
+                <span class="font-mono text-mono-md text-light-on-surface tabular-nums" data-design-text-token="mono-md">3,907 (81.2%)</span>
+              </div>
+              <div class="flex items-center justify-between gap-gutter-sm py-1.5 border-b border-light-outline-variant">
+                <span class="flex items-center gap-gutter-sm">
+                  <span class="w-3 h-3 rounded-xs bg-warning shrink-0"></span>
+                  <span class="font-body text-body-md text-light-on-surface" data-design-text-token="body-md">Supplementary</span>
+                </span>
+                <span class="font-mono text-mono-md text-light-on-surface tabular-nums" data-design-text-token="mono-md">727 (15.1%)</span>
+              </div>
+              <div class="flex items-center justify-between gap-gutter-sm py-1.5">
+                <span class="flex items-center gap-gutter-sm">
+                  <span class="w-3 h-3 rounded-xs bg-success shrink-0"></span>
+                  <span class="font-body text-body-md text-light-on-surface" data-design-text-token="body-md">Revaluation</span>
+                </span>
+                <span class="font-mono text-mono-md text-light-on-surface tabular-nums" data-design-text-token="mono-md">178 (3.7%)</span>
+              </div>
+            </div>
+          </div>
+        </article>
+
+        <!-- Pass Rate by Semester -->
+        <!-- COMPONENT: card-elevated -->
+        <article data-component-id="card-elevated" data-component-type="card" data-component-variant="elevated" class="bg-light-surface-container-lowest border border-light-outline-variant rounded p-gutter-md flex flex-col gap-gutter-md h-full">
+          <header class="flex items-center justify-between gap-gutter-sm">
+            <div>
+              <h2 class="font-title text-title-md text-light-on-surface" data-design-text-token="title-md">Pass rate by semester</h2>
+              <p class="font-body text-body-md text-light-on-surface-variant" data-design-text-token="body-md">Percentage of papers cleared per semester</p>
+            </div>
+            <span class="material-symbols-outlined text-light-secondary text-[20px]" aria-hidden="true">trending_up</span>
+          </header>
+
+          <svg viewBox="0 0 440 165" class="w-full h-auto" role="img" aria-label="Pass rate by semester trend">
+            <defs>
+              <linearGradient id="semFill" x1="0" y1="0" x2="0" y2="1">
+                <stop offset="0%" stop-color="#386472" stop-opacity="0.18"></stop>
+                <stop offset="100%" stop-color="#386472" stop-opacity="0"></stop>
+              </linearGradient>
+            </defs>
+            <!-- Grid lines (50% to 100% scale) -->
+            <line x1="36" x2="420" y1="20" y2="20" stroke="#EAE7EB" stroke-dasharray="3 3"></line>
+            <text x="28" y="23" text-anchor="end" fill="#46464E" font-size="10">100%</text>
+            <line x1="36" x2="420" y1="72.5" y2="72.5" stroke="#EAE7EB" stroke-dasharray="3 3"></line>
+            <text x="28" y="75.5" text-anchor="end" fill="#46464E" font-size="10">75%</text>
+            <line x1="36" x2="420" y1="125" y2="125" stroke="#C7C5CF"></line>
+            <text x="28" y="128" text-anchor="end" fill="#46464E" font-size="10">50%</text>
+            <!-- Area & Line (Sem1: 88%, Sem2: 84%, Sem3: 79%, Sem4: 85%, Sem5: 90%, Sem6: 92%) -->
+            <path d="M56,45.2 L128,53.6 L200,64.1 L272,51.5 L344,41.0 L416,36.8 L416,125 L56,125 Z" fill="url(#semFill)"></path>
+            <path d="M56,45.2 L128,53.6 L200,64.1 L272,51.5 L344,41.0 L416,36.8" fill="none" stroke="#386472" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"></path>
+            <!-- Data points & labels -->
+            <circle cx="56" cy="45.2" r="4" fill="#FFFFFF" stroke="#386472" stroke-width="2.5"></circle><text x="56" y="36" text-anchor="middle" fill="#1B1B1E" font-size="10" font-weight="700">88%</text><text x="56" y="144" text-anchor="middle" fill="#46464E" font-size="10">Sem 1</text>
+            <circle cx="128" cy="53.6" r="4" fill="#FFFFFF" stroke="#386472" stroke-width="2.5"></circle><text x="128" y="44" text-anchor="middle" fill="#1B1B1E" font-size="10" font-weight="700">84%</text><text x="128" y="144" text-anchor="middle" fill="#46464E" font-size="10">Sem 2</text>
+            <circle cx="200" cy="64.1" r="4" fill="#FFFFFF" stroke="#386472" stroke-width="2.5"></circle><text x="200" y="55" text-anchor="middle" fill="#1B1B1E" font-size="10" font-weight="700">79%</text><text x="200" y="144" text-anchor="middle" fill="#46464E" font-size="10">Sem 3</text>
+            <circle cx="272" cy="51.5" r="4" fill="#FFFFFF" stroke="#386472" stroke-width="2.5"></circle><text x="272" y="42" text-anchor="middle" fill="#1B1B1E" font-size="10" font-weight="700">85%</text><text x="272" y="144" text-anchor="middle" fill="#46464E" font-size="10">Sem 4</text>
+            <circle cx="344" cy="41.0" r="4" fill="#FFFFFF" stroke="#386472" stroke-width="2.5"></circle><text x="344" y="32" text-anchor="middle" fill="#1B1B1E" font-size="10" font-weight="700">90%</text><text x="344" y="144" text-anchor="middle" fill="#46464E" font-size="10">Sem 5</text>
+            <circle cx="416" cy="36.8" r="4" fill="#FFFFFF" stroke="#386472" stroke-width="2.5"></circle><text x="416" y="28" text-anchor="middle" fill="#1B1B1E" font-size="10" font-weight="700">92%</text><text x="416" y="144" text-anchor="middle" fill="#46464E" font-size="10">Sem 6</text>
+          </svg>
+        </article>
+      </section>
+
+      <!-- Row 2: Hardest Papers & December Birthdays -->
+      <section aria-label="Paper difficulty and monthly birthdays" class="grid grid-cols-1 lg:grid-cols-2 gap-gutter-md items-stretch">
+        <!-- Hardest Papers -->
+        <!-- COMPONENT: card-elevated -->
+        <article data-component-id="card-elevated" data-component-type="card" data-component-variant="elevated" class="bg-light-surface-container-lowest border border-light-outline-variant rounded p-gutter-md flex flex-col gap-gutter-md h-full">
+          <header class="flex items-center justify-between gap-gutter-sm">
+            <div>
+              <h2 class="font-title text-title-md text-light-on-surface" data-design-text-token="title-md">Hardest papers</h2>
+              <p class="font-body text-body-md text-light-on-surface-variant" data-design-text-token="body-md">Highest failure rate (5+ attempts)</p>
+            </div>
+            <span class="material-symbols-outlined text-light-error text-[20px]" aria-hidden="true">warning</span>
+          </header>
+
+          <div class="flex flex-col gap-gutter-sm">
+            <div class="grid grid-cols-[1fr_140px_48px] items-center gap-gutter-sm">
+              <span class="font-body text-body-md text-light-on-surface truncate" data-design-text-token="body-md">Code of Civil Procedure &amp; Limitation</span>
+              <div class="h-2.5 rounded-xs bg-light-surface-container-high overflow-hidden">
+                <div class="h-full bg-light-error rounded-xs" style="width: 31%"></div>
+              </div>
+              <span class="font-mono text-mono-md text-light-error text-right tabular-nums" data-design-text-token="mono-md">31%</span>
+            </div>
+
+            <div class="grid grid-cols-[1fr_140px_48px] items-center gap-gutter-sm">
+              <span class="font-body text-body-md text-light-on-surface truncate" data-design-text-token="body-md">Constitutional Law – II</span>
+              <div class="h-2.5 rounded-xs bg-light-surface-container-high overflow-hidden">
+                <div class="h-full bg-light-error rounded-xs" style="width: 27%"></div>
+              </div>
+              <span class="font-mono text-mono-md text-light-error text-right tabular-nums" data-design-text-token="mono-md">27%</span>
+            </div>
+
+            <div class="grid grid-cols-[1fr_140px_48px] items-center gap-gutter-sm">
+              <span class="font-body text-body-md text-light-on-surface truncate" data-design-text-token="body-md">Law of Evidence</span>
+              <div class="h-2.5 rounded-xs bg-light-surface-container-high overflow-hidden">
+                <div class="h-full bg-light-error rounded-xs" style="width: 24%"></div>
+              </div>
+              <span class="font-mono text-mono-md text-light-error text-right tabular-nums" data-design-text-token="mono-md">24%</span>
+            </div>
+
+            <div class="grid grid-cols-[1fr_140px_48px] items-center gap-gutter-sm">
+              <span class="font-body text-body-md text-light-on-surface truncate" data-design-text-token="body-md">Jurisprudence &amp; Legal Theory</span>
+              <div class="h-2.5 rounded-xs bg-light-surface-container-high overflow-hidden">
+                <div class="h-full bg-warning rounded-xs" style="width: 19%"></div>
+              </div>
+              <span class="font-mono text-mono-md text-warning text-right tabular-nums" data-design-text-token="mono-md">19%</span>
+            </div>
+
+            <div class="grid grid-cols-[1fr_140px_48px] items-center gap-gutter-sm">
+              <span class="font-body text-body-md text-light-on-surface truncate" data-design-text-token="body-md">Law of Torts &amp; Consumer Protection</span>
+              <div class="h-2.5 rounded-xs bg-light-surface-container-high overflow-hidden">
+                <div class="h-full bg-warning rounded-xs" style="width: 16%"></div>
+              </div>
+              <span class="font-mono text-mono-md text-warning text-right tabular-nums" data-design-text-token="mono-md">16%</span>
+            </div>
+          </div>
+        </article>
+
+        <!-- Birthdays in December -->
+        <!-- COMPONENT: card-action -->
+        <article data-component-id="card-action" data-component-type="card" data-component-variant="action" class="bg-light-surface-container-lowest border border-light-outline-variant rounded p-gutter-md flex flex-col justify-between gap-gutter-md h-full">
+          <div class="flex flex-col gap-gutter-sm">
+            <header class="flex items-center justify-between gap-gutter-sm">
+              <div>
+                <h2 class="font-title text-title-md text-light-on-surface" data-design-text-token="title-md">Birthdays in December</h2>
+                <p class="font-body text-body-md text-light-on-surface-variant" data-design-text-token="body-md">38 students celebrating this month</p>
+              </div>
+              <span class="material-symbols-outlined text-light-tertiary text-[20px]" aria-hidden="true">cake</span>
+            </header>
+
+            <div class="divide-y divide-light-outline-variant">
+              <div class="py-2 flex items-center justify-between gap-gutter-sm">
+                <div class="min-w-0">
+                  <div class="font-body text-body-md text-light-on-surface truncate" data-design-text-token="body-md">Naga Lakshmi</div>
+                  <div class="font-mono text-mono-md text-light-on-surface-variant" data-design-text-token="mono-md">23082019 · LL.B. (3-Year)</div>
+                </div>
+                <span class="font-mono text-mono-md text-light-primary tabular-nums shrink-0" data-design-text-token="mono-md">08 Dec</span>
+              </div>
+
+              <div class="py-2 flex items-center justify-between gap-gutter-sm">
+                <div class="min-w-0">
+                  <div class="font-body text-body-md text-light-on-surface truncate" data-design-text-token="body-md">Venkata Sai Kiran</div>
+                  <div class="font-mono text-mono-md text-light-on-surface-variant" data-design-text-token="mono-md">22082034 · B.A. LL.B.</div>
+                </div>
+                <span class="font-mono text-mono-md text-light-primary tabular-nums shrink-0" data-design-text-token="mono-md">11 Dec</span>
+              </div>
+
+              <div class="py-2 flex items-center justify-between gap-gutter-sm">
+                <div class="min-w-0">
+                  <div class="font-body text-body-md text-light-on-surface truncate" data-design-text-token="body-md">Harika Chowdary</div>
+                  <div class="font-mono text-mono-md text-light-on-surface-variant" data-design-text-token="mono-md">24082007 · LL.B. (3-Year)</div>
+                </div>
+                <span class="font-mono text-mono-md text-light-primary tabular-nums shrink-0" data-design-text-token="mono-md">14 Dec</span>
+              </div>
+            </div>
+          </div>
+
+          <footer class="pt-gutter-sm border-t border-light-outline-variant flex items-center justify-between gap-gutter-sm">
+            <span class="font-body text-body-md text-light-on-surface-variant" data-design-text-token="body-md">Showing next 3 of 38 in December</span>
+            <a href="#students-december" class="font-label text-label-md text-light-primary hover:underline shrink-0" data-design-text-token="label-md">View all 38</a>
+          </footer>
+        </article>
+      </section>
+
+      <!-- Row 3: Demographics (Caste, District, Admission Category) -->
+      <section aria-label="Student demographic breakdowns" class="grid grid-cols-1 md:grid-cols-3 gap-gutter-md items-stretch">
+        <!-- Caste -->
+        <!-- COMPONENT: card-elevated -->
+        <article data-component-id="card-elevated" data-component-type="card" data-component-variant="elevated" class="bg-light-surface-container-lowest border border-light-outline-variant rounded p-gutter-md flex flex-col gap-gutter-sm h-full">
+          <header class="flex items-center justify-between gap-gutter-sm">
+            <h2 class="font-title text-title-md text-light-on-surface" data-design-text-token="title-md">Caste</h2>
+            <span class="material-symbols-outlined text-light-primary text-[20px]" aria-hidden="true">diversity_3</span>
+          </header>
+          <div class="flex flex-col gap-gutter-xs">
+            <div class="grid grid-cols-[80px_1fr_40px] items-center gap-gutter-sm">
+              <span class="font-body text-body-md text-light-on-surface" data-design-text-token="body-md">OC</span>
+              <div class="h-2 rounded-xs bg-light-surface-container-high overflow-hidden"><div class="h-full bg-light-primary rounded-xs" style="width: 100%"></div></div>
+              <span class="font-mono text-mono-md text-light-on-surface text-right tabular-nums" data-design-text-token="mono-md">142</span>
+            </div>
+            <div class="grid grid-cols-[80px_1fr_40px] items-center gap-gutter-sm">
+              <span class="font-body text-body-md text-light-on-surface" data-design-text-token="body-md">BC-B</span>
+              <div class="h-2 rounded-xs bg-light-surface-container-high overflow-hidden"><div class="h-full bg-light-primary rounded-xs" style="width: 78%"></div></div>
+              <span class="font-mono text-mono-md text-light-on-surface text-right tabular-nums" data-design-text-token="mono-md">111</span>
+            </div>
+            <div class="grid grid-cols-[80px_1fr_40px] items-center gap-gutter-sm">
+              <span class="font-body text-body-md text-light-on-surface" data-design-text-token="body-md">SC</span>
+              <div class="h-2 rounded-xs bg-light-surface-container-high overflow-hidden"><div class="h-full bg-light-primary rounded-xs" style="width: 62%"></div></div>
+              <span class="font-mono text-mono-md text-light-on-surface text-right tabular-nums" data-design-text-token="mono-md">88</span>
+            </div>
+            <div class="grid grid-cols-[80px_1fr_40px] items-center gap-gutter-sm">
+              <span class="font-body text-body-md text-light-on-surface" data-design-text-token="body-md">BC-A</span>
+              <div class="h-2 rounded-xs bg-light-surface-container-high overflow-hidden"><div class="h-full bg-light-primary rounded-xs" style="width: 45%"></div></div>
+              <span class="font-mono text-mono-md text-light-on-surface text-right tabular-nums" data-design-text-token="mono-md">64</span>
+            </div>
+            <div class="grid grid-cols-[80px_1fr_40px] items-center gap-gutter-sm">
+              <span class="font-body text-body-md text-light-on-surface" data-design-text-token="body-md">BC-D</span>
+              <div class="h-2 rounded-xs bg-light-surface-container-high overflow-hidden"><div class="h-full bg-light-primary rounded-xs" style="width: 34%"></div></div>
+              <span class="font-mono text-mono-md text-light-on-surface text-right tabular-nums" data-design-text-token="mono-md">48</span>
+            </div>
+            <div class="grid grid-cols-[80px_1fr_40px] items-center gap-gutter-sm">
+              <span class="font-body text-body-md text-light-on-surface" data-design-text-token="body-md">ST</span>
+              <div class="h-2 rounded-xs bg-light-surface-container-high overflow-hidden"><div class="h-full bg-light-primary rounded-xs" style="width: 20%"></div></div>
+              <span class="font-mono text-mono-md text-light-on-surface text-right tabular-nums" data-design-text-token="mono-md">29</span>
+            </div>
+          </div>
+        </article>
+
+        <!-- District -->
+        <!-- COMPONENT: card-elevated -->
+        <article data-component-id="card-elevated" data-component-type="card" data-component-variant="elevated" class="bg-light-surface-container-lowest border border-light-outline-variant rounded p-gutter-md flex flex-col gap-gutter-sm h-full">
+          <header class="flex items-center justify-between gap-gutter-sm">
+            <h2 class="font-title text-title-md text-light-on-surface" data-design-text-token="title-md">District</h2>
+            <span class="material-symbols-outlined text-light-secondary text-[20px]" aria-hidden="true">location_on</span>
+          </header>
+          <div class="flex flex-col gap-gutter-xs">
+            <div class="grid grid-cols-[120px_1fr_40px] items-center gap-gutter-sm">
+              <span class="font-body text-body-md text-light-on-surface truncate" data-design-text-token="body-md">Kakinada</span>
+              <div class="h-2 rounded-xs bg-light-surface-container-high overflow-hidden"><div class="h-full bg-light-primary rounded-xs" style="width: 100%"></div></div>
+              <span class="font-mono text-mono-md text-light-on-surface text-right tabular-nums" data-design-text-token="mono-md">168</span>
+            </div>
+            <div class="grid grid-cols-[120px_1fr_40px] items-center gap-gutter-sm">
+              <span class="font-body text-body-md text-light-on-surface truncate" data-design-text-token="body-md">East Godavari</span>
+              <div class="h-2 rounded-xs bg-light-surface-container-high overflow-hidden"><div class="h-full bg-light-primary rounded-xs" style="width: 68%"></div></div>
+              <span class="font-mono text-mono-md text-light-on-surface text-right tabular-nums" data-design-text-token="mono-md">114</span>
+            </div>
+            <div class="grid grid-cols-[120px_1fr_40px] items-center gap-gutter-sm">
+              <span class="font-body text-body-md text-light-on-surface truncate" data-design-text-token="body-md">Konaseema</span>
+              <div class="h-2 rounded-xs bg-light-surface-container-high overflow-hidden"><div class="h-full bg-light-primary rounded-xs" style="width: 52%"></div></div>
+              <span class="font-mono text-mono-md text-light-on-surface text-right tabular-nums" data-design-text-token="mono-md">87</span>
+            </div>
+            <div class="grid grid-cols-[120px_1fr_40px] items-center gap-gutter-sm">
+              <span class="font-body text-body-md text-light-on-surface truncate" data-design-text-token="body-md">West Godavari</span>
+              <div class="h-2 rounded-xs bg-light-surface-container-high overflow-hidden"><div class="h-full bg-light-primary rounded-xs" style="width: 31%"></div></div>
+              <span class="font-mono text-mono-md text-light-on-surface text-right tabular-nums" data-design-text-token="mono-md">52</span>
+            </div>
+            <div class="grid grid-cols-[120px_1fr_40px] items-center gap-gutter-sm">
+              <span class="font-body text-body-md text-light-on-surface truncate" data-design-text-token="body-md">Visakhapatnam</span>
+              <div class="h-2 rounded-xs bg-light-surface-container-high overflow-hidden"><div class="h-full bg-light-primary rounded-xs" style="width: 22%"></div></div>
+              <span class="font-mono text-mono-md text-light-on-surface text-right tabular-nums" data-design-text-token="mono-md">37</span>
+            </div>
+            <div class="grid grid-cols-[120px_1fr_40px] items-center gap-gutter-sm">
+              <span class="font-body text-body-md text-light-on-surface truncate" data-design-text-token="body-md">Anakapalli</span>
+              <div class="h-2 rounded-xs bg-light-surface-container-high overflow-hidden"><div class="h-full bg-light-primary rounded-xs" style="width: 14%"></div></div>
+              <span class="font-mono text-mono-md text-light-on-surface text-right tabular-nums" data-design-text-token="mono-md">24</span>
+            </div>
+          </div>
+        </article>
+
+        <!-- Admission Category -->
+        <!-- COMPONENT: card-elevated -->
+        <article data-component-id="card-elevated" data-component-type="card" data-component-variant="elevated" class="bg-light-surface-container-lowest border border-light-outline-variant rounded p-gutter-md flex flex-col gap-gutter-sm h-full">
+          <header class="flex items-center justify-between gap-gutter-sm">
+            <h2 class="font-title text-title-md text-light-on-surface" data-design-text-token="title-md">Admission category</h2>
+            <span class="material-symbols-outlined text-light-tertiary text-[20px]" aria-hidden="true">how_to_reg</span>
+          </header>
+          <div class="flex flex-col gap-gutter-xs">
+            <div class="grid grid-cols-[130px_1fr_40px] items-center gap-gutter-sm">
+              <span class="font-body text-body-md text-light-on-surface truncate" data-design-text-token="body-md">LAWCET Convener</span>
+              <div class="h-2 rounded-xs bg-light-surface-container-high overflow-hidden"><div class="h-full bg-light-primary rounded-xs" style="width: 100%"></div></div>
+              <span class="font-mono text-mono-md text-light-on-surface text-right tabular-nums" data-design-text-token="mono-md">326</span>
+            </div>
+            <div class="grid grid-cols-[130px_1fr_40px] items-center gap-gutter-sm">
+              <span class="font-body text-body-md text-light-on-surface truncate" data-design-text-token="body-md">Management Quota</span>
+              <div class="h-2 rounded-xs bg-light-surface-container-high overflow-hidden"><div class="h-full bg-light-primary rounded-xs" style="width: 34%"></div></div>
+              <span class="font-mono text-mono-md text-light-on-surface text-right tabular-nums" data-design-text-token="mono-md">112</span>
+            </div>
+            <div class="grid grid-cols-[130px_1fr_40px] items-center gap-gutter-sm">
+              <span class="font-body text-body-md text-light-on-surface truncate" data-design-text-token="body-md">Spot Admission</span>
+              <div class="h-2 rounded-xs bg-light-surface-container-high overflow-hidden"><div class="h-full bg-light-primary rounded-xs" style="width: 10%"></div></div>
+              <span class="font-mono text-mono-md text-light-on-surface text-right tabular-nums" data-design-text-token="mono-md">31</span>
+            </div>
+            <div class="grid grid-cols-[130px_1fr_40px] items-center gap-gutter-sm">
+              <span class="font-body text-body-md text-light-on-surface truncate" data-design-text-token="body-md">EWS Quota</span>
+              <div class="h-2 rounded-xs bg-light-surface-container-high overflow-hidden"><div class="h-full bg-light-primary rounded-xs" style="width: 4%"></div></div>
+              <span class="font-mono text-mono-md text-light-on-surface text-right tabular-nums" data-design-text-token="mono-md">13</span>
+            </div>
+          </div>
+        </article>
+      </section>
+
+      <!-- Row 4: Batch, Scholarship, Blood Group -->
+      <section aria-label="Batch, scholarship, and blood group breakdowns" class="grid grid-cols-1 md:grid-cols-3 gap-gutter-md items-stretch">
+        <!-- Batch -->
+        <!-- COMPONENT: card-elevated -->
+        <article data-component-id="card-elevated" data-component-type="card" data-component-variant="elevated" class="bg-light-surface-container-lowest border border-light-outline-variant rounded p-gutter-md flex flex-col gap-gutter-sm h-full">
+          <header class="flex items-center justify-between gap-gutter-sm">
+            <h2 class="font-title text-title-md text-light-on-surface" data-design-text-token="title-md">Batch</h2>
+            <span class="material-symbols-outlined text-light-primary text-[20px]" aria-hidden="true">calendar_month</span>
+          </header>
+          <div class="flex flex-col gap-gutter-xs">
+            <div class="grid grid-cols-[100px_1fr_40px] items-center gap-gutter-sm">
+              <span class="font-mono text-mono-md text-light-on-surface" data-design-text-token="mono-md">2024–27</span>
+              <div class="h-2 rounded-xs bg-light-surface-container-high overflow-hidden"><div class="h-full bg-light-primary rounded-xs" style="width: 100%"></div></div>
+              <span class="font-mono text-mono-md text-light-on-surface text-right tabular-nums" data-design-text-token="mono-md">124</span>
+            </div>
+            <div class="grid grid-cols-[100px_1fr_40px] items-center gap-gutter-sm">
+              <span class="font-mono text-mono-md text-light-on-surface" data-design-text-token="mono-md">2023–26</span>
+              <div class="h-2 rounded-xs bg-light-surface-container-high overflow-hidden"><div class="h-full bg-light-primary rounded-xs" style="width: 95%"></div></div>
+              <span class="font-mono text-mono-md text-light-on-surface text-right tabular-nums" data-design-text-token="mono-md">118</span>
+            </div>
+            <div class="grid grid-cols-[100px_1fr_40px] items-center gap-gutter-sm">
+              <span class="font-mono text-mono-md text-light-on-surface" data-design-text-token="mono-md">2021–26</span>
+              <div class="h-2 rounded-xs bg-light-surface-container-high overflow-hidden"><div class="h-full bg-light-primary rounded-xs" style="width: 69%"></div></div>
+              <span class="font-mono text-mono-md text-light-on-surface text-right tabular-nums" data-design-text-token="mono-md">86</span>
+            </div>
+            <div class="grid grid-cols-[100px_1fr_40px] items-center gap-gutter-sm">
+              <span class="font-mono text-mono-md text-light-on-surface" data-design-text-token="mono-md">2022–27</span>
+              <div class="h-2 rounded-xs bg-light-surface-container-high overflow-hidden"><div class="h-full bg-light-primary rounded-xs" style="width: 63%"></div></div>
+              <span class="font-mono text-mono-md text-light-on-surface text-right tabular-nums" data-design-text-token="mono-md">78</span>
+            </div>
+            <div class="grid grid-cols-[100px_1fr_40px] items-center gap-gutter-sm">
+              <span class="font-mono text-mono-md text-light-on-surface" data-design-text-token="mono-md">2023–28</span>
+              <div class="h-2 rounded-xs bg-light-surface-container-high overflow-hidden"><div class="h-full bg-light-primary rounded-xs" style="width: 61%"></div></div>
+              <span class="font-mono text-mono-md text-light-on-surface text-right tabular-nums" data-design-text-token="mono-md">76</span>
+            </div>
+          </div>
+        </article>
+
+        <!-- Scholarship -->
+        <!-- COMPONENT: card-elevated -->
+        <article data-component-id="card-elevated" data-component-type="card" data-component-variant="elevated" class="bg-light-surface-container-lowest border border-light-outline-variant rounded p-gutter-md flex flex-col gap-gutter-sm h-full">
+          <header class="flex items-center justify-between gap-gutter-sm">
+            <h2 class="font-title text-title-md text-light-on-surface" data-design-text-token="title-md">Scholarship</h2>
+            <span class="material-symbols-outlined text-success text-[20px]" aria-hidden="true">school</span>
+          </header>
+          <div class="flex flex-col gap-gutter-xs">
+            <div class="grid grid-cols-[140px_1fr_40px] items-center gap-gutter-sm">
+              <span class="font-body text-body-md text-light-on-surface truncate" data-design-text-token="body-md">Post-Matric (JVD)</span>
+              <div class="h-2 rounded-xs bg-light-surface-container-high overflow-hidden"><div class="h-full bg-success rounded-xs" style="width: 100%"></div></div>
+              <span class="font-mono text-mono-md text-light-on-surface text-right tabular-nums" data-design-text-token="mono-md">246</span>
+            </div>
+            <div class="grid grid-cols-[140px_1fr_40px] items-center gap-gutter-sm">
+              <span class="font-body text-body-md text-light-on-surface truncate" data-design-text-token="body-md">Self-Financed</span>
+              <div class="h-2 rounded-xs bg-light-surface-container-high overflow-hidden"><div class="h-full bg-light-primary rounded-xs" style="width: 79%"></div></div>
+              <span class="font-mono text-mono-md text-light-on-surface text-right tabular-nums" data-design-text-token="mono-md">194</span>
+            </div>
+            <div class="grid grid-cols-[140px_1fr_40px] items-center gap-gutter-sm">
+              <span class="font-body text-body-md text-light-on-surface truncate" data-design-text-token="body-md">Merit / Bar Council</span>
+              <div class="h-2 rounded-xs bg-light-surface-container-high overflow-hidden"><div class="h-full bg-light-primary rounded-xs" style="width: 17%"></div></div>
+              <span class="font-mono text-mono-md text-light-on-surface text-right tabular-nums" data-design-text-token="mono-md">42</span>
+            </div>
+          </div>
+        </article>
+
+        <!-- Blood Group -->
+        <!-- COMPONENT: card-elevated -->
+        <article data-component-id="card-elevated" data-component-type="card" data-component-variant="elevated" class="bg-light-surface-container-lowest border border-light-outline-variant rounded p-gutter-md flex flex-col gap-gutter-sm h-full">
+          <header class="flex items-center justify-between gap-gutter-sm">
+            <h2 class="font-title text-title-md text-light-on-surface" data-design-text-token="title-md">Blood group</h2>
+            <span class="material-symbols-outlined text-light-error text-[20px]" aria-hidden="true">bloodtype</span>
+          </header>
+          <div class="grid grid-cols-2 gap-gutter-sm">
+            <div class="bg-light-surface-container-low rounded-sm px-3 py-2 flex items-center justify-between">
+              <span class="font-label text-label-md text-light-on-surface" data-design-text-token="label-md">O+</span>
+              <span class="font-mono text-mono-md text-light-primary tabular-nums" data-design-text-token="mono-md">164</span>
+            </div>
+            <div class="bg-light-surface-container-low rounded-sm px-3 py-2 flex items-center justify-between">
+              <span class="font-label text-label-md text-light-on-surface" data-design-text-token="label-md">B+</span>
+              <span class="font-mono text-mono-md text-light-primary tabular-nums" data-design-text-token="mono-md">132</span>
+            </div>
+            <div class="bg-light-surface-container-low rounded-sm px-3 py-2 flex items-center justify-between">
+              <span class="font-label text-label-md text-light-on-surface" data-design-text-token="label-md">A+</span>
+              <span class="font-mono text-mono-md text-light-primary tabular-nums" data-design-text-token="mono-md">98</span>
+            </div>
+            <div class="bg-light-surface-container-low rounded-sm px-3 py-2 flex items-center justify-between">
+              <span class="font-label text-label-md text-light-on-surface" data-design-text-token="label-md">AB+</span>
+              <span class="font-mono text-mono-md text-light-primary tabular-nums" data-design-text-token="mono-md">44</span>
+            </div>
+            <div class="bg-light-surface-container-low rounded-sm px-3 py-2 flex items-center justify-between">
+              <span class="font-label text-label-md text-light-on-surface" data-design-text-token="label-md">O-</span>
+              <span class="font-mono text-mono-md text-light-primary tabular-nums" data-design-text-token="mono-md">24</span>
+            </div>
+            <div class="bg-light-surface-container-low rounded-sm px-3 py-2 flex items-center justify-between">
+              <span class="font-label text-label-md text-light-on-surface" data-design-text-token="label-md">B- / A-</span>
+              <span class="font-mono text-mono-md text-light-primary tabular-nums" data-design-text-token="mono-md">20</span>
+            </div>
+          </div>
+        </article>
+      </section>
+    </main>
+  </div>
+
+
+</body></html>
