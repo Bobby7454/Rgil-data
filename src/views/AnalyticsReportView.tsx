@@ -2,65 +2,14 @@ import React, { useMemo, useState } from 'react';
 import { ChevronRight, Download, RefreshCw } from 'lucide-react';
 import { useRecords } from '../context/RecordsContext';
 import { generateBatchOptions } from '../data/aknuCatalog';
-import type { StudentRecord } from '../types/academic';
 import { exportFullWorkbook } from '../utils/spreadsheet';
-
-type AnalyticsScope = 'studying' | 'passed_out' | 'all';
-
-const MONTH_NAMES = [
-  'January',
-  'February',
-  'March',
-  'April',
-  'May',
-  'June',
-  'July',
-  'August',
-  'September',
-  'October',
-  'November',
-  'December',
-];
-
-const MONTH_SHORT = ['jan', 'feb', 'mar', 'apr', 'may', 'jun', 'jul', 'aug', 'sep', 'oct', 'nov', 'dec'];
-
-/**
- * Parses the expected graduation/end year from batch labels such as
- * "2024–27", "2024-2029", "2021–24", etc.
- */
-function parseBatchEndYear(batch: string): number | null {
-  const m = String(batch || '')
-    .trim()
-    .match(/(20\d{2})\s*[-–—/]\s*(\d{2,4})/);
-  if (!m) return null;
-  const startYear = Number(m[1]);
-  const rawEnd = m[2];
-  const endYear = rawEnd.length === 2 ? Math.floor(startYear / 100) * 100 + Number(rawEnd) : Number(rawEnd);
-  return Number.isFinite(endYear) ? endYear : null;
-}
-
-/**
- * Determines whether a non-discontinued RGIL student belongs to a completed / passed-out cohort.
- * Indian law academic years conclude in May–June, so batches whose end year is before the
- * current academic cycle (or students marked Final / completed all semesters) are Passed Out.
- */
-function isPassedOutStudent(s: StudentRecord, nowYear: number, nowMonth: number): boolean {
-  if (s.status === 'Final') return true;
-  if (s.totalSemesters > 0 && s.semestersEntered >= s.totalSemesters && s.arrearsCount === 0) {
-    return true;
-  }
-  const endYear = parseBatchEndYear(s.batch);
-  if (endYear !== null) {
-    if (endYear < nowYear) return true;
-    if (endYear === nowYear && nowMonth >= 7) return true;
-  }
-  return false;
-}
 
 export const AnalyticsReportView: React.FC = () => {
   const {
     activeStudents,
     results,
+    decemberBirthdays,
+    metrics,
     navigate,
     runAknuSync,
     hasPermission,
@@ -68,95 +17,9 @@ export const AnalyticsReportView: React.FC = () => {
   const canExport = hasPermission('canExport');
   const canAknuSync = hasPermission('canAknuSync');
   const [refreshing, setRefreshing] = useState(false);
-  const [scope, setScope] = useState<AnalyticsScope>('studying');
-
-  const now = useMemo(() => new Date(), []);
-  const currentYear = now.getFullYear();
-  const currentMonth = now.getMonth() + 1; // 1–12
-  const currentMonthName = MONTH_NAMES[currentMonth - 1];
-  const currentMonthShort = MONTH_SHORT[currentMonth - 1];
-
-  // Strictly exclude Discontinued students from all analytics;
-  // once readmitted (status !== 'Discontinued'), students automatically re-enter analytics.
-  const eligibleStudents = useMemo(
-    () => activeStudents.filter((s) => s.status !== 'Discontinued'),
-    [activeStudents],
-  );
-
-  const studyingStudents = useMemo(
-    () => eligibleStudents.filter((s) => !isPassedOutStudent(s, currentYear, currentMonth)),
-    [eligibleStudents, currentYear, currentMonth],
-  );
-
-  const passedOutStudents = useMemo(
-    () => eligibleStudents.filter((s) => isPassedOutStudent(s, currentYear, currentMonth)),
-    [eligibleStudents, currentYear, currentMonth],
-  );
-
-  const scopedStudents = useMemo(() => {
-    if (scope === 'studying') return studyingStudents;
-    if (scope === 'passed_out') return passedOutStudents;
-    return eligibleStudents;
-  }, [scope, studyingStudents, passedOutStudents, eligibleStudents]);
-
-  // Filter examination results strictly to students in the active analytics scope (never Discontinued)
-  const scopedResults = useMemo(() => {
-    const idSet = new Set(scopedStudents.map((s) => s.id));
-    const regSet = new Set(scopedStudents.map((s) => s.regNo));
-    return results.filter((r) => idSet.has(r.studentId) || regSet.has(r.regNo));
-  }, [results, scopedStudents]);
-
-  const scopedMetrics = useMemo(() => {
-    const total = scopedStudents.length;
-    const pendingArrears = scopedStudents.filter((s) => s.arrearsCount > 0 || s.status === 'Arrears').length;
-    const clearedAll = Math.max(0, total - pendingArrears);
-    const readmitted = scopedStudents.filter(
-      (s) => Boolean(s.readmissionOrderNo) || s.transferStatus === 'Readmitted',
-    ).length;
-
-    const totalPapers = scopedResults.length;
-    const passedPapers = scopedResults.filter((r) => r.status === 'Pass').length;
-    const paperPassRate = totalPapers > 0 ? `${((passedPapers / totalPapers) * 100).toFixed(1)}%` : '0.0%';
-
-    const ranked = scopedStudents.filter((s) => s.cgpa > 0);
-    const avgCgpa =
-      ranked.length > 0
-        ? (ranked.reduce((sum, s) => sum + s.cgpa, 0) / ranked.length).toFixed(2)
-        : '0.00';
-
-    const correctionsCount = scopedStudents.filter((s) => Boolean(s.flaggedIssue)).length;
-    const dataHealthPct =
-      total > 0 ? `${(((total - correctionsCount) / total) * 100).toFixed(1)}%` : '100%';
-
-    return {
-      total,
-      clearedAll,
-      pendingArrears,
-      readmitted,
-      totalPapers,
-      passedPapers,
-      paperPassRate,
-      avgCgpa,
-      rankedStudentsCount: ranked.length,
-      correctionsCount,
-      dataHealthPct,
-    };
-  }, [scopedStudents, scopedResults]);
-
-  const scopedMonthBirthdays = useMemo(
-    () =>
-      scopedStudents
-        .filter(
-          (s) =>
-            s.dobMonth === currentMonth ||
-            (s.dob && s.dob.toLowerCase().includes(currentMonthShort)),
-        )
-        .sort((a, b) => (a.dobDay ?? 99) - (b.dobDay ?? 99)),
-    [scopedStudents, currentMonth, currentMonthShort],
-  );
 
   const clearance = useMemo(() => {
-    const passed = scopedResults.filter((r) => r.status === 'Pass');
+    const passed = results.filter((r) => r.status === 'Pass');
     const reg = passed.filter((r) => r.clearedThrough === 'Regular').length;
     const supp = passed.filter((r) => r.clearedThrough === 'Supplementary').length;
     const reval = passed.filter((r) => r.clearedThrough === 'Revaluation').length;
@@ -184,11 +47,11 @@ export const AnalyticsReportView: React.FC = () => {
       suppPct,
       revalPct,
     };
-  }, [scopedResults]);
+  }, [results]);
 
   const semesterPassTrend = useMemo(() => {
     const bySem = new Map<number, { total: number; passed: number }>();
-    for (const r of scopedResults) {
+    for (const r of results) {
       const entry = bySem.get(r.semester) || { total: 0, passed: 0 };
       entry.total++;
       if (r.status === 'Pass') entry.passed++;
@@ -205,11 +68,11 @@ export const AnalyticsReportView: React.FC = () => {
       const y = Number((125 - (pct / 100) * 105).toFixed(1));
       return { x, y, pct, label: `${pct}%`, sem: `Sem ${sem}` };
     });
-  }, [scopedResults]);
+  }, [results]);
 
   const hardestPapers = useMemo(() => {
     const bySubject = new Map<string, { total: number; failed: number }>();
-    for (const r of scopedResults) {
+    for (const r of results) {
       const title = r.subject || r.paperCode;
       if (!title) continue;
       const entry = bySubject.get(title) || { total: 0, failed: 0 };
@@ -233,19 +96,19 @@ export const AnalyticsReportView: React.FC = () => {
       })
       .sort((a, b) => b.pct - a.pct || b.failed - a.failed)
       .slice(0, 5);
-  }, [scopedResults]);
+  }, [results]);
 
   const countGroup = (
-    extractor: (s: StudentRecord) => string,
+    extractor: (s: (typeof activeStudents)[number]) => string,
     preferredOrder: string[],
   ) => {
     const map = new Map<string, number>();
-    for (const s of scopedStudents) {
+    for (const s of activeStudents) {
       const k = extractor(s);
       if (k) map.set(k, (map.get(k) || 0) + 1);
     }
     const keys = Array.from(new Set([...preferredOrder, ...Array.from(map.keys())])).filter((k) =>
-      scopedStudents.length === 0 ? preferredOrder.includes(k) : (map.get(k) || 0) > 0,
+      activeStudents.length === 0 ? preferredOrder.includes(k) : (map.get(k) || 0) > 0,
     );
     const items = (keys.length > 0 ? keys : preferredOrder).map((label) => ({
       label,
@@ -260,7 +123,7 @@ export const AnalyticsReportView: React.FC = () => {
 
   const casteStats = useMemo(
     () => countGroup((s) => s.caste, ['OC', 'BC-B', 'SC', 'BC-A', 'BC-D', 'ST']),
-    [scopedStudents],
+    [activeStudents],
   );
 
   const districtStats = useMemo(
@@ -269,7 +132,7 @@ export const AnalyticsReportView: React.FC = () => {
         (s) => s.district,
         ['Kakinada', 'East Godavari', 'Konaseema', 'West Godavari', 'Visakhapatnam', 'Anakapalli'],
       ),
-    [scopedStudents],
+    [activeStudents],
   );
 
   const admissionStats = useMemo(
@@ -278,16 +141,16 @@ export const AnalyticsReportView: React.FC = () => {
         (s) => s.admissionCategory,
         ['LAWCET Convener', 'Management Quota', 'Spot Admission', 'EWS Quota'],
       ),
-    [scopedStudents],
+    [activeStudents],
   );
 
   const batchStats = useMemo(() => {
-    const observed = Array.from(new Set(scopedStudents.map((s) => s.batch).filter(Boolean))).sort((a, b) =>
+    const observed = Array.from(new Set(activeStudents.map((s) => s.batch).filter(Boolean))).sort((a, b) =>
       b.localeCompare(a),
     );
     const preferred = observed.length > 0 ? observed : generateBatchOptions([]).slice(0, 5);
     return countGroup((s) => s.batch, preferred);
-  }, [scopedStudents]);
+  }, [activeStudents]);
 
   const scholarshipStats = useMemo(
     () =>
@@ -295,12 +158,12 @@ export const AnalyticsReportView: React.FC = () => {
         (s) => s.scholarship,
         ['Post-Matric (JVD)', 'Self-Financed', 'Merit / Bar Council'],
       ),
-    [scopedStudents],
+    [activeStudents],
   );
 
   const bloodStats = useMemo(() => {
     const map = new Map<string, number>();
-    for (const s of scopedStudents) {
+    for (const s of activeStudents) {
       map.set(s.bloodGroup, (map.get(s.bloodGroup) || 0) + 1);
     }
     return [
@@ -311,13 +174,17 @@ export const AnalyticsReportView: React.FC = () => {
       { label: 'O-', count: map.get('O-') || 0 },
       { label: 'B- / A-', count: (map.get('B-') || 0) + (map.get('A-') || 0) },
     ];
-  }, [scopedStudents]);
+  }, [activeStudents]);
 
   const statusBreakdown = useMemo(() => {
-    const total = scopedStudents.length || 1;
-    const provisional = scopedStudents.filter((s) => s.status === 'Provisional').length;
-    const arrears = scopedStudents.filter((s) => s.status === 'Arrears').length;
-    const finalCount = scopedStudents.filter((s) => s.status === 'Final').length;
+    const total = activeStudents.length || 1;
+    const provisional = activeStudents.filter((s) => s.status === 'Provisional').length;
+    const arrears = activeStudents.filter((s) => s.status === 'Arrears').length;
+    const finalCount = activeStudents.filter((s) => s.status === 'Final').length;
+    const discontinued = activeStudents.filter((s) => s.status === 'Discontinued').length;
+    const readmitted = activeStudents.filter(
+      (s) => Boolean(s.readmissionOrderNo) && s.status !== 'Discontinued',
+    ).length;
 
     const items = [
       {
@@ -341,58 +208,44 @@ export const AnalyticsReportView: React.FC = () => {
         bar: 'bg-success',
         text: 'text-success',
       },
+      {
+        status: 'Discontinued' as const,
+        label: 'Discontinued',
+        count: discontinued,
+        bar: 'bg-light-error',
+        text: 'text-light-error',
+      },
     ];
 
     return {
       items: items.map((item) => ({
         ...item,
-        pct: scopedStudents.length > 0 ? Number(((item.count / total) * 100).toFixed(1)) : 0,
+        pct: activeStudents.length > 0 ? Number(((item.count / total) * 100).toFixed(1)) : 0,
       })),
+      discontinuedPct:
+        activeStudents.length > 0 ? `${((discontinued / total) * 100).toFixed(1)}%` : '0.0%',
+      readmitted,
     };
-  }, [scopedStudents]);
+  }, [activeStudents]);
 
-  const programmeBreakdown = useMemo(() => {
-    const map = new Map<
-      string,
-      { course: string; count: number; allClear: number; cgpaSum: number; cgpaCount: number; female: number }
-    >();
-    for (const s of scopedStudents) {
-      const course = s.course || 'Unspecified';
-      const entry = map.get(course) || {
-        course,
-        count: 0,
-        allClear: 0,
-        cgpaSum: 0,
-        cgpaCount: 0,
-        female: 0,
-      };
-      entry.count++;
-      if (s.arrearsCount === 0 && s.status !== 'Arrears') entry.allClear++;
-      if (s.cgpa > 0) {
-        entry.cgpaSum += s.cgpa;
-        entry.cgpaCount++;
-      }
-      if (s.gender === 'Female') entry.female++;
-      map.set(course, entry);
+  const discontinuedByCohort = useMemo(() => {
+    const map = new Map<string, { course: string; batch: string; count: number }>();
+    for (const s of activeStudents) {
+      if (s.status !== 'Discontinued') continue;
+      const key = `${s.course}::${s.batch}`;
+      const prev = map.get(key) || { course: s.course, batch: s.batch, count: 0 };
+      prev.count++;
+      map.set(key, prev);
     }
-    const list = Array.from(map.values()).sort((a, b) => b.count - a.count || a.course.localeCompare(b.course));
+    const list = Array.from(map.values()).sort(
+      (a, b) => b.count - a.count || b.batch.localeCompare(a.batch) || a.course.localeCompare(b.course),
+    );
     const maxCount = Math.max(...list.map((i) => i.count), 1);
     return list.map((item) => ({
-      course: item.course,
-      count: item.count,
-      avgCgpa: item.cgpaCount > 0 ? (item.cgpaSum / item.cgpaCount).toFixed(2) : '—',
-      clearPct: item.count > 0 ? Math.round((item.allClear / item.count) * 100) : 0,
-      femaleCount: item.female,
+      ...item,
       widthPct: Math.max(8, Math.round((item.count / maxCount) * 100)),
     }));
-  }, [scopedStudents]);
-
-  const scopeLabel =
-    scope === 'studying'
-      ? 'Currently studying'
-      : scope === 'passed_out'
-        ? 'Passed out'
-        : 'All RGIL students';
+  }, [activeStudents]);
 
   const handleRefresh = async () => {
     setRefreshing(true);
@@ -425,7 +278,7 @@ export const AnalyticsReportView: React.FC = () => {
             Analytics Report
           </h1>
           <p className="font-body text-body-md text-light-on-surface-variant text-pretty">
-            {scopeLabel}: {scopedMetrics.total} RGIL student{scopedMetrics.total === 1 ? '' : 's'} · Discontinued students are excluded unless readmitted.
+            Comprehensive academic, examination, and demographic breakdown across {metrics.totalEnrolled} enrolled RGIL students.
           </p>
         </div>
 
@@ -434,7 +287,7 @@ export const AnalyticsReportView: React.FC = () => {
             {canExport && (
               <button
                 type="button"
-                onClick={() => exportFullWorkbook(scopedStudents, scopedResults)}
+                onClick={() => exportFullWorkbook(activeStudents, results)}
                 className="inline-flex items-center justify-center gap-2 px-4 py-2 rounded-sm bg-light-surface-container-lowest text-light-primary border border-light-outline-variant hover:bg-light-surface-container-low focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-light-primary transition-colors duration-state-change ease-state-change cursor-pointer shrink-0"
               >
                 <Download className="w-4 h-4 shrink-0" aria-hidden="true" />
@@ -459,85 +312,11 @@ export const AnalyticsReportView: React.FC = () => {
         )}
       </header>
 
-      {/* Cohort Scope Switcher */}
-      <section
-        aria-label="Analytics cohort scope"
-        className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-gutter-sm"
-      >
-        <div
-          role="tablist"
-          aria-label="Student cohort scope"
-          className="inline-flex flex-wrap items-center p-1 rounded-sm bg-light-surface-container-low border border-light-outline-variant gap-1 w-fit"
-        >
-          {(
-            [
-              { key: 'studying', label: 'Currently Studying', count: studyingStudents.length },
-              { key: 'passed_out', label: 'Passed Out', count: passedOutStudents.length },
-              { key: 'all', label: 'All RGIL Students', count: eligibleStudents.length },
-            ] as const
-          ).map((tab) => {
-            const active = scope === tab.key;
-            return (
-              <button
-                key={tab.key}
-                type="button"
-                role="tab"
-                aria-selected={active}
-                onClick={() => setScope(tab.key)}
-                className={`inline-flex items-center gap-2 px-3 py-1.5 rounded-xs font-label text-label-md transition-colors duration-state-change cursor-pointer ${
-                  active
-                    ? 'bg-light-primary text-light-on-primary'
-                    : 'text-light-on-surface-variant hover:text-light-on-surface hover:bg-light-surface-container'
-                }`}
-              >
-                <span>{tab.label}</span>
-                <span
-                  className={`font-mono text-mono-sm tabular-nums ${
-                    active ? 'text-light-on-primary/90' : 'text-light-on-surface-variant'
-                  }`}
-                >
-                  {tab.count}
-                </span>
-              </button>
-            );
-          })}
-        </div>
-
-        <span className="font-body text-body-sm text-light-on-surface-variant">
-          {scopedMetrics.readmitted > 0
-            ? `Includes ${scopedMetrics.readmitted} readmitted RGIL student${scopedMetrics.readmitted === 1 ? '' : 's'} in this view`
-            : 'Readmitted students automatically appear once reinstated'}
-        </span>
-      </section>
-
       {/* Top 5-Metric Strip */}
       <section
         aria-label="Analytics highlights"
         className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-gutter-md items-stretch"
       >
-        <button
-          type="button"
-          onClick={() => navigate('students')}
-          className="text-left bg-light-surface-container-lowest border border-light-outline-variant rounded p-gutter-md flex flex-col gap-gutter-sm hover:border-light-primary hover:bg-light-surface-container-low transition-colors duration-state-change cursor-pointer"
-        >
-          <header className="flex items-center justify-between gap-gutter-sm w-full">
-            <span className="font-label text-label-md text-light-on-surface-variant uppercase">
-              {scopeLabel}
-            </span>
-            <span className="material-symbols-outlined text-light-primary text-[20px]" aria-hidden="true">
-              groups
-            </span>
-          </header>
-          <div className="flex items-baseline justify-between gap-gutter-sm w-full">
-            <span className="font-headline text-headline-lg text-light-on-surface tabular-nums">
-              {scopedMetrics.total}
-            </span>
-            <span className="font-label text-label-md text-success">
-              {scopedMetrics.clearedAll} all clear
-            </span>
-          </div>
-        </button>
-
         <button
           type="button"
           onClick={() => navigate('results')}
@@ -553,10 +332,10 @@ export const AnalyticsReportView: React.FC = () => {
           </header>
           <div className="flex items-baseline justify-between gap-gutter-sm w-full">
             <span className="font-headline text-headline-lg text-light-on-surface tabular-nums">
-              {scopedMetrics.paperPassRate}
+              {metrics.paperPassRate}
             </span>
             <span className="font-label text-label-md text-light-on-surface-variant">
-              {scopedMetrics.passedPapers.toLocaleString()} passed
+              {metrics.passedPapers.toLocaleString()} passed
             </span>
           </div>
         </button>
@@ -576,22 +355,49 @@ export const AnalyticsReportView: React.FC = () => {
           </header>
           <div className="flex items-baseline justify-between gap-gutter-sm w-full">
             <span className="font-headline text-headline-lg text-light-on-surface tabular-nums">
-              {scopedMetrics.avgCgpa}
+              {metrics.avgCgpa}
             </span>
             <span className="font-label text-label-md text-light-on-surface-variant">
-              {scopedMetrics.rankedStudentsCount} ranked
+              {metrics.rankedStudentsCount} ranked
             </span>
           </div>
         </button>
 
         <button
           type="button"
-          onClick={() => navigate('students', { preset: { birthMonth: currentMonth } })}
+          onClick={() => navigate('students', { preset: { status: 'Discontinued' } })}
+          className="text-left bg-light-surface-container-lowest border border-light-outline-variant rounded p-gutter-md flex flex-col gap-gutter-sm hover:border-light-error hover:bg-light-surface-container-low transition-colors duration-state-change cursor-pointer"
+        >
+          <header className="flex items-center justify-between gap-gutter-sm w-full">
+            <span className="font-label text-label-md text-light-on-surface-variant uppercase">
+              Discontinued students
+            </span>
+            <span className="material-symbols-outlined text-light-error text-[20px]" aria-hidden="true">
+              person_off
+            </span>
+          </header>
+          <div className="flex items-baseline justify-between gap-gutter-sm w-full">
+            <span
+              className={`font-headline text-headline-lg tabular-nums ${
+                metrics.discontinuedCount > 0 ? 'text-light-error' : 'text-light-on-surface'
+              }`}
+            >
+              {metrics.discontinuedCount}
+            </span>
+            <span className="font-label text-label-md text-light-error">
+              {statusBreakdown.discontinuedPct} of enrolled
+            </span>
+          </div>
+        </button>
+
+        <button
+          type="button"
+          onClick={() => navigate('students', { preset: { birthMonth: 12 } })}
           className="text-left bg-light-surface-container-lowest border border-light-outline-variant rounded p-gutter-md flex flex-col gap-gutter-sm hover:border-light-primary hover:bg-light-surface-container-low transition-colors duration-state-change cursor-pointer"
         >
           <header className="flex items-center justify-between gap-gutter-sm w-full">
             <span className="font-label text-label-md text-light-on-surface-variant uppercase">
-              Birthdays in {currentMonthName}
+              Birthdays in December
             </span>
             <span className="material-symbols-outlined text-light-tertiary text-[20px]" aria-hidden="true">
               cake
@@ -599,7 +405,7 @@ export const AnalyticsReportView: React.FC = () => {
           </header>
           <div className="flex items-baseline justify-between gap-gutter-sm w-full">
             <span className="font-headline text-headline-lg text-light-on-surface tabular-nums">
-              {scopedMonthBirthdays.length}
+              {decemberBirthdays.length}
             </span>
             <span className="font-label text-label-md text-light-tertiary">
               View student list
@@ -622,18 +428,18 @@ export const AnalyticsReportView: React.FC = () => {
           </header>
           <div className="flex items-baseline justify-between gap-gutter-sm w-full">
             <span className="font-headline text-headline-lg text-light-on-surface tabular-nums">
-              {scopedMetrics.dataHealthPct}
+              {metrics.dataHealthPct}
             </span>
             <span className="font-label text-label-md text-light-error">
-              {scopedMetrics.correctionsCount} to fix
+              {metrics.correctionsCount} to fix
             </span>
           </div>
         </button>
       </section>
 
-      {/* Row 0: Academic Status Overview & Programme Distribution */}
+      {/* Row 0: Academic Status & Discontinued Breakdown */}
       <section
-        aria-label="Academic status and programme breakdown"
+        aria-label="Academic status and discontinuation breakdown"
         className="grid grid-cols-1 lg:grid-cols-2 gap-gutter-md items-stretch"
       >
         <article className="bg-light-surface-container-lowest border border-light-outline-variant rounded p-gutter-md flex flex-col gap-gutter-md h-full">
@@ -643,7 +449,7 @@ export const AnalyticsReportView: React.FC = () => {
                 Academic status overview
               </h2>
               <p className="font-body text-body-md text-light-on-surface-variant">
-                Distribution across {scopedMetrics.total} {scopeLabel.toLowerCase()} · {scopedMetrics.readmitted} readmitted via official order
+                Distribution across {metrics.totalEnrolled} students · {statusBreakdown.readmitted} readmitted via official order
               </p>
             </div>
             <span className="material-symbols-outlined text-light-primary text-[20px]" aria-hidden="true">
@@ -681,44 +487,47 @@ export const AnalyticsReportView: React.FC = () => {
             <header className="flex items-center justify-between gap-gutter-sm">
               <div>
                 <h2 className="font-title text-title-md text-light-on-surface">
-                  Programme breakdown
+                  Discontinued students by batch
                 </h2>
                 <p className="font-body text-body-md text-light-on-surface-variant">
-                  Strength, average CGPA, and all-clear rate by law programme
+                  {metrics.discontinuedCount} currently flagged as Discontinued across courses
                 </p>
               </div>
-              <span className="material-symbols-outlined text-light-secondary text-[20px]" aria-hidden="true">
-                school
+              <span className="material-symbols-outlined text-light-error text-[20px]" aria-hidden="true">
+                person_off
               </span>
             </header>
 
-            {programmeBreakdown.length === 0 ? (
+            {discontinuedByCohort.length === 0 ? (
               <p className="py-6 text-center font-body text-body-md text-light-on-surface-variant">
-                No students in this scope yet. Switch scope above or add student records.
+                No students are currently flagged as Discontinued.
               </p>
             ) : (
-              <div className="flex flex-col gap-gutter-sm">
-                {programmeBreakdown.map((item) => (
+              <div className="flex flex-col gap-gutter-xs">
+                {discontinuedByCohort.map((item) => (
                   <button
-                    key={item.course}
+                    key={`${item.course}-${item.batch}`}
                     type="button"
-                    onClick={() => navigate('students', { preset: { course: item.course } })}
-                    className="flex flex-col gap-1 text-left py-1.5 px-2 -mx-2 rounded-xs hover:bg-light-surface-container-low transition-colors duration-state-change cursor-pointer"
+                    onClick={() =>
+                      navigate('students', {
+                        preset: { course: item.course, batch: item.batch, status: 'Discontinued' },
+                      })
+                    }
+                    className="grid grid-cols-[190px_1fr_44px] items-center gap-gutter-sm text-left py-1 px-1.5 -mx-1.5 rounded-xs hover:bg-light-surface-container-low transition-colors duration-state-change cursor-pointer"
                   >
-                    <div className="flex items-center justify-between gap-gutter-sm">
-                      <span className="font-body text-body-md text-light-on-surface font-medium truncate">
-                        {item.course}
-                      </span>
-                      <span className="font-mono text-mono-sm text-light-on-surface-variant tabular-nums whitespace-nowrap">
-                        {item.count} students · Avg CGPA {item.avgCgpa} · {item.clearPct}% clear
-                      </span>
-                    </div>
-                    <div className="h-2 rounded-xs bg-light-surface-container-high overflow-hidden">
+                    <span className="font-body text-body-md text-light-on-surface truncate">
+                      {item.course.replace(' (3-Year)', '').replace(' (5-Year)', '')} ·{' '}
+                      <span className="font-mono text-mono-sm">{item.batch}</span>
+                    </span>
+                    <div className="h-2.5 rounded-xs bg-light-surface-container-high overflow-hidden">
                       <div
-                        className="h-full bg-light-primary rounded-xs"
+                        className="h-full bg-light-error rounded-xs"
                         style={{ width: `${item.widthPct}%` }}
                       />
                     </div>
+                    <span className="font-mono text-mono-md text-light-error text-right tabular-nums">
+                      {item.count}
+                    </span>
                   </button>
                 ))}
               </div>
@@ -727,14 +536,14 @@ export const AnalyticsReportView: React.FC = () => {
 
           <footer className="pt-gutter-sm border-t border-light-outline-variant flex items-center justify-between gap-gutter-sm">
             <span className="font-body text-body-md text-light-on-surface-variant">
-              Only active &amp; completed RGIL cohorts are included in analytics
+              Reinstatement requires a verified AKNU Readmission Order
             </span>
             <button
               type="button"
-              onClick={() => navigate('students')}
+              onClick={() => navigate('students', { preset: { status: 'Discontinued' } })}
               className="font-label text-label-md text-light-primary hover:underline shrink-0 cursor-pointer"
             >
-              Open student directory
+              View all {metrics.discontinuedCount}
             </button>
           </footer>
         </article>
@@ -852,7 +661,7 @@ export const AnalyticsReportView: React.FC = () => {
 
           {semesterPassTrend.length === 0 ? (
             <div className="flex-1 flex items-center justify-center py-8 text-center font-body text-body-md text-light-on-surface-variant">
-              No semester results available in this scope yet. Upload or fetch AKNU results to plot pass rates.
+              No semester results available yet. Upload or fetch AKNU results to plot pass rates.
             </div>
           ) : (
             <svg viewBox="0 0 440 165" className="w-full h-auto" role="img" aria-label="Pass rate by semester trend">
@@ -906,7 +715,7 @@ export const AnalyticsReportView: React.FC = () => {
         </article>
       </section>
 
-      {/* Row 2: Hardest Papers & Monthly Birthdays */}
+      {/* Row 2: Hardest Papers & December Birthdays */}
       <section
         aria-label="Paper difficulty and monthly birthdays"
         className="grid grid-cols-1 lg:grid-cols-2 gap-gutter-md items-stretch"
@@ -929,7 +738,7 @@ export const AnalyticsReportView: React.FC = () => {
           <div className="flex flex-col gap-gutter-sm">
             {hardestPapers.length === 0 ? (
               <p className="py-6 text-center font-body text-body-md text-light-on-surface-variant">
-                No failed or absent paper attempts recorded in this scope yet.
+                No failed or absent paper attempts recorded yet.
               </p>
             ) : (
               hardestPapers.map((p) => (
@@ -954,10 +763,10 @@ export const AnalyticsReportView: React.FC = () => {
             <header className="flex items-center justify-between gap-gutter-sm">
               <div>
                 <h2 className="font-title text-title-md text-light-on-surface">
-                  Birthdays in {currentMonthName}
+                  Birthdays in December
                 </h2>
                 <p className="font-body text-body-md text-light-on-surface-variant">
-                  {scopedMonthBirthdays.length} student{scopedMonthBirthdays.length === 1 ? '' : 's'} celebrating this month
+                  {decemberBirthdays.length} students celebrating this month
                 </p>
               </div>
               <span className="material-symbols-outlined text-light-tertiary text-[20px]" aria-hidden="true">
@@ -965,46 +774,40 @@ export const AnalyticsReportView: React.FC = () => {
               </span>
             </header>
 
-            {scopedMonthBirthdays.length === 0 ? (
-              <p className="py-6 text-center font-body text-body-md text-light-on-surface-variant">
-                No birthdays recorded in {currentMonthName} for this scope.
-              </p>
-            ) : (
-              <div className="divide-y divide-light-outline-variant">
-                {scopedMonthBirthdays.slice(0, 3).map((st) => (
-                  <button
-                    key={st.id}
-                    type="button"
-                    onClick={() => navigate('student-details', { studentId: st.id })}
-                    className="w-full py-2 flex items-center justify-between gap-gutter-sm hover:bg-light-surface-container-low px-1.5 rounded-xs transition-colors duration-state-change text-left cursor-pointer"
-                  >
-                    <div className="min-w-0">
-                      <div className="font-body text-body-md text-light-on-surface truncate">
-                        {st.fullName}
-                      </div>
-                      <div className="font-mono text-mono-md text-light-on-surface-variant">
-                        {st.regNo} · {st.course.replace(' (5-Year)', '')}
-                      </div>
+            <div className="divide-y divide-light-outline-variant">
+              {decemberBirthdays.slice(0, 3).map((st) => (
+                <button
+                  key={st.id}
+                  type="button"
+                  onClick={() => navigate('student-details', { studentId: st.id })}
+                  className="w-full py-2 flex items-center justify-between gap-gutter-sm hover:bg-light-surface-container-low px-1.5 rounded-xs transition-colors duration-state-change text-left cursor-pointer"
+                >
+                  <div className="min-w-0">
+                    <div className="font-body text-body-md text-light-on-surface truncate">
+                      {st.fullName}
                     </div>
-                    <span className="font-mono text-mono-md text-light-primary tabular-nums shrink-0">
-                      {st.dob.slice(0, 6)}
-                    </span>
-                  </button>
-                ))}
-              </div>
-            )}
+                    <div className="font-mono text-mono-md text-light-on-surface-variant">
+                      {st.regNo} · {st.course.replace(' (5-Year)', '')}
+                    </div>
+                  </div>
+                  <span className="font-mono text-mono-md text-light-primary tabular-nums shrink-0">
+                    {st.dob.slice(0, 6)}
+                  </span>
+                </button>
+              ))}
+            </div>
           </div>
 
           <footer className="pt-gutter-sm border-t border-light-outline-variant flex items-center justify-between gap-gutter-sm">
             <span className="font-body text-body-md text-light-on-surface-variant">
-              Showing next {Math.min(3, scopedMonthBirthdays.length)} of {scopedMonthBirthdays.length} in {currentMonthName}
+              Showing next 3 of {decemberBirthdays.length} in December
             </span>
             <button
               type="button"
-              onClick={() => navigate('students', { preset: { birthMonth: currentMonth } })}
+              onClick={() => navigate('students', { preset: { birthMonth: 12 } })}
               className="font-label text-label-md text-light-primary hover:underline shrink-0 cursor-pointer"
             >
-              View all {scopedMonthBirthdays.length}
+              View all {decemberBirthdays.length}
             </button>
           </footer>
         </article>
