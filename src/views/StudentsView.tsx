@@ -7,8 +7,8 @@ import {
   generateBatchOptions,
   generateBatchOptionsForCourse,
   isBatchValidForCourse,
-  normalizeAcademicYear,
 } from '../data/aknuCatalog';
+import { normalizeAcademicYear } from '../utils/examFeeNormalization';
 import { exportFilteredStudents } from '../utils/spreadsheet';
 
 const PAGE_SIZE = 10;

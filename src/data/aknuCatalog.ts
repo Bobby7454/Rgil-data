@@ -1,51 +1,45 @@
-import type { PaperResultRecord, ResultStatus } from '../types/academic.ts';
+import type { PaperResultRecord, ResultStatus, StudentRecord } from '../types/academic';
 
-export type CourseKey = 'LLB' | 'BALLB';
-export type AttemptMode = 'Regular' | 'Supplementary' | 'Revaluation';
-
-export interface CatalogPaperSpec {
+export interface CatalogPaper {
   name: string;
   ext: number;
   int: number;
   credits: number;
 }
 
-export interface CatalogCourseEntry {
+export interface AknuProgrammeCatalog {
   label: string;
   programme: string;
   classes: [number, string][];
-  sems: CatalogPaperSpec[][];
+  sems: CatalogPaper[][];
 }
+
+export type AttemptMode = 'Regular' | 'Supplementary' | 'Revaluation';
 
 export interface AknuIncomingRow {
   semester: number | null;
   subjectName: string;
-  order?: number | null;
-  credits?: number | null;
+  order: number | null;
   grade: string;
   session: string;
-  date: string;
   title: string;
-  group?: string;
+  group: string;
+  date: string;
+  credits?: number | null;
 }
 
-export interface PaperMaxMarksSpec {
-  maxInternal: number;
-  maxExternal: number;
-  maxTotal: number;
-  credits: number;
+export interface CohortProgressInfo {
+  cohortKey: string;
+  courseKey: 'LLB' | 'BALLB';
+  batch: string;
+  totalStudents: number;
+  studentsWithResults: number;
+  completedSemester: number;
+  publishedSemesters: number[];
+  studentCountsBySemester: Record<number, number>;
 }
 
-export interface DecodedRegNo {
-  batchYear?: string;
-  batchLabel?: string;
-  courseKey?: CourseKey;
-  courseDisplay?: string;
-  collegeCode?: string;
-  summary?: string;
-}
-
-export interface DiscontinuationSemesterInfo {
+export interface DiscontinuationSemesterDetail {
   semester: number;
   totalPapers: number;
   attendedCount: number;
@@ -58,64 +52,32 @@ export interface DiscontinuationEvaluation {
   reason: string;
   semester: number;
   rule9EligibleSemesters: number[];
-  semesters: DiscontinuationSemesterInfo[];
+  semesters: DiscontinuationSemesterDetail[];
   missedSemesters?: number[];
 }
 
-export interface CohortProgressInfo {
-  cohortKey: string;
-  courseKey: CourseKey;
-  batch: string;
-  totalStudents: number;
-  studentsWithResults: number;
-  completedSemester: number;
-  publishedSemesters: number[];
-  studentCountsBySemester: Record<number, number>;
-}
-
-const T = (name: string): CatalogPaperSpec => ({
-  name,
-  ext: 75,
-  int: 25,
-  credits: 6,
-});
-
-const SEMINAR: CatalogPaperSpec = {
+const T = (name: string): CatalogPaper => ({ name, ext: 75, int: 25, credits: 6 });
+const SEMINAR: CatalogPaper = {
   name: 'Seminar & Clinical Legal Education',
   ext: 100,
   int: 0,
   credits: 2,
 };
 
-const LAST: CatalogPaperSpec[] = [
-  {
-    name: 'Practical Training-I (Drafting, Pleading and Conveyancing)',
-    ext: 0,
-    int: 100,
-    credits: 3,
-  },
+const LAST: CatalogPaper[] = [
+  { name: 'Practical Training-I (Drafting, Pleading and Conveyancing)', ext: 0, int: 100, credits: 3 },
   {
     name: 'Practical Training-II (Professional Ethics and Professional Accounting System)',
     ext: 50,
     int: 50,
     credits: 3,
   },
-  {
-    name: 'Practical Training-III (Alternate Dispute Resolution)',
-    ext: 50,
-    int: 50,
-    credits: 3,
-  },
-  {
-    name: 'Practical Training-IV (Moot Court Exercise and Internship)',
-    ext: 0,
-    int: 100,
-    credits: 3,
-  },
+  { name: 'Practical Training-III (Alternate Dispute Resolution)', ext: 50, int: 50, credits: 3 },
+  { name: 'Practical Training-IV (Moot Court Exercise and Internship)', ext: 0, int: 100, credits: 3 },
   T('Penology and Victimology /or/ Women and Criminal Law (Optional)'),
 ];
 
-const S3: CatalogPaperSpec[] = [
+const S3: CatalogPaper[] = [
   T('Property Laws including Transfer of Property Act and Easements Act'),
   T('Labour and Industrial Law-I'),
   T('Company Law'),
@@ -124,7 +86,7 @@ const S3: CatalogPaperSpec[] = [
   SEMINAR,
 ];
 
-const S4: CatalogPaperSpec[] = [
+const S4: CatalogPaper[] = [
   T('Labour and Industrial Law-II'),
   T('Public International Law'),
   T('Principles of Taxation Law'),
@@ -133,7 +95,7 @@ const S4: CatalogPaperSpec[] = [
   SEMINAR,
 ];
 
-const S5: CatalogPaperSpec[] = [
+const S5: CatalogPaper[] = [
   T('Civil Procedure Code and Limitation Act'),
   T('Law of Crimes-II (Bharatiya Nagarika Suraksha Sanhita, Juvenile Justice Act and Probation of Offenders Act)'),
   T('Law of Evidence (Bharatiya Sakshya Adhiniyam)'),
@@ -142,7 +104,7 @@ const S5: CatalogPaperSpec[] = [
   SEMINAR,
 ];
 
-export const AKNU_CATALOG: Record<CourseKey, CatalogCourseEntry> = {
+export const AKNU_CATALOG: Record<'LLB' | 'BALLB', AknuProgrammeCatalog> = {
   LLB: {
     label: 'LL.B. (3 Years, 6 semesters)',
     programme: 'LL.B.',
@@ -226,12 +188,7 @@ export const AKNU_CATALOG: Record<CourseKey, CatalogCourseEntry> = {
         T('Sociology-III (Rural, Urban and Tribal Sociology of India)'),
         T('Family Law-II (Succession)'),
         T('Jurisprudence'),
-        {
-          name: 'Local Legal Language (Introduction of Law in Telugu)',
-          ext: 0,
-          int: 100,
-          credits: 6,
-        },
+        { name: 'Local Legal Language (Introduction of Law in Telugu)', ext: 0, int: 100, credits: 6 },
         SEMINAR,
       ],
       S3,
@@ -578,23 +535,12 @@ const ADM_CATEGORIES: string[][] = [
   ['Spot', 'Spot Admission', 'Spot Quota'],
 ];
 
-const DISTRICT_NOISE = new Set([
-  'district',
-  'dist',
-  'distt',
-  'dt',
-  'zilla',
-  'ap',
-  'andhra',
-  'pradesh',
-]);
+const DISTRICT_NOISE = new Set(['district', 'dist', 'distt', 'dt', 'zilla', 'ap', 'andhra', 'pradesh']);
 
 function buildLookupMap(entries: string[][]): Map<string, string> {
   const m = new Map<string, string>();
   for (const row of entries) {
-    for (const alias of row) {
-      m.set(compact(alias), row[0]);
-    }
+    for (const alias of row) m.set(compact(alias), row[0]);
   }
   return m;
 }
@@ -603,7 +549,7 @@ const DISTRICT_MAP = buildLookupMap(DISTRICTS);
 const STATE_MAP = buildLookupMap(STATES);
 const ADM_CAT_MAP = buildLookupMap(ADM_CATEGORIES);
 
-export function cleanDistrict(raw: unknown): string {
+export function cleanDistrict(raw?: string | null): string {
   const t = String(raw || '').trim();
   if (!t) return '';
   const direct = DISTRICT_MAP.get(compact(t));
@@ -611,7 +557,7 @@ export function cleanDistrict(raw: unknown): string {
   const key = (t.toLowerCase().replace(/&/g, 'and').match(/[a-z0-9]+/g) || [])
     .filter((w) => !DISTRICT_NOISE.has(w))
     .join('');
-  if (key && DISTRICT_MAP.has(key)) return DISTRICT_MAP.get(key) as string;
+  if (key && DISTRICT_MAP.has(key)) return DISTRICT_MAP.get(key) || t;
   if (key.length >= 6) {
     let best = 3;
     let found = '';
@@ -628,13 +574,13 @@ export function cleanDistrict(raw: unknown): string {
   return t;
 }
 
-export function cleanState(raw: unknown): string {
+export function cleanState(raw?: string | null): string {
   const t = String(raw || '').trim();
   if (!t) return '';
   return STATE_MAP.get(compact(t)) || t;
 }
 
-export function cleanPhone(raw: unknown): string {
+export function cleanPhone(raw?: string | null): string {
   const s = String(raw || '').trim();
   if (!s) return '';
   let d = s.replace(/\D/g, '');
@@ -644,7 +590,7 @@ export function cleanPhone(raw: unknown): string {
   return s;
 }
 
-export function bloodCanon(raw: unknown): string {
+export function bloodCanon(raw?: string | null): string {
   const t = String(raw || '')
     .trim()
     .toLowerCase()
@@ -653,22 +599,34 @@ export function bloodCanon(raw: unknown): string {
   const m = /^(ab|a|b|o)(\+|-|positive|negative|pos|neg|\+ve|-ve|ve)?$/.exec(t);
   if (!m) return String(raw || '').trim().toUpperCase();
   const sign = m[2] || '';
-  return m[1].toUpperCase() + (/^(\+|pos)/.test(sign) ? '+' : /^(-|neg)/.test(sign) ? '-' : '');
+  return (
+    m[1].toUpperCase() +
+    (/^(\+|pos)/.test(sign) ? '+' : /^(-|neg)/.test(sign) ? '-' : '')
+  );
 }
 
-export function cleanAdmissionCategory(raw: unknown): string {
+export function cleanAdmissionCategory(raw?: string | null): string {
   const t = String(raw || '').trim();
   if (!t) return '';
   return ADM_CAT_MAP.get(compact(t)) || t;
 }
 
-export function decodeRegNo(regNo: unknown): DecodedRegNo {
+export interface DecodedRegNo {
+  batchYear?: string;
+  batchLabel?: string;
+  courseKey?: 'LLB' | 'BALLB';
+  courseDisplay?: string;
+  collegeCode?: string;
+  summary?: string;
+}
+
+export function decodeRegNo(regNo?: string | null): DecodedRegNo {
   const clean = String(regNo || '').replace(/\s+/g, '');
   const m = /^(\d{2})(\d{3})(96|97)(\d{3,6})$/.exec(clean);
   if (!m) return {};
   const startYear = 2000 + Number(m[1]);
   const collegeCode = m[2];
-  const courseKey: CourseKey = m[3] === '96' ? 'BALLB' : 'LLB';
+  const courseKey: 'LLB' | 'BALLB' = m[3] === '96' ? 'BALLB' : 'LLB';
   const batchLabel = `${startYear}–${String((startYear + (courseKey === 'BALLB' ? 5 : 3)) % 100).padStart(2, '0')}`;
   const courseDisplay = courseKey === 'BALLB' ? 'B.A. LL.B. (5-Year)' : 'LL.B. (3-Year)';
   const collegeTag = collegeCode === '902' ? 'RGIL' : `College ${collegeCode}`;
@@ -682,7 +640,7 @@ export function decodeRegNo(regNo: unknown): DecodedRegNo {
   };
 }
 
-export function courseKeyOf(course?: string | null, regNo?: string | null): CourseKey {
+export function courseKeyOf(course?: string | null, regNo?: string | null): 'LLB' | 'BALLB' {
   const p = String(course || '')
     .toUpperCase()
     .replace(/[^A-Z0-9]/g, '');
@@ -699,18 +657,22 @@ export function totalSemestersForCourse(course?: string | null): number {
   return courseKeyOf(course) === 'BALLB' ? 10 : 6;
 }
 
-function courseSpanYears(course?: string | null): number {
+export function courseSpanYears(course?: string | null): number {
   return courseKeyOf(course) === 'BALLB' ? 5 : 3;
 }
 
-export function parseBatchSpan(batch?: string | null): { startYear: number; endYear: number; span: number } | null {
+export function parseBatchSpan(
+  batch?: string | null,
+): { startYear: number; endYear: number; span: number } | null {
   const m = /^(\d{4})\s*[-–—]\s*(\d{2,4})$/.exec(String(batch || '').trim());
   if (!m) return null;
   const startYear = Number(m[1]);
   const rawEnd = Number(m[2]);
   const endYear = m[2].length === 2 ? Math.floor(startYear / 100) * 100 + rawEnd : rawEnd;
   const span = endYear - startYear;
-  if (!Number.isFinite(startYear) || !Number.isFinite(endYear) || span <= 0 || span > 10) return null;
+  if (!Number.isFinite(startYear) || !Number.isFinite(endYear) || span <= 0 || span > 10) {
+    return null;
+  }
   return { startYear, endYear, span };
 }
 
@@ -725,12 +687,57 @@ export function formatBatchForStartYear(startYear: number, course?: string | nul
   return `${startYear}–${String((startYear + span) % 100).padStart(2, '0')}`;
 }
 
-export function defaultBatchForCourse(course?: string | null): string {
-  const now = new Date();
-  return formatBatchForStartYear(now.getMonth() >= 5 ? now.getFullYear() : now.getFullYear() - 1, course);
+export function normalizeBatchLabel(
+  rawBatch?: string | null,
+  course?: string | null,
+  regNo?: string | null,
+): string {
+  const clean = String(rawBatch || '').trim();
+  if (clean) {
+    const parsed = parseBatchSpan(clean.replace(/\s*\/\s*/g, '-'));
+    if (parsed) {
+      return `${parsed.startYear}–${String(parsed.endYear % 100).padStart(2, '0')}`;
+    }
+    const yearOnly = /^(20\d{2})$/.exec(clean);
+    if (yearOnly) return formatBatchForStartYear(Number(yearOnly[1]), course);
+  }
+  const decoded = regNo ? decodeRegNo(regNo).batchLabel : undefined;
+  return clean || decoded || '';
 }
 
-export function generateBatchOptionsForCourse(course?: string | null, existingBatches: string[] = []): string[] {
+export function normalizeAcademicYear(
+  rawAy?: string | null,
+  fallbackIsoDate?: string | null,
+): string {
+  const clean = String(rawAy || '').trim();
+  const m = /(20\d{2})\s*[-–—/]\s*(\d{2,4})/.exec(clean);
+  if (m) {
+    const startYear = Number(m[1]);
+    const rawEnd = m[2];
+    return `${startYear}-${rawEnd.length === 4 ? rawEnd.slice(-2) : rawEnd.padStart(2, '0')}`;
+  }
+  const iso = String(fallbackIsoDate || '').trim();
+  const dm = /^(20\d{2})-(\d{2})-\d{2}$/.exec(iso);
+  if (dm) {
+    const y = Number(dm[1]);
+    const ayStart = Number(dm[2]) >= 6 ? y : y - 1;
+    return `${ayStart}-${String((ayStart + 1) % 100).padStart(2, '0')}`;
+  }
+  return clean;
+}
+
+export function defaultBatchForCourse(course?: string | null): string {
+  const now = new Date();
+  return formatBatchForStartYear(
+    now.getMonth() >= 5 ? now.getFullYear() : now.getFullYear() - 1,
+    course,
+  );
+}
+
+export function generateBatchOptionsForCourse(
+  course?: string | null,
+  existingBatches: string[] = [],
+): string[] {
   const nowYear = new Date().getFullYear();
   const span = courseSpanYears(course);
   const set = new Set<string>();
@@ -795,15 +802,17 @@ export function extractPaperNoFromCode(paperCode?: string | null): number | null
 const STOP_WORDS = new Set(['principles', 'including', 'general', 'paper']);
 
 function subjectTokens(s: string): string[] {
-  return (String(s || '').toLowerCase().match(/[a-z]{5,}/g) || []).filter((w) => !STOP_WORDS.has(w));
+  return (String(s || '').toLowerCase().match(/[a-z]{5,}/g) || []).filter(
+    (w) => !STOP_WORDS.has(w),
+  );
 }
 
 export function findCatalogPaper(
-  cKey: CourseKey,
+  cKey: 'LLB' | 'BALLB',
   sem: number,
   subjectName?: string | null,
   paperNo?: number | null,
-): (CatalogPaperSpec & { no: number }) | null {
+): (CatalogPaper & { no: number }) | null {
   const list = AKNU_CATALOG[cKey]?.sems?.[sem - 1];
   if (!list) return null;
   const q = normKey(subjectName || '');
@@ -832,31 +841,29 @@ export function findCatalogPaper(
       });
       if (best === 0 || tie) idx = -1;
     }
-    if (idx >= 0) {
-      return { ...list[idx], no: idx + 1 };
-    }
+    if (idx >= 0) return { ...list[idx], no: idx + 1 };
   }
   const n = Number(paperNo);
-  if (n >= 1 && n <= list.length) {
-    return { ...list[n - 1], no: n };
-  }
+  if (n >= 1 && n <= list.length) return { ...list[n - 1], no: n };
   return null;
 }
 
+export interface PaperMaxMarksSpec {
+  maxInternal: number;
+  maxExternal: number;
+  maxTotal: number;
+  credits: number;
+}
+
 export function resolvePaperMaxMarks(
-  cKey: CourseKey,
+  cKey: 'LLB' | 'BALLB',
   sem: number,
   subjectName?: string | null,
   paperNo?: number | null,
 ): PaperMaxMarksSpec {
   const subj = String(subjectName || '').toLowerCase();
   if (subj.includes('seminar') && (subj.includes('clinical') || subj.includes('legal'))) {
-    return {
-      maxInternal: 0,
-      maxExternal: 100,
-      maxTotal: 100,
-      credits: 2,
-    };
+    return { maxInternal: 0, maxExternal: 100, maxTotal: 100, credits: 2 };
   }
   const paper = findCatalogPaper(cKey, sem, subjectName, paperNo);
   if (paper) {
@@ -867,37 +874,25 @@ export function resolvePaperMaxMarks(
       credits: paper.credits,
     };
   }
-  return {
-    maxInternal: 25,
-    maxExternal: 75,
-    maxTotal: 100,
-    credits: 6,
-  };
+  return { maxInternal: 25, maxExternal: 75, maxTotal: 100, credits: 6 };
 }
 
 export function splitMarksByPaperSpec(
   total: number,
   spec: PaperMaxMarksSpec,
-  isAbsent: boolean,
+  isAbsent?: boolean,
 ): { internalMarks: number; externalMarks: number; totalMarks: number } {
-  if (isAbsent) {
-    return { internalMarks: 0, externalMarks: 0, totalMarks: 0 };
-  }
-  const clamped = Math.max(0, Math.min(spec.maxInternal + spec.maxExternal || 100, Math.round(total)));
-  if (spec.maxInternal === 0) {
-    return { internalMarks: 0, externalMarks: clamped, totalMarks: clamped };
-  }
-  if (spec.maxExternal === 0) {
-    return { internalMarks: clamped, externalMarks: 0, totalMarks: clamped };
-  }
+  if (isAbsent) return { internalMarks: 0, externalMarks: 0, totalMarks: 0 };
+  const clamped = Math.max(
+    0,
+    Math.min(spec.maxInternal + spec.maxExternal || 100, Math.round(total)),
+  );
+  if (spec.maxInternal === 0) return { internalMarks: 0, externalMarks: clamped, totalMarks: clamped };
+  if (spec.maxExternal === 0) return { internalMarks: clamped, externalMarks: 0, totalMarks: clamped };
   const totalMax = spec.maxInternal + spec.maxExternal;
   const intVal = Math.min(spec.maxInternal, Math.round((clamped * spec.maxInternal) / totalMax));
   const extVal = Math.min(spec.maxExternal, Math.max(0, clamped - intVal));
-  return {
-    internalMarks: intVal,
-    externalMarks: extVal,
-    totalMarks: intVal + extVal,
-  };
+  return { internalMarks: intVal, externalMarks: extVal, totalMarks: intVal + extVal };
 }
 
 function aknuScaleFor(regNo?: string | null, batch?: string | null): 'old' | 'new' {
@@ -915,24 +910,15 @@ export function gradeFromMarks(
   isAbsent = false,
 ): { grade: string; gradePoint: number; status: ResultStatus; scale: 'old' | 'new' } {
   const scale = aknuScaleFor(regNo, batch);
-  if (isAbsent) {
-    return { grade: 'AB', gradePoint: 0, status: 'AB', scale };
-  }
+  if (isAbsent) return { grade: 'AB', gradePoint: 0, status: 'AB', scale };
   const marks = Math.max(0, Math.min(100, Number(total) || 0));
-  if (marks < 40) {
-    return { grade: 'F', gradePoint: 0, status: 'Fail', scale };
-  }
+  if (marks < 40) return { grade: 'F', gradePoint: 0, status: 'Fail', scale };
   const table = scale === 'old' ? GRADES_OLD : GRADES_NEW;
   const hit = table.find(([min]) => marks >= min) || table[table.length - 1];
-  return {
-    grade: hit[1],
-    gradePoint: hit[2],
-    status: 'Pass',
-    scale,
-  };
+  return { grade: hit[1], gradePoint: hit[2], status: 'Pass', scale };
 }
 
-export function gradePointForLetter(letter?: string | null, scale: 'old' | 'new' = 'new'): number {
+export function gradePointForLetter(letter: string, scale: 'old' | 'new' = 'new'): number {
   const g = String(letter || '')
     .trim()
     .toUpperCase()
@@ -944,7 +930,7 @@ export function gradePointForLetter(letter?: string | null, scale: 'old' | 'new'
   return hit ? hit[2] : 0;
 }
 
-export function approximateMarksForGrade(letter?: string | null): number {
+export function approximateMarksForGrade(letter: string): number {
   const map: Record<string, number> = {
     O: 94,
     'A+': 85,
@@ -959,11 +945,14 @@ export function approximateMarksForGrade(letter?: string | null): number {
     AB: 0,
     ABS: 0,
   };
-  const key = String(letter || '')
-    .trim()
-    .toUpperCase()
-    .replace(/\.+$/, '');
-  return map[key] ?? 0;
+  return (
+    map[
+      String(letter || '')
+        .trim()
+        .toUpperCase()
+        .replace(/\.+$/, '')
+    ] ?? 0
+  );
 }
 
 export function classifyCgpa(cgpa: number): string {
@@ -976,14 +965,14 @@ export function classifyCgpa(cgpa: number): string {
 }
 
 export function classifyStudentClass(
-  _cKey: CourseKey | string,
+  _cKey: 'LLB' | 'BALLB',
   cgpa: number,
   arrearsCount: number,
   semestersEntered: number,
 ): string {
   const score = Number(Number(cgpa || 0).toFixed(2));
   if (semestersEntered <= 0 && score <= 0) return 'Not evaluated';
-  if (arrearsCount > 0) return score < 4 ? 'Fail' : 'Fail';
+  if (arrearsCount > 0) return 'Fail';
   if (score <= 0) return 'Not evaluated';
   return classifyCgpa(score);
 }
@@ -991,8 +980,8 @@ export function classifyStudentClass(
 export function summarizeStudentPapers(
   papers: PaperResultRecord[],
   course: string,
-  regNo: string,
-  batch: string,
+  regNo?: string | null,
+  batch?: string | null,
 ): {
   semestersEntered: number;
   totalSemesters: number;
@@ -1007,7 +996,6 @@ export function summarizeStudentPapers(
   let totalCredits = 0;
   let weightedPoints = 0;
   let arrearsCount = 0;
-
   for (const p of papers) {
     if (p.semester >= 1) semSet.add(p.semester);
     if (p.status !== 'Pass') {
@@ -1021,22 +1009,14 @@ export function summarizeStudentPapers(
       weightedPoints += p.credits * gp;
     }
   }
-
   const semestersEntered = semSet.size;
   const cgpa = totalCredits > 0 ? Number(Math.min(10, weightedPoints / totalCredits).toFixed(2)) : 0;
   const percentage = cgpa > 0 ? Number((cgpa * 10).toFixed(2)) : 0;
   const studentClass = classifyStudentClass(cKey, cgpa, arrearsCount, semestersEntered);
-  return {
-    semestersEntered,
-    totalSemesters,
-    arrearsCount,
-    cgpa,
-    percentage,
-    studentClass,
-  };
+  return { semestersEntered, totalSemesters, arrearsCount, cgpa, percentage, studentClass };
 }
 
-export function releaseGroupLabel(row: { group?: string; title?: string }): string {
+export function releaseGroupLabel(row: { group?: string | null; title?: string | null }): string {
   const grp = String(row.group || '').toLowerCase();
   const title = String(row.title || '').toLowerCase();
   if (grp.includes('rv') || grp.includes('reval') || /\b(rv|revaluation)\b/i.test(title)) {
@@ -1052,7 +1032,7 @@ export function releaseGroupLabel(row: { group?: string; title?: string }): stri
 }
 
 export function classifyAttemptMode(
-  row: { group?: string; title?: string },
+  row: { group?: string | null; title?: string | null },
   priorNonRvAttempts: number,
 ): AttemptMode {
   const grp = String(row.group || '').toLowerCase();
@@ -1097,7 +1077,7 @@ export function foldAknuRowsToPapers(
     gp: number;
   }
 
-  interface PaperBucket {
+  interface FoldBucket {
     semester: number;
     subjectName: string;
     order: number | null;
@@ -1105,13 +1085,15 @@ export function foldAknuRowsToPapers(
     attempts: AttemptEntry[];
   }
 
-  const buckets = new Map<string, PaperBucket>();
+  const buckets = new Map<string, FoldBucket>();
   const bucketOrder: string[] = [];
 
   for (const r of rows) {
     const sem = r.semester || 1;
     const cat = findCatalogPaper(cKey, sem, r.subjectName, r.order);
-    const key = cat ? `${sem}|no:${cat.no}` : `${sem}|${normKey(r.subjectName) || `ord:${r.order || 1}`}`;
+    const key = cat
+      ? `${sem}|no:${cat.no}`
+      : `${sem}|${normKey(r.subjectName) || `ord:${r.order || 1}`}`;
     let b = buckets.get(key);
     if (!b) {
       b = {
@@ -1124,8 +1106,10 @@ export function foldAknuRowsToPapers(
       buckets.set(key, b);
       bucketOrder.push(key);
     }
-
-    const mode = classifyAttemptMode(r, b.attempts.filter((a) => a.mode !== 'Revaluation').length);
+    const mode = classifyAttemptMode(
+      r,
+      b.attempts.filter((a) => a.mode !== 'Revaluation').length,
+    );
     const g = String(r.grade || '')
       .trim()
       .toUpperCase()
@@ -1134,7 +1118,6 @@ export function foldAknuRowsToPapers(
     const isFail = isAb || g === 'F' || g === 'FAIL' || g === 'NC' || g === 'I';
     const gp = isFail ? 0 : gradePointForLetter(g, scale) || gradePointForLetter(g, 'old');
     const status: ResultStatus = isAb ? 'AB' : isFail || gp === 0 ? 'Fail' : 'Pass';
-
     b.attempts.push({
       mode,
       grade: isAb ? 'AB' : g || 'F',
@@ -1179,7 +1162,6 @@ export function foldAknuRowsToPapers(
     let internalMarks = 0;
     let externalMarks = 0;
     let totalMarks = 0;
-
     if (
       existing &&
       existing.grade === winning.grade &&
@@ -1251,25 +1233,19 @@ export function canonicalCohortKey(
     ? `${parsed.startYear}-${parsed.endYear}`
     : rawBatch.replace(/[–—]/g, '-').replace(/\s+/g, '');
   if (!normBatch) return '';
-  const cKey = courseKeyOf(course, regNo);
-  return `${cKey}::${normBatch}`;
+  return `${courseKeyOf(course, regNo)}::${normBatch}`;
 }
 
 export function computeCohortProgressMap(
-  students: {
+  students: Array<{
     id?: string;
     regNo?: string;
     course?: string;
     batch?: string;
     deleted?: boolean;
     transferStatus?: string;
-  }[],
-  results: Pick<PaperResultRecord, 'semester'> & {
-    studentId?: string;
-    regNo?: string;
-  } extends infer R
-    ? R[]
-    : never,
+  }>,
+  results: Array<{ studentId?: string; regNo?: string; semester: number }>,
   extraSemestersByReg?: Map<string, Set<number>>,
 ): Map<string, CohortProgressInfo> {
   const semsByKey = new Map<string, Set<number>>();
@@ -1297,22 +1273,22 @@ export function computeCohortProgressMap(
     }
   }
 
-  interface CohortBucket {
-    cohortKey: string;
-    courseKey: CourseKey;
-    batch: string;
-    totalStudents: number;
-    studentsWithResults: number;
-    semCounts: Map<number, number>;
-  }
-
-  const buckets = new Map<string, CohortBucket>();
+  const buckets = new Map<
+    string,
+    {
+      cohortKey: string;
+      courseKey: 'LLB' | 'BALLB';
+      batch: string;
+      totalStudents: number;
+      studentsWithResults: number;
+      semCounts: Map<number, number>;
+    }
+  >();
 
   for (const s of students) {
     if (s.deleted || s.transferStatus === 'Transferred Out') continue;
     const cKeyStr = canonicalCohortKey(s.course, s.batch, s.regNo);
     if (!cKeyStr) continue;
-
     let bucket = buckets.get(cKeyStr);
     if (!bucket) {
       bucket = {
@@ -1326,7 +1302,6 @@ export function computeCohortProgressMap(
       buckets.set(cKeyStr, bucket);
     }
     bucket.totalStudents++;
-
     const maxCourseSem = bucket.courseKey === 'BALLB' ? 10 : 6;
     const stuSems = new Set<number>();
     const idSems = s.id ? semsByKey.get(`id:${normalizeStudentMatchKey(s.id)}`) : undefined;
@@ -1341,7 +1316,6 @@ export function computeCohortProgressMap(
         if (sem >= 1 && sem <= maxCourseSem) stuSems.add(sem);
       }
     }
-
     if (stuSems.size > 0) {
       bucket.studentsWithResults++;
       for (const sem of stuSems) {
@@ -1358,25 +1332,21 @@ export function computeCohortProgressMap(
       studentCountsBySemester[sem] = cnt;
       if (sem > highestObservedSem) highestObservedSem = sem;
     }
-
     const publishedSemesters: number[] = [];
     if (b.studentsWithResults >= 2) {
       const sortedSems = Array.from(b.semCounts.keys()).sort((a, bSem) => a - bSem);
       for (const sem of sortedSems) {
         const cnt = b.semCounts.get(sem) || 0;
-        const isPublished =
+        if (
           b.studentsWithResults >= 5
             ? cnt >= Math.max(3, Math.ceil(b.studentsWithResults * 0.5))
-            : cnt >= 2 || (cnt >= 1 && sem < highestObservedSem);
-        if (isPublished) {
+            : cnt >= 2 || (cnt >= 1 && sem < highestObservedSem)
+        ) {
           publishedSemesters.push(sem);
         }
       }
     }
-
-    const completedSemester =
-      publishedSemesters.length > 0 ? Math.max(...publishedSemesters) : 0;
-
+    const completedSemester = publishedSemesters.length > 0 ? Math.max(...publishedSemesters) : 0;
     out.set(key, {
       cohortKey: b.cohortKey,
       courseKey: b.courseKey,
@@ -1388,22 +1358,20 @@ export function computeCohortProgressMap(
       studentCountsBySemester,
     });
   }
-
   return out;
 }
 
 function formatMissedSemestersLabel(missed: number[]): string {
   if (missed.length === 0) return '';
   if (missed.length === 1) return `Semester ${missed[0]}`;
-  const isContiguous = missed.every((sem, idx) => idx === 0 || sem === missed[idx - 1] + 1);
-  if (isContiguous) {
+  if (missed.every((sem, idx) => idx === 0 || sem === missed[idx - 1] + 1)) {
     return `Semesters ${missed[0]}–${missed[missed.length - 1]}`;
   }
   return `Semesters ${missed.join(', ')}`;
 }
 
 export function evaluateStudentDiscontinuation(
-  papers: Pick<PaperResultRecord, 'semester' | 'status' | 'grade'>[],
+  papers: Array<Pick<PaperResultRecord, 'semester' | 'status' | 'grade'>>,
   options?: {
     isRegularBatchCheck?: boolean;
     fetchNotFound?: boolean;
@@ -1416,7 +1384,7 @@ export function evaluateStudentDiscontinuation(
     allowZeroPaperCohortCheck?: boolean;
   },
 ): DiscontinuationEvaluation {
-  const bySem = new Map<number, Pick<PaperResultRecord, 'semester' | 'status' | 'grade'>[]>();
+  const bySem = new Map<number, Array<Pick<PaperResultRecord, 'semester' | 'status' | 'grade'>>>();
   for (const p of papers) {
     if (!p.semester || p.semester < 1) continue;
     const list = bySem.get(p.semester) || [];
@@ -1424,7 +1392,7 @@ export function evaluateStudentDiscontinuation(
     bySem.set(p.semester, list);
   }
 
-  const semesters: DiscontinuationSemesterInfo[] = Array.from(bySem.entries())
+  const semesters: DiscontinuationSemesterDetail[] = Array.from(bySem.entries())
     .sort((a, b) => a[0] - b[0])
     .map(([semester, list]) => {
       const absentCount = list.filter((p) => p.status === 'AB' || p.grade === 'AB').length;
@@ -1443,7 +1411,6 @@ export function evaluateStudentDiscontinuation(
   const allAbSem = semesters.find(
     (s) => s.allAbsent && (!readmittedSem || s.semester >= readmittedSem),
   );
-
   if (allAbSem) {
     return {
       discontinued: true,
@@ -1466,7 +1433,11 @@ export function evaluateStudentDiscontinuation(
         semesters,
       };
     }
-    if (options.expectedSemester && options.expectedSemester > 0 && !bySem.has(options.expectedSemester)) {
+    if (
+      options.expectedSemester &&
+      options.expectedSemester > 0 &&
+      !bySem.has(options.expectedSemester)
+    ) {
       return {
         discontinued: true,
         reason: `No results recorded for expected regular Semester ${options.expectedSemester} (AKNU Rule 3)`,
@@ -1477,8 +1448,6 @@ export function evaluateStudentDiscontinuation(
     }
   }
 
-  // Cohort progression check: detect students who stopped appearing for subsequent regular
-  // semesters after their own course+batch cohort progressed further (AKNU Rule 3 & Rule 9).
   const courseCap =
     options?.totalSemesters && options.totalSemesters > 0 ? options.totalSemesters : 10;
   const publishedList = (options?.cohortPublishedSemesters || [])
@@ -1492,23 +1461,22 @@ export function evaluateStudentDiscontinuation(
   if (cohortSem > 0) {
     const studentMaxSem = semesters.length > 0 ? semesters[semesters.length - 1].semester : 0;
     const batchTag = options?.batchLabel ? `Batch ${options.batchLabel}` : 'Cohort';
-
     if (studentMaxSem > 0 && studentMaxSem < courseCap) {
       const minCheckSem = Math.max(studentMaxSem + 1, readmittedSem || 1);
       if (cohortSem >= minCheckSem) {
-        const candidateSems =
+        const missedSemesters = (
           publishedList.length > 0
             ? publishedList.filter((s) => s >= minCheckSem && s <= cohortSem)
             : Array.from(
                 { length: cohortSem - minCheckSem + 1 },
                 (_, idx) => minCheckSem + idx,
-              );
-        const missedSemesters = candidateSems.filter((s) => !bySem.has(s));
+              )
+        ).filter((s) => !bySem.has(s));
+
         if (missedSemesters.length > 0) {
-          const missedLabel = formatMissedSemestersLabel(missedSemesters);
           return {
             discontinued: true,
-            reason: `Did not appear for ${missedLabel} (${batchTag} progressed to Semester ${cohortSem} · AKNU Rule 3)`,
+            reason: `Did not appear for ${formatMissedSemestersLabel(missedSemesters)} (${batchTag} progressed to Semester ${cohortSem} · AKNU Rule 3)`,
             semester: missedSemesters[0],
             rule9EligibleSemesters,
             semesters,
@@ -1525,7 +1493,10 @@ export function evaluateStudentDiscontinuation(
       const candidateSems =
         publishedList.length > 0
           ? publishedList.filter((s) => s >= firstMissed && s <= cohortSem)
-          : Array.from({ length: cohortSem - firstMissed + 1 }, (_, idx) => firstMissed + idx);
+          : Array.from(
+              { length: cohortSem - firstMissed + 1 },
+              (_, idx) => firstMissed + idx,
+            );
       return {
         discontinued: true,
         reason: `No exam results recorded (${batchTag} progressed to Semester ${cohortSem} · AKNU Rule 3)`,

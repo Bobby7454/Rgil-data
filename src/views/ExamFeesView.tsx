@@ -1,11 +1,11 @@
 import React, { useMemo, useState } from 'react';
 import { TableSkeletonRows } from '../components/RecordsLoadingState';
 import { useRecords } from '../context/RecordsContext';
+import { normProgramme } from '../data/aknuCatalog';
 import {
   normalizeAcademicYear,
   normalizeBatchLabel,
-  normProgramme,
-} from '../data/aknuCatalog';
+} from '../utils/examFeeNormalization';
 import type { ExamFeeHead, ExamFeeRecord, ExamFeeType } from '../types/academic';
 import { exportExamFeesCsv, exportExamFeesExcel } from '../utils/spreadsheet';
 

@@ -60,11 +60,13 @@ import {
   computeCohortProgressMap,
   courseKeyOf,
   evaluateStudentDiscontinuation,
-  normalizeAcademicYear,
-  normalizeBatchLabel,
   normProgramme,
   totalSemestersForCourse,
 } from './src/data/aknuCatalog.ts';
+import {
+  normalizeAcademicYear,
+  normalizeBatchLabel,
+} from './src/utils/examFeeNormalization.ts';
 import {
   parseExamTimetableDocument,
   type ActiveCohortLookup,
