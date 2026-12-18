@@ -6,6 +6,7 @@ import React, { useState } from 'react';
 import { AccountCredentialsModal } from './components/AccountCredentialsModal';
 import { ErrorBoundary } from './components/ErrorBoundary';
 import { LocalLlmPanel } from './components/LocalLlmPanel';
+import { WorkspaceLoadingBanner } from './components/RecordsLoadingState';
 import { Sidebar } from './components/Sidebar';
 import { RecordsProvider, useRecords } from './context/RecordsContext';
 import { AnalyticsReportView } from './views/AnalyticsReportView';
@@ -13,6 +14,7 @@ import { AutomationView } from './views/AutomationView';
 import { BulkUploadView } from './views/BulkUploadView';
 import { CorrectionsView } from './views/CorrectionsView';
 import { DashboardView } from './views/DashboardView';
+import { ExamFeesView } from './views/ExamFeesView';
 import { ExamsView } from './views/ExamsView';
 import { ExportView } from './views/ExportView';
 import { FetchAknuView } from './views/FetchAknuView';
@@ -23,7 +25,7 @@ import { StudentsView } from './views/StudentsView';
 import { UsersAccessView } from './views/UsersAccessView';
 
 const WorkspaceShell: React.FC = () => {
-  const { authReady, user, currentPage, toast } = useRecords();
+  const { authReady, isLoadingRecords, user, currentPage, toast } = useRecords();
   const [dismissedForceBanner, setDismissedForceBanner] = useState(false);
   const [credentialsOpen, setCredentialsOpen] = useState(false);
 
@@ -75,6 +77,8 @@ const WorkspaceShell: React.FC = () => {
         return <ResultsView />;
       case 'exams':
         return <ExamsView />;
+      case 'exam-fees':
+        return <ExamFeesView />;
       case 'automation':
         return <AutomationView />;
       case 'local-ai':
@@ -141,6 +145,7 @@ const WorkspaceShell: React.FC = () => {
             </div>
           </div>
         )}
+        {isLoadingRecords && <WorkspaceLoadingBanner />}
         {renderView()}
       </main>
 

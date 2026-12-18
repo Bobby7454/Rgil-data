@@ -1,5 +1,6 @@
 import React, { useMemo, useState } from 'react';
 import { AddResultModal } from '../components/AddResultModal';
+import { TableSkeletonRows } from '../components/RecordsLoadingState';
 import { useRecords } from '../context/RecordsContext';
 import {
   generateBatchOptionsForCourse,
@@ -80,7 +81,7 @@ function computeSemesterSgpa(papers: PaperResultRecord[]): number {
 }
 
 export const ResultsView: React.FC = () => {
-  const { activeStudents, results, navigate, hasPermission, showToast } = useRecords();
+  const { activeStudents, results, isLoadingRecords, navigate, hasPermission, showToast } = useRecords();
   const canAdd = hasPermission('canAdd');
   const canEdit = hasPermission('canEdit');
   const canExport = hasPermission('canExport');
@@ -497,53 +498,68 @@ export const ResultsView: React.FC = () => {
 
       {/* 4-Metric KPI Strip */}
       <section aria-label="Results overview" className="grid grid-cols-2 lg:grid-cols-4 gap-4">
-        <div className="bg-light-surface-container-lowest border border-light-outline-variant rounded-xl p-4">
-          <p className="text-[11px] font-semibold uppercase tracking-wider text-light-on-surface-variant">
-            Students Evaluated
-          </p>
-          <p className="text-2xl font-bold text-light-on-surface tabular-nums mt-1">
-            {kpis.evaluated.toLocaleString()}
-          </p>
-          <p className="text-xs text-light-on-surface-variant mt-1 tabular-nums">
-            {semesterCards.length} semester{semesterCards.length === 1 ? '' : 's'} in archive
-          </p>
-        </div>
+        {isLoadingRecords && results.length === 0 ? (
+          [0, 1, 2, 3].map((idx) => (
+            <div
+              key={idx}
+              className="bg-light-surface-container-lowest border border-light-outline-variant rounded-xl p-4"
+            >
+              <div className="h-3 w-28 rounded-xs bg-light-surface-container-high animate-pulse" />
+              <div className="h-7 w-16 rounded-xs bg-light-surface-container-high animate-pulse mt-2" />
+              <div className="h-3 w-32 rounded-xs bg-light-surface-container animate-pulse mt-2" />
+            </div>
+          ))
+        ) : (
+          <>
+            <div className="bg-light-surface-container-lowest border border-light-outline-variant rounded-xl p-4">
+              <p className="text-[11px] font-semibold uppercase tracking-wider text-light-on-surface-variant">
+                Students Evaluated
+              </p>
+              <p className="text-2xl font-bold text-light-on-surface tabular-nums mt-1">
+                {kpis.evaluated.toLocaleString()}
+              </p>
+              <p className="text-xs text-light-on-surface-variant mt-1 tabular-nums">
+                {semesterCards.length} semester{semesterCards.length === 1 ? '' : 's'} in archive
+              </p>
+            </div>
 
-        <div className="bg-light-surface-container-lowest border border-light-outline-variant rounded-xl p-4">
-          <p className="text-[11px] font-semibold uppercase tracking-wider text-light-on-surface-variant">
-            All-Clear Students
-          </p>
-          <p className="text-2xl font-bold text-success tabular-nums mt-1">
-            {kpis.allClearPct}%
-          </p>
-          <p className="text-xs text-light-on-surface-variant mt-1 tabular-nums">
-            {kpis.allClear.toLocaleString()} clear · {kpis.withArrears.toLocaleString()} with arrears
-          </p>
-        </div>
+            <div className="bg-light-surface-container-lowest border border-light-outline-variant rounded-xl p-4">
+              <p className="text-[11px] font-semibold uppercase tracking-wider text-light-on-surface-variant">
+                All-Clear Students
+              </p>
+              <p className="text-2xl font-bold text-success tabular-nums mt-1">
+                {kpis.allClearPct}%
+              </p>
+              <p className="text-xs text-light-on-surface-variant mt-1 tabular-nums">
+                {kpis.allClear.toLocaleString()} clear · {kpis.withArrears.toLocaleString()} with arrears
+              </p>
+            </div>
 
-        <div className="bg-light-surface-container-lowest border border-light-outline-variant rounded-xl p-4">
-          <p className="text-[11px] font-semibold uppercase tracking-wider text-light-on-surface-variant">
-            Average CGPA
-          </p>
-          <p className="text-2xl font-bold text-light-primary tabular-nums mt-1">
-            {kpis.avgCgpa}
-          </p>
-          <p className="text-xs text-light-on-surface-variant mt-1 tabular-nums">
-            {kpis.distinctionCount} Distinction · {kpis.firstClassCount} First Class
-          </p>
-        </div>
+            <div className="bg-light-surface-container-lowest border border-light-outline-variant rounded-xl p-4">
+              <p className="text-[11px] font-semibold uppercase tracking-wider text-light-on-surface-variant">
+                Average CGPA
+              </p>
+              <p className="text-2xl font-bold text-light-primary tabular-nums mt-1">
+                {kpis.avgCgpa}
+              </p>
+              <p className="text-xs text-light-on-surface-variant mt-1 tabular-nums">
+                {kpis.distinctionCount} Distinction · {kpis.firstClassCount} First Class
+              </p>
+            </div>
 
-        <div className="bg-light-surface-container-lowest border border-light-outline-variant rounded-xl p-4">
-          <p className="text-[11px] font-semibold uppercase tracking-wider text-light-on-surface-variant">
-            Paper Pass Rate
-          </p>
-          <p className="text-2xl font-bold text-light-on-surface tabular-nums mt-1">
-            {kpis.paperPassPct}%
-          </p>
-          <p className="text-xs text-light-on-surface-variant mt-1 tabular-nums">
-            {kpis.passedPapers.toLocaleString()} passed · {kpis.failedPapers.toLocaleString()} fail/AB
-          </p>
-        </div>
+            <div className="bg-light-surface-container-lowest border border-light-outline-variant rounded-xl p-4">
+              <p className="text-[11px] font-semibold uppercase tracking-wider text-light-on-surface-variant">
+                Paper Pass Rate
+              </p>
+              <p className="text-2xl font-bold text-light-on-surface tabular-nums mt-1">
+                {kpis.paperPassPct}%
+              </p>
+              <p className="text-xs text-light-on-surface-variant mt-1 tabular-nums">
+                {kpis.passedPapers.toLocaleString()} passed · {kpis.failedPapers.toLocaleString()} fail/AB
+              </p>
+            </div>
+          </>
+        )}
       </section>
 
       {/* View Switcher + Filter Toolbar */}
@@ -778,7 +794,13 @@ export const ResultsView: React.FC = () => {
                 </tr>
               </thead>
               <tbody className="divide-y divide-light-outline-variant text-xs">
-                {pagedStudents.length === 0 ? (
+                {isLoadingRecords && results.length === 0 ? (
+                  <TableSkeletonRows
+                    rows={6}
+                    cols={6}
+                    label="Loading examination results from RGIL server..."
+                  />
+                ) : pagedStudents.length === 0 ? (
                   <tr>
                     <td
                       colSpan={6}

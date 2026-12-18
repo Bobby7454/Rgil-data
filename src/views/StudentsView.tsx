@@ -1,10 +1,13 @@
 import React, { useEffect, useMemo, useState } from 'react';
 import { AddStudentModal } from '../components/AddStudentModal';
+import { TableSkeletonRows } from '../components/RecordsLoadingState';
 import { useRecords } from '../context/RecordsContext';
 import {
+  currentAcademicSession,
   generateBatchOptions,
   generateBatchOptionsForCourse,
   isBatchValidForCourse,
+  normalizeAcademicYear,
 } from '../data/aknuCatalog';
 import { exportFilteredStudents } from '../utils/spreadsheet';
 
@@ -44,7 +47,7 @@ const SORT_FIELD_LABELS: Record<StudentSortField, string> = {
 };
 
 export const StudentsView: React.FC = () => {
-  const { activeStudents, studentPreset, navigate, hasPermission } = useRecords();
+  const { activeStudents, examFees, isLoadingRecords, studentPreset, navigate, hasPermission } = useRecords();
   const canAdd = hasPermission('canAdd');
   const canExport = hasPermission('canExport');
 
@@ -59,6 +62,8 @@ export const StudentsView: React.FC = () => {
     studentPreset.birthMonth ? String(studentPreset.birthMonth) : 'Any',
   );
   const [minCgpa, setMinCgpa] = useState('');
+  const [feeStatus, setFeeStatus] = useState<'Any' | 'Paid' | 'Not paid'>('Any');
+  const [feeAcademicYear, setFeeAcademicYear] = useState<string>('All years');
   const [showAdvancedFilters, setShowAdvancedFilters] = useState(
     Boolean(studentPreset.birthMonth),
   );
@@ -110,6 +115,30 @@ export const StudentsView: React.FC = () => {
     return Array.from(s).sort();
   }, [activeStudents]);
 
+  const feeAcademicYears = useMemo(() => {
+    const set = new Set<string>([currentAcademicSession()]);
+    for (const f of examFees) {
+      const ay = normalizeAcademicYear(f.academicYear, f.receiptDate);
+      if (ay) set.add(ay);
+    }
+    return Array.from(set).sort().reverse();
+  }, [examFees]);
+
+  const paidStudentKeys = useMemo(() => {
+    const keys = new Set<string>();
+    for (const f of examFees) {
+      if (f.feeType !== 'Regular' && f.feeType !== 'Supplementary') continue;
+      if (feeAcademicYear !== 'All years') {
+        const ay = normalizeAcademicYear(f.academicYear, f.receiptDate);
+        if (ay !== feeAcademicYear) continue;
+      }
+      if (f.matchedStudentId) keys.add(`id:${f.matchedStudentId}`);
+      const roll = String(f.rollNo || '').trim().toUpperCase().replace(/\s+/g, '');
+      if (roll) keys.add(`roll:${roll}`);
+    }
+    return keys;
+  }, [examFees, feeAcademicYear]);
+
   const filtered = useMemo(() => {
     const q = search.trim().toLowerCase();
     const minC = minCgpa ? Number(minCgpa) : 0;
@@ -135,9 +164,17 @@ export const StudentsView: React.FC = () => {
         }
       }
       if (minC > 0 && st.cgpa < minC) return false;
+      if (feeStatus !== 'Any') {
+        const normRoll = String(st.regNo || '').trim().toUpperCase().replace(/\s+/g, '');
+        const hasPaid =
+          paidStudentKeys.has(`id:${st.id}`) ||
+          (normRoll ? paidStudentKeys.has(`roll:${normRoll}`) : false);
+        if (feeStatus === 'Paid' && !hasPaid) return false;
+        if (feeStatus === 'Not paid' && hasPaid) return false;
+      }
       return true;
     });
-  }, [activeStudents, batch, birthMonth, caste, course, district, gender, minCgpa, search, status]);
+  }, [activeStudents, batch, birthMonth, caste, course, district, feeStatus, gender, minCgpa, paidStudentKeys, search, status]);
 
   const sortedFiltered = useMemo(() => {
     if (!sortField) return filtered;
@@ -459,73 +496,124 @@ export const StudentsView: React.FC = () => {
             </label>
 
             <div className="flex items-end gap-gutter-sm">
-              <label className="flex-1 flex flex-col gap-gutter-xs">
-                <span className="font-label text-label-md text-light-on-surface-variant">
-                  Min CGPA
-                </span>
-                <input
-                  type="number"
-                  step="0.1"
-                  min="0"
-                  max="10"
-                  value={minCgpa}
-                  onChange={(e) => {
-                    setMinCgpa(e.target.value);
+                <label className="flex-1 flex flex-col gap-gutter-xs">
+                  <span className="font-label text-label-md text-light-on-surface-variant">
+                    Min CGPA
+                  </span>
+                  <input
+                    type="number"
+                    step="0.1"
+                    min="0"
+                    max="10"
+                    value={minCgpa}
+                    onChange={(e) => {
+                      setMinCgpa(e.target.value);
+                      setPage(1);
+                    }}
+                    placeholder="e.g. 8.0"
+                    className="w-full px-3 py-2 rounded-sm bg-light-surface-container-lowest border border-light-outline-variant text-light-on-surface font-mono text-mono-md"
+                  />
+                </label>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setSearch('');
+                    setCourse('All courses');
+                    setBatch('All batches');
+                    setGender('All genders');
+                    setStatus('Any');
+                    setCaste('All castes');
+                    setDistrict('All districts');
+                    setBirthMonth('Any');
+                    setMinCgpa('');
+                    setFeeStatus('Any');
+                    setFeeAcademicYear('All years');
                     setPage(1);
                   }}
-                  placeholder="e.g. 8.0"
-                  className="w-full px-3 py-2 rounded-sm bg-light-surface-container-lowest border border-light-outline-variant text-light-on-surface font-mono text-mono-md"
-                />
-              </label>
-              <button
-                type="button"
-                onClick={() => {
-                  setSearch('');
-                  setCourse('All courses');
-                  setBatch('All batches');
-                  setGender('All genders');
-                  setStatus('Any');
-                  setCaste('All castes');
-                  setDistrict('All districts');
-                  setBirthMonth('Any');
-                  setMinCgpa('');
-                  setPage(1);
-                }}
-                className="px-3 py-2 rounded-sm border border-light-outline-variant text-light-primary hover:bg-light-surface-container-low font-label text-label-md cursor-pointer whitespace-nowrap"
-              >
-                Reset
-              </button>
+                  className="px-3 py-2 rounded-sm border border-light-outline-variant text-light-primary hover:bg-light-surface-container-low font-label text-label-md cursor-pointer whitespace-nowrap"
+                >
+                  Reset
+                </button>
+              </div>
             </div>
-          </div>
-        )}
+          )}
+
+        <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-gutter-sm pt-gutter-sm border-t border-light-outline-variant items-end">
+          <label className="flex flex-col gap-gutter-xs">
+            <span className="font-label text-label-md text-light-on-surface-variant">
+              Exam fee status
+            </span>
+            <select
+              value={feeStatus}
+              onChange={(e) => {
+                setFeeStatus(e.target.value as 'Any' | 'Paid' | 'Not paid');
+                setPage(1);
+              }}
+              className="w-full px-3 py-2 rounded-sm bg-light-surface-container-lowest border border-light-outline-variant text-light-on-surface font-body text-body-md"
+            >
+              <option value="Any">All fee statuses</option>
+              <option value="Paid">Fee paid (Regular / Supply)</option>
+              <option value="Not paid">Not paid</option>
+            </select>
+          </label>
+
+          <label className="flex flex-col gap-gutter-xs">
+            <span className="font-label text-label-md text-light-on-surface-variant">
+              Fee academic year
+            </span>
+            <select
+              value={feeAcademicYear}
+              onChange={(e) => {
+                setFeeAcademicYear(e.target.value);
+                setPage(1);
+              }}
+              className="w-full px-3 py-2 rounded-sm bg-light-surface-container-lowest border border-light-outline-variant text-light-on-surface font-body text-body-md"
+            >
+              <option value="All years">All academic years</option>
+              {feeAcademicYears.map((ay) => (
+                <option key={ay} value={ay}>
+                  {ay}
+                </option>
+              ))}
+            </select>
+          </label>
+        </div>
       </section>
 
       {/* Summary Strip */}
       <div className="flex flex-wrap items-center gap-gutter-sm">
-        <span className="inline-flex items-center gap-gutter-xs px-3 py-1 rounded-sm bg-light-surface-container-lowest border border-light-outline-variant font-label text-label-md text-light-on-surface tabular-nums">
-          {summary.total} students
-        </span>
-        <span className="inline-flex items-center gap-gutter-xs px-3 py-1 rounded-sm bg-light-surface-container-lowest border border-light-outline-variant font-label text-label-md text-success tabular-nums">
-          {summary.cleared} cleared all
-        </span>
-        <span className="inline-flex items-center gap-gutter-xs px-3 py-1 rounded-sm bg-light-surface-container-lowest border border-light-outline-variant font-label text-label-md text-light-error tabular-nums">
-          {summary.arrears} with arrears
-        </span>
-        {summary.discontinued > 0 && (
-          <button
-            type="button"
-            onClick={() => {
-              setStatus(status === 'Discontinued' ? 'Any' : 'Discontinued');
-              setPage(1);
-            }}
-            className="inline-flex items-center gap-gutter-xs px-3 py-1 rounded-sm bg-light-error-container border border-light-error/30 font-label text-label-md text-light-on-error-container tabular-nums cursor-pointer"
-          >
-            {summary.discontinued} discontinued
-          </button>
+        {isLoadingRecords && activeStudents.length === 0 ? (
+          <span className="inline-flex items-center gap-gutter-xs px-3 py-1 rounded-sm bg-light-surface-container-lowest border border-light-outline-variant font-label text-label-md text-light-primary animate-pulse">
+            Loading student counts...
+          </span>
+        ) : (
+          <>
+            <span className="inline-flex items-center gap-gutter-xs px-3 py-1 rounded-sm bg-light-surface-container-lowest border border-light-outline-variant font-label text-label-md text-light-on-surface tabular-nums">
+              {summary.total} students
+            </span>
+            <span className="inline-flex items-center gap-gutter-xs px-3 py-1 rounded-sm bg-light-surface-container-lowest border border-light-outline-variant font-label text-label-md text-success tabular-nums">
+              {summary.cleared} cleared all
+            </span>
+            <span className="inline-flex items-center gap-gutter-xs px-3 py-1 rounded-sm bg-light-surface-container-lowest border border-light-outline-variant font-label text-label-md text-light-error tabular-nums">
+              {summary.arrears} with arrears
+            </span>
+            {summary.discontinued > 0 && (
+              <button
+                type="button"
+                onClick={() => {
+                  setStatus(status === 'Discontinued' ? 'Any' : 'Discontinued');
+                  setPage(1);
+                }}
+                className="inline-flex items-center gap-gutter-xs px-3 py-1 rounded-sm bg-light-error-container border border-light-error/30 font-label text-label-md text-light-on-error-container tabular-nums cursor-pointer"
+              >
+                {summary.discontinued} discontinued
+              </button>
+            )}
+            <span className="inline-flex items-center gap-gutter-xs px-3 py-1 rounded-sm bg-light-surface-container-lowest border border-light-outline-variant font-label text-label-md text-light-on-surface-variant tabular-nums">
+              Avg CGPA {summary.avgCgpa}
+            </span>
+          </>
         )}
-        <span className="inline-flex items-center gap-gutter-xs px-3 py-1 rounded-sm bg-light-surface-container-lowest border border-light-outline-variant font-label text-label-md text-light-on-surface-variant tabular-nums">
-          Avg CGPA {summary.avgCgpa}
-        </span>
         {sortField && (
           <button
             type="button"
@@ -610,7 +698,9 @@ export const StudentsView: React.FC = () => {
               </tr>
             </thead>
             <tbody className="divide-y divide-light-outline-variant">
-              {pageSlice.length === 0 ? (
+              {isLoadingRecords && activeStudents.length === 0 ? (
+                <TableSkeletonRows rows={6} cols={7} label="Loading students from RGIL server..." />
+              ) : pageSlice.length === 0 ? (
                 <tr>
                   <td colSpan={7} className="px-4 py-8 text-center font-body text-body-md text-light-on-surface-variant">
                     {activeStudents.length === 0

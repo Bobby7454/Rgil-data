@@ -4,10 +4,12 @@ import {
   AKNU_READMISSION_NOTES,
   AKNU_RULES,
   batchIntakeLabel,
+  canonicalCohortKey,
   classifyAttemptMode,
   decodeRegNo,
   evaluateStudentDiscontinuation,
   releaseGroupLabel,
+  totalSemestersForCourse,
   type AknuIncomingRow,
   type AttemptMode,
 } from '../data/aknuCatalog';
@@ -168,6 +170,7 @@ function downloadLookupCsv(regNo: string, cards: ReleaseCard[]) {
 export const FetchAknuView: React.FC = () => {
   const {
     activeStudents,
+    cohortProgressMap,
     syncLogs,
     aknuJob,
     runSelectedAknuSync,
@@ -475,11 +478,21 @@ export const FetchAknuView: React.FC = () => {
           attempts: 1,
         };
       });
+    const existingStu = activeStudents.find((s) => s.regNo === lookupReg);
+    const liveCourse = existingStu?.course || decodedLive.courseDisplay || 'LL.B. (3-Year)';
+    const liveBatch = existingStu?.batch || decodedLive.batchLabel || '';
+    const cohort = cohortProgressMap.get(canonicalCohortKey(liveCourse, liveBatch, lookupReg));
     return evaluateStudentDiscontinuation(mappedPapers, {
       isRegularBatchCheck: singleRegularCheck,
       fetchNotFound: (lookupData.parsed.rows || []).length === 0,
+      cohortCompletedSemester: cohort?.completedSemester,
+      cohortPublishedSemesters: cohort?.publishedSemesters,
+      batchLabel: liveBatch,
+      totalSemesters: existingStu?.totalSemesters || totalSemestersForCourse(liveCourse),
+      readmittedSemester: existingStu?.readmittedSemester || 0,
+      allowZeroPaperCohortCheck: singleRegularCheck,
     });
-  }, [decodedLive.courseDisplay, lookupData, lookupReg, singleRegularCheck]);
+  }, [activeStudents, cohortProgressMap, decodedLive.batchLabel, decodedLive.courseDisplay, lookupData, lookupReg, singleRegularCheck]);
 
   const clearedSubjectsCount = useMemo(
     () => subjectSummaries.filter((s) => Boolean(s.cleared)).length,

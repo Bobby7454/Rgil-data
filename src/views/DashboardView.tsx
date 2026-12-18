@@ -1,6 +1,7 @@
 import React, { useMemo, useState } from 'react';
 import { BarChart3, RefreshCw, Upload, UserPlus } from 'lucide-react';
 import { AddStudentModal } from '../components/AddStudentModal';
+import { DashboardLoadingSkeleton } from '../components/RecordsLoadingState';
 import { useRecords } from '../context/RecordsContext';
 import {
   analyzeExamTurnaround,
@@ -31,6 +32,7 @@ export const DashboardView: React.FC = () => {
     examSchedules,
     cohortSummaries,
     metrics,
+    isLoadingRecords,
     navigate,
     hasPermission,
   } = useRecords();
@@ -192,6 +194,13 @@ export const DashboardView: React.FC = () => {
         </div>
       </header>
 
+      {isLoadingRecords && students.length === 0 ? (
+        <>
+          <DashboardLoadingSkeleton />
+          <AddStudentModal open={addModalOpen} onClose={() => setAddModalOpen(false)} />
+        </>
+      ) : (
+        <>
       {/* 4-Metric KPI Strip */}
       <section
         aria-label="Key academic metrics"
@@ -764,6 +773,8 @@ export const DashboardView: React.FC = () => {
       </section>
 
       <AddStudentModal open={addModalOpen} onClose={() => setAddModalOpen(false)} />
+        </>
+      )}
     </div>
   );
 };

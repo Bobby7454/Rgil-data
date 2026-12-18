@@ -59,6 +59,18 @@ export interface DiscontinuationEvaluation {
   semester: number;
   rule9EligibleSemesters: number[];
   semesters: DiscontinuationSemesterInfo[];
+  missedSemesters?: number[];
+}
+
+export interface CohortProgressInfo {
+  cohortKey: string;
+  courseKey: CourseKey;
+  batch: string;
+  totalStudents: number;
+  studentsWithResults: number;
+  completedSemester: number;
+  publishedSemesters: number[];
+  studentCountsBySemester: Record<number, number>;
 }
 
 const T = (name: string): CatalogPaperSpec => ({
@@ -1221,12 +1233,187 @@ export function foldAknuRowsToPapers(
   return { papers, added, updated, kept };
 }
 
+function normalizeStudentMatchKey(value?: string | null): string {
+  return String(value || '')
+    .trim()
+    .replace(/[^a-zA-Z0-9_-]/g, '')
+    .toUpperCase();
+}
+
+export function canonicalCohortKey(
+  course?: string | null,
+  batch?: string | null,
+  regNo?: string | null,
+): string {
+  const rawBatch = String(batch || '').trim();
+  const parsed = parseBatchSpan(rawBatch);
+  const normBatch = parsed
+    ? `${parsed.startYear}-${parsed.endYear}`
+    : rawBatch.replace(/[–—]/g, '-').replace(/\s+/g, '');
+  if (!normBatch) return '';
+  const cKey = courseKeyOf(course, regNo);
+  return `${cKey}::${normBatch}`;
+}
+
+export function computeCohortProgressMap(
+  students: {
+    id?: string;
+    regNo?: string;
+    course?: string;
+    batch?: string;
+    deleted?: boolean;
+    transferStatus?: string;
+  }[],
+  results: Pick<PaperResultRecord, 'semester'> & {
+    studentId?: string;
+    regNo?: string;
+  } extends infer R
+    ? R[]
+    : never,
+  extraSemestersByReg?: Map<string, Set<number>>,
+): Map<string, CohortProgressInfo> {
+  const semsByKey = new Map<string, Set<number>>();
+  const addSem = (key: string, sem: number) => {
+    if (!key || !Number.isFinite(sem) || sem < 1 || sem > 10) return;
+    let set = semsByKey.get(key);
+    if (!set) {
+      set = new Set<number>();
+      semsByKey.set(key, set);
+    }
+    set.add(sem);
+  };
+
+  for (const r of results) {
+    const sem = Number(r.semester) || 0;
+    if (sem < 1 || sem > 10) continue;
+    if (r.studentId) addSem(`id:${normalizeStudentMatchKey(r.studentId)}`, sem);
+    if (r.regNo) addSem(`reg:${normalizeStudentMatchKey(r.regNo)}`, sem);
+  }
+
+  if (extraSemestersByReg) {
+    for (const [reg, semSet] of extraSemestersByReg.entries()) {
+      const k = `reg:${normalizeStudentMatchKey(reg)}`;
+      for (const sem of semSet) addSem(k, sem);
+    }
+  }
+
+  interface CohortBucket {
+    cohortKey: string;
+    courseKey: CourseKey;
+    batch: string;
+    totalStudents: number;
+    studentsWithResults: number;
+    semCounts: Map<number, number>;
+  }
+
+  const buckets = new Map<string, CohortBucket>();
+
+  for (const s of students) {
+    if (s.deleted || s.transferStatus === 'Transferred Out') continue;
+    const cKeyStr = canonicalCohortKey(s.course, s.batch, s.regNo);
+    if (!cKeyStr) continue;
+
+    let bucket = buckets.get(cKeyStr);
+    if (!bucket) {
+      bucket = {
+        cohortKey: cKeyStr,
+        courseKey: courseKeyOf(s.course, s.regNo),
+        batch: String(s.batch || '').trim(),
+        totalStudents: 0,
+        studentsWithResults: 0,
+        semCounts: new Map<number, number>(),
+      };
+      buckets.set(cKeyStr, bucket);
+    }
+    bucket.totalStudents++;
+
+    const maxCourseSem = bucket.courseKey === 'BALLB' ? 10 : 6;
+    const stuSems = new Set<number>();
+    const idSems = s.id ? semsByKey.get(`id:${normalizeStudentMatchKey(s.id)}`) : undefined;
+    const regSems = s.regNo ? semsByKey.get(`reg:${normalizeStudentMatchKey(s.regNo)}`) : undefined;
+    if (idSems) {
+      for (const sem of idSems) {
+        if (sem >= 1 && sem <= maxCourseSem) stuSems.add(sem);
+      }
+    }
+    if (regSems) {
+      for (const sem of regSems) {
+        if (sem >= 1 && sem <= maxCourseSem) stuSems.add(sem);
+      }
+    }
+
+    if (stuSems.size > 0) {
+      bucket.studentsWithResults++;
+      for (const sem of stuSems) {
+        bucket.semCounts.set(sem, (bucket.semCounts.get(sem) || 0) + 1);
+      }
+    }
+  }
+
+  const out = new Map<string, CohortProgressInfo>();
+  for (const [key, b] of buckets.entries()) {
+    const studentCountsBySemester: Record<number, number> = {};
+    let highestObservedSem = 0;
+    for (const [sem, cnt] of b.semCounts.entries()) {
+      studentCountsBySemester[sem] = cnt;
+      if (sem > highestObservedSem) highestObservedSem = sem;
+    }
+
+    const publishedSemesters: number[] = [];
+    if (b.studentsWithResults >= 2) {
+      const sortedSems = Array.from(b.semCounts.keys()).sort((a, bSem) => a - bSem);
+      for (const sem of sortedSems) {
+        const cnt = b.semCounts.get(sem) || 0;
+        const isPublished =
+          b.studentsWithResults >= 5
+            ? cnt >= Math.max(3, Math.ceil(b.studentsWithResults * 0.5))
+            : cnt >= 2 || (cnt >= 1 && sem < highestObservedSem);
+        if (isPublished) {
+          publishedSemesters.push(sem);
+        }
+      }
+    }
+
+    const completedSemester =
+      publishedSemesters.length > 0 ? Math.max(...publishedSemesters) : 0;
+
+    out.set(key, {
+      cohortKey: b.cohortKey,
+      courseKey: b.courseKey,
+      batch: b.batch,
+      totalStudents: b.totalStudents,
+      studentsWithResults: b.studentsWithResults,
+      completedSemester,
+      publishedSemesters,
+      studentCountsBySemester,
+    });
+  }
+
+  return out;
+}
+
+function formatMissedSemestersLabel(missed: number[]): string {
+  if (missed.length === 0) return '';
+  if (missed.length === 1) return `Semester ${missed[0]}`;
+  const isContiguous = missed.every((sem, idx) => idx === 0 || sem === missed[idx - 1] + 1);
+  if (isContiguous) {
+    return `Semesters ${missed[0]}–${missed[missed.length - 1]}`;
+  }
+  return `Semesters ${missed.join(', ')}`;
+}
+
 export function evaluateStudentDiscontinuation(
   papers: Pick<PaperResultRecord, 'semester' | 'status' | 'grade'>[],
   options?: {
     isRegularBatchCheck?: boolean;
     fetchNotFound?: boolean;
     expectedSemester?: number;
+    cohortCompletedSemester?: number;
+    cohortPublishedSemesters?: number[];
+    batchLabel?: string;
+    totalSemesters?: number;
+    readmittedSemester?: number;
+    allowZeroPaperCohortCheck?: boolean;
   },
 ): DiscontinuationEvaluation {
   const bySem = new Map<number, Pick<PaperResultRecord, 'semester' | 'status' | 'grade'>[]>();
@@ -1252,7 +1439,10 @@ export function evaluateStudentDiscontinuation(
     });
 
   const rule9EligibleSemesters = semesters.filter((s) => !s.allAbsent).map((s) => s.semester);
-  const allAbSem = semesters.find((s) => s.allAbsent);
+  const readmittedSem = Number(options?.readmittedSemester) || 0;
+  const allAbSem = semesters.find(
+    (s) => s.allAbsent && (!readmittedSem || s.semester >= readmittedSem),
+  );
 
   if (allAbSem) {
     return {
@@ -1283,6 +1473,66 @@ export function evaluateStudentDiscontinuation(
         semester: options.expectedSemester,
         rule9EligibleSemesters,
         semesters,
+      };
+    }
+  }
+
+  // Cohort progression check: detect students who stopped appearing for subsequent regular
+  // semesters after their own course+batch cohort progressed further (AKNU Rule 3 & Rule 9).
+  const courseCap =
+    options?.totalSemesters && options.totalSemesters > 0 ? options.totalSemesters : 10;
+  const publishedList = (options?.cohortPublishedSemesters || [])
+    .filter((s) => Number.isFinite(s) && s >= 1 && s <= courseCap)
+    .sort((a, b) => a - b);
+  const cohortSem = Math.min(
+    courseCap,
+    Math.max(Number(options?.cohortCompletedSemester) || 0, ...publishedList, 0),
+  );
+
+  if (cohortSem > 0) {
+    const studentMaxSem = semesters.length > 0 ? semesters[semesters.length - 1].semester : 0;
+    const batchTag = options?.batchLabel ? `Batch ${options.batchLabel}` : 'Cohort';
+
+    if (studentMaxSem > 0 && studentMaxSem < courseCap) {
+      const minCheckSem = Math.max(studentMaxSem + 1, readmittedSem || 1);
+      if (cohortSem >= minCheckSem) {
+        const candidateSems =
+          publishedList.length > 0
+            ? publishedList.filter((s) => s >= minCheckSem && s <= cohortSem)
+            : Array.from(
+                { length: cohortSem - minCheckSem + 1 },
+                (_, idx) => minCheckSem + idx,
+              );
+        const missedSemesters = candidateSems.filter((s) => !bySem.has(s));
+        if (missedSemesters.length > 0) {
+          const missedLabel = formatMissedSemestersLabel(missedSemesters);
+          return {
+            discontinued: true,
+            reason: `Did not appear for ${missedLabel} (${batchTag} progressed to Semester ${cohortSem} · AKNU Rule 3)`,
+            semester: missedSemesters[0],
+            rule9EligibleSemesters,
+            semesters,
+            missedSemesters,
+          };
+        }
+      }
+    } else if (
+      studentMaxSem === 0 &&
+      options?.allowZeroPaperCohortCheck &&
+      cohortSem >= (readmittedSem || 1)
+    ) {
+      const firstMissed = readmittedSem || 1;
+      const candidateSems =
+        publishedList.length > 0
+          ? publishedList.filter((s) => s >= firstMissed && s <= cohortSem)
+          : Array.from({ length: cohortSem - firstMissed + 1 }, (_, idx) => firstMissed + idx);
+      return {
+        discontinued: true,
+        reason: `No exam results recorded (${batchTag} progressed to Semester ${cohortSem} · AKNU Rule 3)`,
+        semester: candidateSems[0] || firstMissed,
+        rule9EligibleSemesters,
+        semesters,
+        missedSemesters: candidateSems,
       };
     }
   }

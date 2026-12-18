@@ -336,6 +336,38 @@ db.exec(`
   );
 
   CREATE INDEX IF NOT EXISTS idx_ai_rag_chunks_doc ON ai_rag_chunks(doc_id, chunk_index ASC);
+
+  CREATE TABLE IF NOT EXISTS exam_fees (
+    id TEXT PRIMARY KEY,
+    receipt_id TEXT NOT NULL,
+    receipt_no TEXT NOT NULL DEFAULT '',
+    receipt_date TEXT NOT NULL DEFAULT '',
+    academic_year TEXT NOT NULL DEFAULT '',
+    fee_head TEXT NOT NULL CHECK(fee_head IN ('Exam Fee', 'UG Exam Fee', 'UG Supply Fee')),
+    fee_type TEXT NOT NULL CHECK(fee_type IN ('Regular', 'Supplementary')),
+    amount REAL NOT NULL DEFAULT 0,
+    payment_mode TEXT NOT NULL DEFAULT '',
+    payment_ref TEXT NOT NULL DEFAULT '',
+    counter TEXT NOT NULL DEFAULT '',
+    roll_no TEXT NOT NULL DEFAULT '',
+    student_name TEXT NOT NULL DEFAULT '',
+    father_name TEXT NOT NULL DEFAULT '',
+    course TEXT NOT NULL DEFAULT '',
+    batch TEXT NOT NULL DEFAULT '',
+    fee_student_id TEXT NOT NULL DEFAULT '',
+    matched_student_id TEXT NOT NULL DEFAULT '',
+    matched INTEGER NOT NULL DEFAULT 0,
+    source TEXT NOT NULL DEFAULT 'fee-counter',
+    synced_at TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    UNIQUE(receipt_id, fee_head)
+  );
+
+  CREATE INDEX IF NOT EXISTS idx_exam_fees_roll_no ON exam_fees(roll_no);
+  CREATE INDEX IF NOT EXISTS idx_exam_fees_ay_type ON exam_fees(academic_year, fee_type);
+  CREATE INDEX IF NOT EXISTS idx_exam_fees_date ON exam_fees(receipt_date DESC);
+  CREATE INDEX IF NOT EXISTS idx_exam_fees_matched ON exam_fees(matched);
 `);
 
 // Safe additive migration for pre-existing SQLite databases

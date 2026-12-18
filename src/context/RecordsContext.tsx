@@ -2,11 +2,13 @@ import React, { createContext, useCallback, useContext, useEffect, useMemo, useR
 import {
   approximateMarksForGrade,
   bloodCanon,
+  canonicalCohortKey,
   classifyStudentClass,
   cleanAdmissionCategory,
   cleanDistrict,
   cleanPhone,
   cleanState,
+  computeCohortProgressMap,
   courseKeyOf,
   currentAcademicSession,
   decodeRegNo,
@@ -26,6 +28,7 @@ import {
   summarizeStudentPapers,
   totalSemestersForCourse,
   type AknuIncomingRow,
+  type CohortProgressInfo,
 } from '../data/aknuCatalog';
 import type {
   AuditLogRecord,
@@ -35,6 +38,7 @@ import type {
   BulkPhotoUnmatchedItem,
   BulkPhotoUploadResult,
   CohortSummary,
+  ExamFeeRecord,
   ExamPaperSlot,
   ExamScheduleRecord,
   IssueType,
@@ -188,11 +192,16 @@ interface RecordsContextValue {
   activeStudents: StudentRecord[];
   results: PaperResultRecord[];
   syncLogs: SyncLogRecord[];
+  examFees: ExamFeeRecord[];
+  examFeesLastSynced: string | null;
+  examFeesError: string | null;
+  refreshExamFees: () => Promise<void>;
   selectedStudent: StudentRecord | undefined;
 
   flaggedStudents: StudentRecord[];
   decemberBirthdays: StudentRecord[];
   cohortSummaries: CohortSummary[];
+  cohortProgressMap: Map<string, CohortProgressInfo>;
 
   metrics: {
     totalEnrolled: number;
@@ -682,6 +691,9 @@ export const RecordsProvider: React.FC<{ children: React.ReactNode }> = ({ child
   const [syncLogs, setSyncLogs] = useState<SyncLogRecord[]>([]);
   const [savedReadmissionOrders, setSavedReadmissionOrders] = useState<SavedReadmissionOrder[]>([]);
   const [examSchedules, setExamSchedules] = useState<ExamScheduleRecord[]>([]);
+  const [examFees, setExamFees] = useState<ExamFeeRecord[]>([]);
+  const [examFeesLastSynced, setExamFeesLastSynced] = useState<string | null>(null);
+  const [examFeesError, setExamFeesError] = useState<string | null>(null);
   const [aknuJob, setAknuJob] = useState<AknuBatchJobStatus | null>(null);
 
   const [currentPage, setCurrentPage] = useState<NavPage>('dashboard');
@@ -712,6 +724,7 @@ export const RecordsProvider: React.FC<{ children: React.ReactNode }> = ({ child
   const clearClientSession = useCallback(() => {
     tokenRef.current = null;
     hasSessionRef.current = false;
+    setIsLoadingRecords(false);
     setUser(null);
     setStaffUsers([]);
     setAuditLogs([]);
@@ -720,6 +733,9 @@ export const RecordsProvider: React.FC<{ children: React.ReactNode }> = ({ child
     setSyncLogs([]);
     setSavedReadmissionOrders([]);
     setExamSchedules([]);
+    setExamFees([]);
+    setExamFeesLastSynced(null);
+    setExamFeesError(null);
     setAknuJob(null);
     setCurrentPage('dashboard');
     setStudentPreset({});
@@ -756,33 +772,58 @@ export const RecordsProvider: React.FC<{ children: React.ReactNode }> = ({ child
     async (authedUser: AuthUser) => {
       setIsLoadingRecords(true);
       try {
-        const data = await apiFetch<{
+        const recordsPromise = apiFetch<{
           students: StudentRecord[];
           results: PaperResultRecord[];
           syncLogs: SyncLogRecord[];
         }>('/api/records');
+
+        const ordersPromise = apiFetch<{ orders: SavedReadmissionOrder[] }>('/api/readmissions/orders')
+          .then((resp) => {
+            setSavedReadmissionOrders(resp.orders || []);
+          })
+          .catch(() => {
+            setSavedReadmissionOrders([]);
+          });
+
+        const examsPromise = apiFetch<{ exams: ExamScheduleRecord[] }>('/api/exams')
+          .then((resp) => {
+            setExamSchedules(resp.exams || []);
+          })
+          .catch(() => {
+            setExamSchedules([]);
+          });
+
+        const examFeesPromise = apiFetch<{ items: ExamFeeRecord[]; lastSynced?: string | null }>('/api/exam-fees')
+          .then((resp) => {
+            setExamFees(resp.items || []);
+            setExamFeesLastSynced(resp.lastSynced ?? null);
+            setExamFeesError(null);
+          })
+          .catch((err) => {
+            setExamFees([]);
+            setExamFeesLastSynced(null);
+            setExamFeesError(err instanceof Error ? err.message : 'Unable to load exam fee records.');
+          });
+
+        const staffPromise =
+          authedUser.role === 'super_admin'
+            ? apiFetch<{ users: AuthUser[] }>('/api/admin/users')
+                .then((resp) => {
+                  setStaffUsers(resp.users || []);
+                })
+                .catch(() => {
+                  setStaffUsers([]);
+                })
+            : Promise.resolve();
+
+        const data = await recordsPromise;
         setStudents(data.students || []);
         setResults(data.results || []);
         setSyncLogs(data.syncLogs || []);
+        setIsLoadingRecords(false);
 
-        try {
-          const ordersResp = await apiFetch<{ orders: SavedReadmissionOrder[] }>('/api/readmissions/orders');
-          setSavedReadmissionOrders(ordersResp.orders || []);
-        } catch {
-          setSavedReadmissionOrders([]);
-        }
-
-        try {
-          const examsResp = await apiFetch<{ exams: ExamScheduleRecord[] }>('/api/exams');
-          setExamSchedules(examsResp.exams || []);
-        } catch {
-          setExamSchedules([]);
-        }
-
-        if (authedUser.role === 'super_admin') {
-          const staffResp = await apiFetch<{ users: AuthUser[] }>('/api/admin/users');
-          setStaffUsers(staffResp.users || []);
-        }
+        await Promise.allSettled([ordersPromise, examsPromise, examFeesPromise, staffPromise]);
       } catch (err) {
         showToast(err instanceof Error ? err.message : 'Unable to load records from server.');
       } finally {
@@ -821,6 +862,7 @@ export const RecordsProvider: React.FC<{ children: React.ReactNode }> = ({ child
             };
             if (meJson.ok && meJson.user) {
               hasSessionRef.current = true;
+              setIsLoadingRecords(true);
               setUser(meJson.user);
               setAuthReady(true);
               await loadWorkspaceData(meJson.user);
@@ -863,6 +905,7 @@ export const RecordsProvider: React.FC<{ children: React.ReactNode }> = ({ child
       });
       tokenRef.current = resp.token;
       hasSessionRef.current = true;
+      setIsLoadingRecords(true);
       setUser(resp.user);
       setNeedsInitialSetup(false);
       showToast(`Super Admin "${resp.user.username}" created and signed in.`);
@@ -879,6 +922,7 @@ export const RecordsProvider: React.FC<{ children: React.ReactNode }> = ({ child
       });
       tokenRef.current = resp.token;
       hasSessionRef.current = true;
+      setIsLoadingRecords(true);
       setUser(resp.user);
       setNeedsInitialSetup(false);
       showToast(`Signed in as ${resp.user.fullName}`);
@@ -1021,6 +1065,11 @@ export const RecordsProvider: React.FC<{ children: React.ReactNode }> = ({ child
           return { ...s, studentClass: nextClass };
         }),
     [students],
+  );
+
+  const cohortProgressMap = useMemo(
+    () => computeCohortProgressMap(activeStudents, results),
+    [activeStudents, results],
   );
 
   const selectedStudent = useMemo(
@@ -1281,10 +1330,21 @@ export const RecordsProvider: React.FC<{ children: React.ReactNode }> = ({ child
       }
 
       const stuPapers = results.filter((r) => r.studentId === target.id || r.regNo === target.regNo);
+      const cohort = cohortProgressMap.get(
+        canonicalCohortKey(target.course, target.batch, target.regNo),
+      );
       const evalRes = evaluateStudentDiscontinuation(stuPapers, {
         isRegularBatchCheck: options?.isRegularBatchCheck,
         expectedSemester: options?.expectedSemester,
         fetchNotFound: options?.isRegularBatchCheck ? stuPapers.length === 0 : false,
+        cohortCompletedSemester: cohort?.completedSemester,
+        cohortPublishedSemesters: cohort?.publishedSemesters,
+        batchLabel: target.batch,
+        totalSemesters: target.totalSemesters || totalSemestersForCourse(target.course),
+        readmittedSemester: target.readmittedSemester || 0,
+        allowZeroPaperCohortCheck:
+          Boolean(options?.isRegularBatchCheck) ||
+          /synced from aknu|discontinued check/i.test(target.lastSynced || ''),
       });
       const stats = summarizeStudentPapers(stuPapers, target.course, target.regNo, target.batch);
       const semestersEntered = Math.max(stats.semestersEntered, target.semestersEntered || 0);
@@ -1326,7 +1386,7 @@ export const RecordsProvider: React.FC<{ children: React.ReactNode }> = ({ child
           : `Auto-evaluated: ${nextStatus} (Rule 9 satisfied)`,
       );
     },
-    [apiFetch, hasPermission, results, showToast, students],
+    [apiFetch, cohortProgressMap, hasPermission, results, showToast, students],
   );
 
   const deleteStudent = useCallback(
@@ -2006,13 +2066,57 @@ export const RecordsProvider: React.FC<{ children: React.ReactNode }> = ({ child
             combinedStudents.push(stub);
           }
         }
+        const postImportCohortMap = computeCohortProgressMap(combinedStudents, allMergedResults);
+        const touchedCohortKeys = new Set<string>();
+        for (const s of combinedStudents) {
+          if (s.deleted || !touchedRegs.has(sanitizeId(s.regNo))) continue;
+          const ck = canonicalCohortKey(s.course, s.batch, s.regNo);
+          if (ck) touchedCohortKeys.add(ck);
+        }
+
         const nextStudents = combinedStudents.map((s) => {
-          if (s.deleted || !touchedRegs.has(sanitizeId(s.regNo))) return s;
+          if (s.deleted) return s;
+          const isTouched = touchedRegs.has(sanitizeId(s.regNo));
+          const ck = canonicalCohortKey(s.course, s.batch, s.regNo);
+          const inTouchedCohort = Boolean(ck && touchedCohortKeys.has(ck));
+          if (!isTouched && !inTouchedCohort) return s;
+
           const stuPapers = allMergedResults.filter(
             (r) => sanitizeId(r.regNo) === sanitizeId(s.regNo) || r.studentId === s.id,
           );
+          const cohort = ck ? postImportCohortMap.get(ck) : undefined;
+          const hasBeenSynced = /synced from aknu|discontinued check/i.test(s.lastSynced || '');
           const stats = summarizeStudentPapers(stuPapers, s.course, s.regNo, s.batch);
-          const evalRes = evaluateStudentDiscontinuation(stuPapers);
+          const evalRes = evaluateStudentDiscontinuation(stuPapers, {
+            cohortCompletedSemester: cohort?.completedSemester,
+            cohortPublishedSemesters: cohort?.publishedSemesters,
+            batchLabel: s.batch,
+            totalSemesters: stats.totalSemesters,
+            readmittedSemester: s.readmittedSemester || 0,
+            allowZeroPaperCohortCheck: hasBeenSynced,
+          });
+
+          if (!isTouched) {
+            if (
+              s.status === 'Discontinued' ||
+              s.status === 'Final' ||
+              s.statusManuallyEdited ||
+              s.transferStatus === 'Transferred Out' ||
+              (stuPapers.length === 0 && !hasBeenSynced) ||
+              !evalRes.discontinued
+            ) {
+              return s;
+            }
+            autoDiscontinuedCount++;
+            const updatedCohortDisc: StudentRecord = {
+              ...s,
+              status: 'Discontinued',
+              discontinuedReason: evalRes.reason,
+              discontinuedSemester: evalRes.semester || 0,
+            };
+            updatedStudentsList.push(updatedCohortDisc);
+            return updatedCohortDisc;
+          }
 
           let nextStatus = s.status;
           let discontinuedReason = s.discontinuedReason || '';
@@ -2077,7 +2181,7 @@ export const RecordsProvider: React.FC<{ children: React.ReactNode }> = ({ child
 
         const discNote =
           autoDiscontinuedCount > 0
-            ? ` (${autoDiscontinuedCount} flagged Discontinued due to all-AB)`
+            ? ` (${autoDiscontinuedCount} flagged Discontinued)`
             : '';
         const examNote =
           importRes.autoLinkedExams && importRes.autoLinkedExams > 0
@@ -2236,9 +2340,17 @@ export const RecordsProvider: React.FC<{ children: React.ReactNode }> = ({ child
       for (const p of savedPapers) mergedForStudentMap.set(p.id, p);
       const mergedStudentPapers = Array.from(mergedForStudentMap.values());
 
+      const targetCohort = cohortProgressMap.get(
+        canonicalCohortKey(target.course, target.batch, target.regNo),
+      );
       const evalDiscontinuation = evaluateStudentDiscontinuation(mergedStudentPapers, {
         isRegularBatchCheck: input.isRegularSemesterEntry,
         expectedSemester: semester,
+        cohortCompletedSemester: targetCohort?.completedSemester,
+        cohortPublishedSemesters: targetCohort?.publishedSemesters,
+        batchLabel: target.batch,
+        totalSemesters: target.totalSemesters || totalSemestersForCourse(target.course),
+        readmittedSemester: target.readmittedSemester || 0,
       });
 
       const stats = summarizeStudentPapers(
@@ -2328,14 +2440,18 @@ export const RecordsProvider: React.FC<{ children: React.ReactNode }> = ({ child
         autoDiscontinued,
       };
     },
-    [activeStudents, apiFetch, hasPermission, results, showToast, user?.id],
+    [activeStudents, apiFetch, cohortProgressMap, hasPermission, results, showToast, user?.id],
   );
 
   const applyAknuFetchedStudent = useCallback(
     async (
       regNo: string,
       fetched: { rows: AknuIncomingRow[]; name: string; partial: boolean; note: string },
-      options?: { isRegularBatchCheck?: boolean; expectedSemester?: number },
+      options?: {
+        isRegularBatchCheck?: boolean;
+        expectedSemester?: number;
+        cohortProgressOverride?: CohortProgressInfo;
+      },
     ): Promise<{
       student: StudentRecord;
       added: number;
@@ -2365,10 +2481,20 @@ export const RecordsProvider: React.FC<{ children: React.ReactNode }> = ({ child
       for (const p of folded.papers) mergedMap.set(p.id, p);
       const mergedStudentPapers = Array.from(mergedMap.values());
 
+      const cohort =
+        options?.cohortProgressOverride ||
+        cohortProgressMap.get(canonicalCohortKey(course, batch, regNo));
+
       const evalDiscontinuation = evaluateStudentDiscontinuation(mergedStudentPapers, {
         isRegularBatchCheck: options?.isRegularBatchCheck,
         expectedSemester: options?.expectedSemester,
         fetchNotFound: fetched.rows.length === 0 && existingPapers.length === 0,
+        cohortCompletedSemester: cohort?.completedSemester,
+        cohortPublishedSemesters: cohort?.publishedSemesters,
+        batchLabel: batch,
+        totalSemesters: existingStudent?.totalSemesters || totalSemestersForCourse(course),
+        readmittedSemester: existingStudent?.readmittedSemester || 0,
+        allowZeroPaperCohortCheck: true,
       });
 
       const stats = summarizeStudentPapers(mergedStudentPapers, course, regNo, batch);
@@ -2380,7 +2506,22 @@ export const RecordsProvider: React.FC<{ children: React.ReactNode }> = ({ child
       let discontinuedSemester = existingStudent?.discontinuedSemester || 0;
       let autoDiscontinued = false;
 
-      if (existingStudent?.status === 'Discontinued' || existingStudent?.statusManuallyEdited) {
+      const fetchedHighestSem = folded.papers.reduce(
+        (mx, p) => (p.semester > mx ? p.semester : mx),
+        0,
+      );
+      const canRestoreAutoFlaggedFromFreshAknu =
+        existingStudent?.status === 'Discontinued' &&
+        !existingStudent.statusManuallyEdited &&
+        existingStudent.transferStatus !== 'Transferred Out' &&
+        (folded.added > 0 || folded.updated > 0) &&
+        !evalDiscontinuation.discontinued &&
+        fetchedHighestSem >= (existingStudent.discontinuedSemester || 1);
+
+      if (
+        (existingStudent?.status === 'Discontinued' && !canRestoreAutoFlaggedFromFreshAknu) ||
+        existingStudent?.statusManuallyEdited
+      ) {
         nextStatus = existingStudent.status;
       } else if (evalDiscontinuation.discontinued) {
         nextStatus = 'Discontinued';
@@ -2477,7 +2618,7 @@ export const RecordsProvider: React.FC<{ children: React.ReactNode }> = ({ child
         autoDiscontinued,
       };
     },
-    [apiFetch, results, students, user?.id],
+    [apiFetch, cohortProgressMap, results, students, user?.id],
   );
 
   const lookupAknuLive = useCallback(
@@ -2605,6 +2746,30 @@ export const RecordsProvider: React.FC<{ children: React.ReactNode }> = ({ child
         setAknuJob(jobState);
       }
 
+      const extraSemestersByReg = new Map<string, Set<number>>();
+      if (jobState.resultsByReg) {
+        for (const [reg, fetched] of Object.entries(jobState.resultsByReg)) {
+          const semSet = new Set<number>();
+          for (const row of fetched.rows || []) {
+            if (row.semester && row.semester >= 1) semSet.add(row.semester);
+          }
+          if (semSet.size > 0) extraSemestersByReg.set(reg, semSet);
+        }
+      }
+      const postSyncCohortMap = computeCohortProgressMap(
+        activeStudents,
+        results,
+        extraSemestersByReg,
+      );
+      const resolveCohortForReg = (reg: string): CohortProgressInfo | undefined => {
+        const stu = activeStudents.find((s) => s.regNo === reg || s.id === sanitizeId(reg));
+        const decoded = decodeRegNo(reg);
+        const course = stu?.course || decoded.courseDisplay || 'LL.B. (3-Year)';
+        const batch = stu?.batch || decoded.batchLabel || defaultBatchForCourse(course);
+        const ck = canonicalCohortKey(course, batch, reg);
+        return ck ? postSyncCohortMap.get(ck) : undefined;
+      };
+
       let autoDiscontinuedCount = 0;
       const handledRegs = new Set<string>();
 
@@ -2614,6 +2779,7 @@ export const RecordsProvider: React.FC<{ children: React.ReactNode }> = ({ child
           const applied = await applyAknuFetchedStudent(reg, fetched, {
             isRegularBatchCheck: regularSet.has(reg),
             expectedSemester: options.expectedSemester,
+            cohortProgressOverride: resolveCohortForReg(reg),
           });
           if (applied.autoDiscontinued) autoDiscontinuedCount++;
         }
@@ -2626,7 +2792,11 @@ export const RecordsProvider: React.FC<{ children: React.ReactNode }> = ({ child
           const applied = await applyAknuFetchedStudent(
             errItem.regNo,
             { rows: [], name: '', partial: false, note: errItem.error },
-            { isRegularBatchCheck: true, expectedSemester: options.expectedSemester },
+            {
+              isRegularBatchCheck: true,
+              expectedSemester: options.expectedSemester,
+              cohortProgressOverride: resolveCohortForReg(errItem.regNo),
+            },
           );
           if (applied.autoDiscontinued) autoDiscontinuedCount++;
         }
@@ -2660,7 +2830,7 @@ export const RecordsProvider: React.FC<{ children: React.ReactNode }> = ({ child
       );
       return { ...newLog, discontinuedCount: autoDiscontinuedCount };
     },
-    [apiFetch, applyAknuFetchedStudent, hasPermission, showToast],
+    [activeStudents, apiFetch, applyAknuFetchedStudent, hasPermission, results, showToast],
   );
 
   const runAknuSync = useCallback(
@@ -3139,6 +3309,19 @@ export const RecordsProvider: React.FC<{ children: React.ReactNode }> = ({ child
   const refreshExamSchedules = useCallback(async () => {
     const resp = await apiFetch<{ exams: ExamScheduleRecord[] }>('/api/exams');
     setExamSchedules(resp.exams || []);
+  }, [apiFetch]);
+
+  const refreshExamFees = useCallback(async () => {
+    try {
+      const resp = await apiFetch<{ items: ExamFeeRecord[]; lastSynced?: string | null }>('/api/exam-fees');
+      setExamFees(resp.items || []);
+      setExamFeesLastSynced(resp.lastSynced ?? null);
+      setExamFeesError(null);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Unable to load exam fee records.';
+      setExamFeesError(msg);
+      throw err;
+    }
   }, [apiFetch]);
 
   const parseExamTimetable = useCallback(
@@ -3657,10 +3840,15 @@ export const RecordsProvider: React.FC<{ children: React.ReactNode }> = ({ child
     activeStudents,
     results,
     syncLogs,
+    examFees,
+    examFeesLastSynced,
+    examFeesError,
+    refreshExamFees,
     selectedStudent,
     flaggedStudents,
     decemberBirthdays,
     cohortSummaries,
+    cohortProgressMap,
     metrics,
     addStudent,
     updateStudent,

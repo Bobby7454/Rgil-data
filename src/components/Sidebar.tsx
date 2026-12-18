@@ -8,6 +8,7 @@ import {
   KeyRound,
   LayoutDashboard,
   LogOut,
+  Receipt,
   RefreshCw,
   Scale,
   ShieldCheck,
@@ -71,6 +72,13 @@ export const Sidebar: React.FC = () => {
       isActive: (p) => p === 'exams',
       badge: pendingExamResults,
       badgeTone: 'neutral',
+      visible: true,
+    },
+    {
+      id: 'exam-fees',
+      label: 'Exam Fees',
+      icon: Receipt,
+      isActive: (p) => p === 'exam-fees',
       visible: true,
     },
     {

@@ -5,7 +5,7 @@ import {
   STUDENT_FORM_ORDER,
   STUDENT_HEADER_RULES,
 } from '../data/aknuCatalog';
-import type { PaperResultRecord, StudentRecord } from '../types/academic';
+import type { ExamFeeRecord, PaperResultRecord, StudentRecord } from '../types/academic';
 
 function formatCellText(v: unknown): string {
   if (v instanceof Date) {
@@ -404,6 +404,76 @@ export function exportFilteredResults(results: PaperResultRecord[]): void {
   const wb = XLSX.utils.book_new();
   XLSX.utils.book_append_sheet(wb, XLSX.utils.json_to_sheet(rows), 'Results');
   XLSX.writeFile(wb, 'rgil-results-filtered.xlsx');
+}
+
+function examFeeExportRows(items: ExamFeeRecord[]) {
+  return items.map((f) => ({
+    'Roll No': f.rollNo,
+    'Student Name': f.studentName,
+    Course: f.course,
+    Batch: f.batch,
+    'Academic Year': f.academicYear,
+    'Fee Head': f.feeHead,
+    Type: f.feeType,
+    Amount: f.amount,
+    'Receipt No': f.receiptNo,
+    Date: f.receiptDate,
+    'Payment Mode': f.paymentMode,
+    Reference: f.paymentRef,
+    Counter: f.counter,
+    Matched: f.matched ? 'Matched' : 'Unmatched',
+  }));
+}
+
+export function exportExamFeesExcel(items: ExamFeeRecord[]): void {
+  const rows = examFeeExportRows(items);
+  const wb = XLSX.utils.book_new();
+  XLSX.utils.book_append_sheet(wb, XLSX.utils.json_to_sheet(rows), 'Exam Fees');
+  XLSX.writeFile(wb, 'rgil-exam-fees-filtered.xlsx');
+}
+
+function escapeCsvCell(value: unknown): string {
+  const str = String(value ?? '');
+  if (/[",\r\n]/.test(str)) {
+    return `"${str.replace(/"/g, '""')}"`;
+  }
+  return str;
+}
+
+export function exportExamFeesCsv(items: ExamFeeRecord[]): void {
+  const rows = examFeeExportRows(items);
+  const headers = [
+    'Roll No',
+    'Student Name',
+    'Course',
+    'Batch',
+    'Academic Year',
+    'Fee Head',
+    'Type',
+    'Amount',
+    'Receipt No',
+    'Date',
+    'Payment Mode',
+    'Reference',
+    'Counter',
+    'Matched',
+  ] as const;
+  const lines = [
+    headers.map((h) => escapeCsvCell(h)).join(','),
+    ...rows.map((row) =>
+      headers.map((h) => escapeCsvCell(row[h])).join(','),
+    ),
+  ];
+  const csvContent = `\uFEFF${lines.join('\r\n')}`;
+  const blob = new Blob([csvContent], { type: 'text/csv;charset=utf-8;' });
+  const url = URL.createObjectURL(blob);
+  const link = document.createElement('a');
+  link.href = url;
+  link.download = 'rgil-exam-fees-filtered.csv';
+  document.body.appendChild(link);
+  link.click();
+  document.body.removeChild(link);
+  setTimeout(() => URL.revokeObjectURL(url), 1000);
 }
 
 export function mapStudentSpreadsheetRows(rawRows: Record<string, unknown>[]): Record<string, string>[] {

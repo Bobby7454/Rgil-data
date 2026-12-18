@@ -5,12 +5,14 @@ import { MarksMemoPrintView } from '../components/MarksMemoPrintView';
 import { ReadmissionOrderViewerModal } from '../components/ReadmissionOrderViewerModal';
 import { useRecords } from '../context/RecordsContext';
 import {
+  canonicalCohortKey,
   courseKeyOf,
   DISCONTINUATION_REASONS,
   evaluateStudentDiscontinuation,
   extractPaperNoFromCode,
   gradeFromMarks,
   resolvePaperMaxMarks,
+  totalSemestersForCourse,
 } from '../data/aknuCatalog';
 import type {
   PaperResultRecord,
@@ -221,6 +223,7 @@ export const StudentDetailsView: React.FC = () => {
   const {
     selectedStudent,
     results,
+    cohortProgressMap,
     savedReadmissionOrders,
     navigate,
     updateStudent,
@@ -231,6 +234,10 @@ export const StudentDetailsView: React.FC = () => {
     uploadStudentPhoto,
     deleteStudentPhoto,
     fetchStudentReadmissionHistory,
+    examFees,
+    examFeesLastSynced,
+    examFeesError,
+    refreshExamFees,
     hasPermission,
     showToast,
   } = useRecords();
@@ -298,10 +305,48 @@ export const StudentDetailsView: React.FC = () => {
     );
   }, [results, selectedStudent]);
 
-  const discontinuationEval = useMemo(
-    () => evaluateStudentDiscontinuation(studentResults),
-    [studentResults],
-  );
+  const studentExamFees = useMemo(() => {
+    if (!selectedStudent) return [];
+    const stuRegNorm = String(selectedStudent.regNo || '').trim().toUpperCase().replace(/\s+/g, '');
+    return examFees
+      .filter((f) => {
+        if (f.matchedStudentId && f.matchedStudentId === selectedStudent.id) return true;
+        const feeRollNorm = String(f.rollNo || '').trim().toUpperCase().replace(/\s+/g, '');
+        return Boolean(stuRegNorm && feeRollNorm && feeRollNorm === stuRegNorm);
+      })
+      .sort((a, b) => String(b.receiptDate || '').localeCompare(String(a.receiptDate || '')));
+  }, [examFees, selectedStudent]);
+
+  const studentExamFeeTotals = useMemo(() => {
+    let total = 0;
+    let regular = 0;
+    let supplementary = 0;
+    for (const f of studentExamFees) {
+      const amt = Number(f.amount || 0);
+      total += amt;
+      if (f.feeType === 'Regular') regular += amt;
+      else supplementary += amt;
+    }
+    return { total, regular, supplementary };
+  }, [studentExamFees]);
+
+  const discontinuationEval = useMemo(() => {
+    if (!selectedStudent) return evaluateStudentDiscontinuation(studentResults);
+    const cohort = cohortProgressMap.get(
+      canonicalCohortKey(selectedStudent.course, selectedStudent.batch, selectedStudent.regNo),
+    );
+    return evaluateStudentDiscontinuation(studentResults, {
+      cohortCompletedSemester: cohort?.completedSemester,
+      cohortPublishedSemesters: cohort?.publishedSemesters,
+      batchLabel: selectedStudent.batch,
+      totalSemesters:
+        selectedStudent.totalSemesters || totalSemestersForCourse(selectedStudent.course),
+      readmittedSemester: selectedStudent.readmittedSemester || 0,
+      allowZeroPaperCohortCheck: /synced from aknu|discontinued check/i.test(
+        selectedStudent.lastSynced || '',
+      ),
+    });
+  }, [cohortProgressMap, selectedStudent, studentResults]);
 
   const linkedReadmissionOrder = useMemo(() => {
     if (!selectedStudent) return null;
@@ -1810,6 +1855,124 @@ export const StudentDetailsView: React.FC = () => {
                 </dl>
               </div>
             </div>
+          </section>
+
+          {/* Exam & Supplementary Fees */}
+          <section
+            aria-labelledby="sec-student-exam-fees"
+            className="bg-light-surface-container-lowest border border-light-outline-variant rounded p-gutter-md flex flex-col gap-gutter-sm"
+          >
+            <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-gutter-sm pb-gutter-sm border-b border-light-outline-variant">
+              <div>
+                <h2 id="sec-student-exam-fees" className="font-title text-title-md text-light-on-surface">
+                  Exam Fees
+                </h2>
+                <p className="font-body text-body-md text-light-on-surface-variant">
+                  Regular and supplementary examination fee receipts synced from the fee counter.
+                  {examFeesLastSynced
+                    ? ` Last synced: ${new Date(examFeesLastSynced).toLocaleString('en-IN')}`
+                    : ''}
+                </p>
+              </div>
+              <div className="flex flex-wrap items-center gap-gutter-xs shrink-0">
+                <span className="inline-flex items-center px-2.5 py-1 rounded-xs bg-light-surface-container-low border border-light-outline-variant font-label text-label-md text-light-primary tabular-nums">
+                  Total paid: ₹{studentExamFeeTotals.total.toLocaleString('en-IN')}
+                </span>
+                {studentExamFeeTotals.regular > 0 && (
+                  <span className="inline-flex items-center px-2.5 py-1 rounded-xs bg-success-container text-on-success-container font-label text-label-md tabular-nums">
+                    Regular: ₹{studentExamFeeTotals.regular.toLocaleString('en-IN')}
+                  </span>
+                )}
+                {studentExamFeeTotals.supplementary > 0 && (
+                  <span className="inline-flex items-center px-2.5 py-1 rounded-xs bg-warning-container text-on-warning-container font-label text-label-md tabular-nums">
+                    Supply: ₹{studentExamFeeTotals.supplementary.toLocaleString('en-IN')}
+                  </span>
+                )}
+              </div>
+            </div>
+
+            {examFeesError ? (
+              <div className="px-3 py-2.5 rounded-sm bg-light-error-container border border-light-error/30 text-light-on-error-container flex flex-wrap items-center justify-between gap-gutter-sm">
+                <span className="font-body text-body-md">Unable to load exam fee receipts: {examFeesError}</span>
+                <button
+                  type="button"
+                  onClick={() => void refreshExamFees().catch(() => undefined)}
+                  className="px-2.5 py-1 rounded-sm bg-light-primary text-light-on-primary font-label text-label-md cursor-pointer"
+                >
+                  Retry
+                </button>
+              </div>
+            ) : studentExamFees.length === 0 ? (
+              <p className="font-body text-body-md text-light-on-surface-variant py-2">
+                No regular or supplementary exam fee payments recorded for this student yet.
+              </p>
+            ) : (
+              <div className="overflow-x-auto">
+                <table className="w-full border-collapse text-left">
+                  <thead>
+                    <tr className="bg-light-surface-container-low border-b border-light-outline-variant">
+                      <th scope="col" className="px-3 py-2 font-label text-label-md text-light-on-surface-variant uppercase">Date</th>
+                      <th scope="col" className="px-3 py-2 font-label text-label-md text-light-on-surface-variant uppercase">Receipt No</th>
+                      <th scope="col" className="px-3 py-2 font-label text-label-md text-light-on-surface-variant uppercase">Academic Year</th>
+                      <th scope="col" className="px-3 py-2 font-label text-label-md text-light-on-surface-variant uppercase">Fee Head</th>
+                      <th scope="col" className="px-3 py-2 font-label text-label-md text-light-on-surface-variant uppercase">Type</th>
+                      <th scope="col" className="px-3 py-2 font-label text-label-md text-light-on-surface-variant uppercase">Mode / Ref</th>
+                      <th scope="col" className="px-3 py-2 font-label text-label-md text-light-on-surface-variant uppercase">Counter</th>
+                      <th scope="col" className="px-3 py-2 font-label text-label-md text-light-on-surface-variant uppercase text-right">Amount</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-light-outline-variant">
+                    {studentExamFees.map((fee) => (
+                      <tr key={fee.id} className="hover:bg-light-surface-container-low">
+                        <td className="px-3 py-2 font-mono text-mono-md text-light-on-surface-variant tabular-nums whitespace-nowrap">
+                          {fee.receiptDate || '—'}
+                        </td>
+                        <td className="px-3 py-2 font-mono text-mono-md text-light-primary tabular-nums whitespace-nowrap">
+                          {fee.receiptNo || '—'}
+                        </td>
+                        <td className="px-3 py-2 font-mono text-mono-md text-light-on-surface tabular-nums whitespace-nowrap">
+                          {fee.academicYear || '—'}
+                        </td>
+                        <td className="px-3 py-2 font-body text-body-md text-light-on-surface whitespace-nowrap">
+                          {fee.feeHead}
+                        </td>
+                        <td className="px-3 py-2 whitespace-nowrap">
+                          <span
+                            className={`inline-flex items-center px-2 py-0.5 rounded-xs font-label text-label-md ${
+                              fee.feeType === 'Regular'
+                                ? 'bg-success-container text-on-success-container'
+                                : 'bg-warning-container text-on-warning-container'
+                            }`}
+                          >
+                            {fee.feeType}
+                          </span>
+                        </td>
+                        <td className="px-3 py-2 font-body text-body-md text-light-on-surface-variant whitespace-nowrap">
+                          {fee.paymentMode || '—'}
+                          {fee.paymentRef ? ` · ${fee.paymentRef}` : ''}
+                        </td>
+                        <td className="px-3 py-2 font-body text-body-md text-light-on-surface-variant whitespace-nowrap">
+                          {fee.counter || '—'}
+                        </td>
+                        <td className="px-3 py-2 font-mono text-mono-md text-light-on-surface font-semibold text-right tabular-nums whitespace-nowrap">
+                          ₹{Number(fee.amount || 0).toLocaleString('en-IN')}
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                  <tfoot>
+                    <tr className="bg-light-surface-container-low border-t border-light-outline-variant">
+                      <td colSpan={7} className="px-3 py-2 font-label text-label-md text-light-on-surface text-right">
+                        Total Exam Fees Paid ({studentExamFees.length} receipt{studentExamFees.length === 1 ? '' : 's'})
+                      </td>
+                      <td className="px-3 py-2 font-mono text-mono-md text-light-primary font-semibold text-right tabular-nums whitespace-nowrap">
+                        ₹{studentExamFeeTotals.total.toLocaleString('en-IN')}
+                      </td>
+                    </tr>
+                  </tfoot>
+                </table>
+              </div>
+            )}
           </section>
 
           {/* Record Metadata & Isolated Destructive Action */}

@@ -7,4 +7,10 @@ coverage/
 .env*
 !.env.example
 data/
+data/
+backups/
+.env
 
+data/
+backups/
+.env

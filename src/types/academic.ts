@@ -5,6 +5,7 @@ export type NavPage =
   | 'student-details'
   | 'results'
   | 'exams'
+  | 'exam-fees'
   | 'automation'
   | 'local-ai'
   | 'corrections'
@@ -409,4 +410,57 @@ export interface ParsedTimetableResponse {
   candidates: ParsedTimetableCandidate[];
 }
 
+export type ExamFeeHead = 'Exam Fee' | 'UG Exam Fee' | 'UG Supply Fee';
+export type ExamFeeType = 'Regular' | 'Supplementary';
+
+export interface ExamFeeRecord {
+  id: string;
+  receiptId: string;
+  receiptNo: string;
+  receiptDate: string; // YYYY-MM-DD
+  academicYear: string; // e.g. 2026-27
+  feeHead: ExamFeeHead;
+  feeType: ExamFeeType;
+  amount: number;
+  paymentMode: string;
+  paymentRef: string;
+  counter: string;
+  rollNo: string;
+  studentName: string;
+  fatherName: string;
+  course: string;
+  batch: string;
+  feeStudentId: string;
+  matchedStudentId: string;
+  matched: boolean;
+  source: string;
+  syncedAt: string;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface ExamFeesSummaryBucket {
+  key: string;
+  count: number;
+  amount: number;
+  regularAmount?: number;
+  supplementaryAmount?: number;
+  studentsCount?: number;
+}
+
+export interface ExamFeesSummaryResponse {
+  totalAmount: number;
+  totalCount: number;
+  regularAmount: number;
+  regularCount: number;
+  supplementaryAmount: number;
+  supplementaryCount: number;
+  uniqueStudentsCount: number;
+  unmatchedCount: number;
+  lastSynced: string | null;
+  byFeeType: ExamFeesSummaryBucket[];
+  byAcademicYear: ExamFeesSummaryBucket[];
+  byCourse: ExamFeesSummaryBucket[];
+  byBatch: ExamFeesSummaryBucket[];
+}
 
