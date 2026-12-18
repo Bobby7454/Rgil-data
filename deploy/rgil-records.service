@@ -11,7 +11,7 @@ WorkingDirectory=/opt/rgil-records
 Environment=NODE_ENV=production
 EnvironmentFile=-/opt/rgil-records/.env
 ExecStartPre=+/bin/sh -c 'mkdir -p /opt/rgil-records/data /opt/rgil-records/backups && chown rgil:rgil /opt/rgil-records/data /opt/rgil-records/backups'
-ExecStart=/usr/bin/node /opt/rgil-records/server.ts
+ExecStart=/opt/rgil-records/node_modules/.bin/tsx /opt/rgil-records/server.ts
 Restart=always
 RestartSec=5
 StandardOutput=journal
