@@ -1833,6 +1833,132 @@ STRICT RULES:
   };
 }
 
+export interface NotificationLlmPatch {
+  usedLlm: boolean;
+  reference?: string;
+  title?: string;
+  sessionLabel?: string;
+  programmes?: Array<'LLB' | 'BALLB' | 'BBALLB'>;
+  semesters?: number[];
+  regularFee?: number | null;
+  backlogPerPaperFee?: number | null;
+  backlogMaxFee?: number | null;
+  registrationFee?: number | null;
+  lastChanceRules?: Array<{ year: number; programme: 'LLB' | 'BALLB' | 'BBALLB'; note: string }>;
+}
+
+export async function enhanceNotificationParseWithLocalLlm(options: {
+  extractedText: string;
+  needsFields: {
+    reference: boolean;
+    title: boolean;
+    sessionLabel: boolean;
+    programmes: boolean;
+    semesters: boolean;
+    fees: boolean;
+    lastChance: boolean;
+  };
+}): Promise<NotificationLlmPatch> {
+  const { extractedText, needsFields } = options;
+  const anyNeeded = Object.values(needsFields).some(Boolean);
+  if (!anyNeeded || String(extractedText || '').trim().length < 40) {
+    return { usedLlm: false };
+  }
+
+  const status = await checkLocalLlmStatus();
+  if (!status.online || !status.modelInstalled || isOllamaCircuitOpen()) {
+    return { usedLlm: false };
+  }
+
+  const resp = await ollamaCall(
+    'notice',
+    [
+      {
+        role: 'system',
+        content: `You extract ONLY missing fields from an Indian university law exam notification text.
+Return ONLY valid JSON with keys:
+{
+  "reference": "string or empty",
+  "title": "concise notification title or empty",
+  "sessionLabel": "e.g. Dec 2026 or empty",
+  "programmes": ["LLB" | "BALLB" | "BBALLB"],
+  "semesters": [1..10 integers],
+  "regularFee": number or null,
+  "backlogPerPaperFee": number or null,
+  "backlogMaxFee": number or null,
+  "registrationFee": number or null,
+  "lastChanceRules": [{ "year": 2022, "programme": "LLB"|"BALLB"|"BBALLB", "note": "string" }]
+}
+Do NOT return any dates for form inputs. Only include values actually found in the text.`,
+      },
+      {
+        role: 'user',
+        content: `Document text:\n${extractedText.slice(0, 6500)}`,
+      },
+    ],
+    { format: 'json', temperature: 0.1, maxTokens: 700 },
+  );
+
+  if (!resp.ok) {
+    return { usedLlm: false };
+  }
+
+  const parsed = safeParseJsonObject(resp.text);
+  if (!parsed) {
+    return { usedLlm: false };
+  }
+
+  const numOrNull = (val: unknown): number | null => {
+    if (val === null || val === undefined || val === '') return null;
+    const n = Number(val);
+    return Number.isFinite(n) && n >= 0 ? n : null;
+  };
+
+  const programmes = Array.isArray(parsed.programmes)
+    ? parsed.programmes.filter(
+        (p): p is 'LLB' | 'BALLB' | 'BBALLB' => p === 'LLB' || p === 'BALLB' || p === 'BBALLB',
+      )
+    : undefined;
+
+  const semesters = Array.isArray(parsed.semesters)
+    ? parsed.semesters
+        .map((s) => Number(s))
+        .filter((s) => Number.isInteger(s) && s >= 1 && s <= 10)
+    : undefined;
+
+  const lastChanceRules = Array.isArray(parsed.lastChanceRules)
+    ? parsed.lastChanceRules
+        .filter(
+          (r): r is { year: number; programme: 'LLB' | 'BALLB' | 'BBALLB'; note: string } =>
+            Boolean(r) &&
+            typeof r === 'object' &&
+            Number.isInteger(Number((r as Record<string, unknown>).year)) &&
+            (['LLB', 'BALLB', 'BBALLB'] as const).includes(
+              String((r as Record<string, unknown>).programme) as 'LLB' | 'BALLB' | 'BBALLB',
+            ),
+        )
+        .map((r) => ({
+          year: Number(r.year),
+          programme: r.programme,
+          note: String(r.note || '').trim() || `Last chance for ${r.year} admitted ${r.programme} batch`,
+        }))
+    : undefined;
+
+  return {
+    usedLlm: true,
+    reference: typeof parsed.reference === 'string' ? parsed.reference.trim() : undefined,
+    title: typeof parsed.title === 'string' ? parsed.title.trim() : undefined,
+    sessionLabel: typeof parsed.sessionLabel === 'string' ? parsed.sessionLabel.trim() : undefined,
+    programmes,
+    semesters,
+    regularFee: numOrNull(parsed.regularFee),
+    backlogPerPaperFee: numOrNull(parsed.backlogPerPaperFee),
+    backlogMaxFee: numOrNull(parsed.backlogMaxFee),
+    registrationFee: numOrNull(parsed.registrationFee),
+    lastChanceRules,
+  };
+}
+
 export function hashPromptKey(input: string): string {
   return crypto.createHash('sha1').update(input).digest('hex').slice(0, 12);
 }

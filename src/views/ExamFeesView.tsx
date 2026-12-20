@@ -1,6 +1,8 @@
-import React, { useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import { TableSkeletonRows } from '../components/RecordsLoadingState';
 import { useRecords } from '../context/RecordsContext';
+import { useRouteRestoration } from '../hooks/useRouteRestoration';
+import { parseEnumParam, parsePositiveIntParam } from '../utils/navigationState';
 import { normProgramme } from '../data/aknuCatalog';
 import {
   normalizeAcademicYear,
@@ -10,6 +12,26 @@ import type { ExamFeeHead, ExamFeeRecord, ExamFeeType } from '../types/academic'
 import { exportExamFeesCsv, exportExamFeesExcel } from '../utils/spreadsheet';
 
 const PAGE_SIZE = 15;
+const VALID_FEE_TYPES = ['All', 'Regular', 'Supplementary'] as const;
+const VALID_FEE_HEADS = ['All', 'Exam Fee', 'UG Exam Fee', 'UG Supply Fee'] as const;
+const VALID_MATCH_FILTERS = ['All', 'Matched', 'Unmatched'] as const;
+const VALID_SORT_FIELDS = [
+  'rollNo',
+  'studentName',
+  'course',
+  'batch',
+  'academicYear',
+  'feeHead',
+  'feeType',
+  'amount',
+  'receiptNo',
+  'receiptDate',
+  'paymentMode',
+  'paymentRef',
+  'counter',
+] as const;
+const VALID_SORT_DIRS = ['asc', 'desc'] as const;
+const ISO_DATE_RE = /^\d{4}-\d{2}-\d{2}$/;
 
 type ExamFeeSortField =
   | 'rollNo'
@@ -57,32 +79,75 @@ function cleanRoll(raw?: string | null): string {
 const FEE_HEAD_OPTIONS: ExamFeeHead[] = ['Exam Fee', 'UG Exam Fee', 'UG Supply Fee'];
 const FEE_TYPE_OPTIONS: ExamFeeType[] = ['Regular', 'Supplementary'];
 
-export const ExamFeesView: React.FC = () => {
+export const ExamFeesView: React.FC<{ embedded?: boolean }> = () => {
   const {
     examFees,
     examFeesLastSynced,
     examFeesError,
     refreshExamFees,
     isLoadingRecords,
+    currentRoute,
+    historyState,
+    navigationNonce,
     navigate,
+    updateRouteQuery,
+    consumeRowHighlight,
+    resetRouteFilters,
     hasPermission,
     showToast,
   } = useRecords();
   const canExport = hasPermission('canExport');
 
-  const [search, setSearch] = useState('');
-  const [course, setCourse] = useState('All courses');
-  const [batch, setBatch] = useState('All batches');
-  const [academicYear, setAcademicYear] = useState('All years');
-  const [feeType, setFeeType] = useState<'All' | ExamFeeType>('All');
-  const [feeHead, setFeeHead] = useState<'All' | ExamFeeHead>('All');
-  const [matchFilter, setMatchFilter] = useState<'All' | 'Matched' | 'Unmatched'>('All');
-  const [dateFrom, setDateFrom] = useState('');
-  const [dateTo, setDateTo] = useState('');
-  const [sortField, setSortField] = useState<ExamFeeSortField>('receiptDate');
-  const [sortDir, setSortDir] = useState<'asc' | 'desc'>('desc');
-  const [page, setPage] = useState(1);
+  const isLedgerRoute = currentRoute.routeKey === 'exams/fee-ledger';
+  const qObj = useMemo(
+    () => (isLedgerRoute ? currentRoute.query : {}),
+    [isLedgerRoute, currentRoute.query],
+  );
+
+  const search = qObj.q || '';
+  const [searchInput, setSearchInput] = useState(search);
+
+  useEffect(() => {
+    setSearchInput((prev) => (prev.trim() === search ? prev : search));
+  }, [search, navigationNonce]);
+
+  const course = qObj.course || 'All courses';
+  const batch = qObj.batch || 'All batches';
+  const academicYear = qObj.ay || 'All years';
+  const feeType: 'All' | ExamFeeType = parseEnumParam(qObj.type, VALID_FEE_TYPES, 'All');
+  const feeHead: 'All' | ExamFeeHead = parseEnumParam(qObj.head, VALID_FEE_HEADS, 'All');
+  const matchFilter: 'All' | 'Matched' | 'Unmatched' = parseEnumParam(
+    qObj.matched,
+    VALID_MATCH_FILTERS,
+    'All',
+  );
+  const dateFrom = qObj.from && ISO_DATE_RE.test(qObj.from) ? qObj.from : '';
+  const dateTo = qObj.to && ISO_DATE_RE.test(qObj.to) ? qObj.to : '';
+  const sortField: ExamFeeSortField = parseEnumParam(
+    qObj.sort,
+    VALID_SORT_FIELDS,
+    'receiptDate',
+  );
+  const sortDir: 'asc' | 'desc' = parseEnumParam(qObj.dir, VALID_SORT_DIRS, 'desc');
+  const page = parsePositiveIntParam(qObj.page, 1);
+
   const [refreshing, setRefreshing] = useState(false);
+
+  const updateLedgerQuery = useCallback(
+    (patch: Record<string, string | number | boolean | null | undefined>) => {
+      if (!isLedgerRoute) return;
+      updateRouteQuery({ ...qObj, ...patch });
+    },
+    [isLedgerRoute, qObj, updateRouteQuery],
+  );
+
+  useRouteRestoration({
+    routeKey: 'exams/fee-ledger',
+    ready: !(isLoadingRecords && examFees.length === 0),
+    historyState,
+    navigationNonce,
+    onConsumeHighlight: consumeRowHighlight,
+  });
 
   const handleRefresh = async () => {
     setRefreshing(true);
@@ -97,13 +162,17 @@ export const ExamFeesView: React.FC = () => {
   };
 
   const toggleSort = (field: ExamFeeSortField) => {
-    setPage(1);
     if (sortField === field) {
-      setSortDir((prev) => (prev === 'asc' ? 'desc' : 'asc'));
+      const nextDir = sortDir === 'asc' ? 'desc' : 'asc';
+      updateLedgerQuery({ dir: nextDir === 'desc' && field === 'receiptDate' ? undefined : nextDir, page: undefined });
       return;
     }
-    setSortField(field);
-    setSortDir(field === 'amount' || field === 'receiptDate' ? 'desc' : 'asc');
+    const nextDir = field === 'amount' || field === 'receiptDate' ? 'desc' : 'asc';
+    updateLedgerQuery({
+      sort: field === 'receiptDate' ? undefined : field,
+      dir: nextDir,
+      page: undefined,
+    });
   };
 
   const courseOptions = useMemo(() => {
@@ -245,21 +314,19 @@ export const ExamFeesView: React.FC = () => {
   );
 
   const resetFilters = () => {
-    setSearch('');
-    setCourse('All courses');
-    setBatch('All batches');
-    setAcademicYear('All years');
-    setFeeType('All');
-    setFeeHead('All');
-    setMatchFilter('All');
-    setDateFrom('');
-    setDateTo('');
-    setPage(1);
+    setSearchInput('');
+    resetRouteFilters('exams/fee-ledger');
   };
 
   const handleRowOpen = (item: ExamFeeRecord) => {
     if (item.matched && item.matchedStudentId) {
-      navigate('student-details', { studentId: item.matchedStudentId });
+      navigate('student-details', {
+        studentId: item.matchedStudentId,
+        rowId: item.id,
+        peerStudentIds: sortedFiltered
+          .filter((r) => r.matched && r.matchedStudentId)
+          .map((r) => r.matchedStudentId as string),
+      });
     }
   };
 
@@ -282,15 +349,74 @@ export const ExamFeesView: React.FC = () => {
   return (
     <div className="flex flex-col gap-gutter-md">
       {/* Header */}
-      <header className="flex flex-col lg:flex-row lg:items-center lg:justify-between gap-gutter-md pb-gutter-sm border-b border-light-outline-variant">
-        <div>
-          <h1 className="font-headline text-headline-lg text-light-on-surface text-balance">
-            Exam Fees
-          </h1>
-          <div className="flex flex-wrap items-center gap-x-gutter-md gap-y-1 mt-0.5">
-            <p className="font-body text-body-md text-light-on-surface-variant text-pretty">
-              Regular and Supplementary exam fee receipts synced from the college fee counter.
-            </p>
+      {currentRoute.rawHash.startsWith('#/exam-fees') ? (
+        <header className="flex flex-col lg:flex-row lg:items-center lg:justify-between gap-gutter-md pb-gutter-sm border-b border-light-outline-variant">
+          <div>
+            <h1 className="font-headline text-headline-lg text-light-on-surface text-balance">
+              Exam Fees
+            </h1>
+            <div className="flex flex-wrap items-center gap-x-gutter-md gap-y-1 mt-0.5">
+              <p className="font-body text-body-md text-light-on-surface-variant text-pretty">
+                Regular and Supplementary exam fee receipts synced from the college fee counter.
+              </p>
+              <span className="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-xs bg-light-surface-container-low border border-light-outline-variant font-label text-label-md text-light-primary tabular-nums">
+                <span className="material-symbols-outlined text-[15px]" aria-hidden="true">
+                  sync
+                </span>
+                <span>Last synced: {formatSyncTimestamp(examFeesLastSynced)}</span>
+              </span>
+            </div>
+          </div>
+
+          <div className="flex flex-wrap items-center gap-gutter-xs shrink-0">
+            <button
+              type="button"
+              disabled={refreshing}
+              onClick={() => void handleRefresh()}
+              className="inline-flex items-center gap-gutter-xs px-3 py-2 rounded-sm bg-light-surface-container-lowest text-light-primary border border-light-outline-variant hover:bg-light-surface-container-low disabled:opacity-60 cursor-pointer"
+            >
+              <span className={`material-symbols-outlined text-[18px] ${refreshing ? 'animate-spin' : ''}`} aria-hidden="true">
+                refresh
+              </span>
+              <span className="font-label text-label-md whitespace-nowrap">
+                {refreshing ? 'Refreshing...' : 'Refresh'}
+              </span>
+            </button>
+
+            {canExport && (
+              <>
+                <button
+                  type="button"
+                  disabled={sortedFiltered.length === 0}
+                  onClick={() => exportExamFeesCsv(sortedFiltered)}
+                  className="inline-flex items-center gap-gutter-xs px-3 py-2 rounded-sm bg-light-surface-container-lowest text-light-primary border border-light-outline-variant hover:bg-light-surface-container-low disabled:opacity-50 disabled:cursor-not-allowed cursor-pointer"
+                >
+                  <span className="material-symbols-outlined text-[18px]" aria-hidden="true">
+                    csv
+                  </span>
+                  <span className="font-label text-label-md whitespace-nowrap">Export CSV</span>
+                </button>
+                <button
+                  type="button"
+                  disabled={sortedFiltered.length === 0}
+                  onClick={() => exportExamFeesExcel(sortedFiltered)}
+                  className="inline-flex items-center gap-gutter-xs px-3 py-2 rounded-sm bg-light-primary text-light-on-primary hover:bg-light-primary-container disabled:opacity-50 disabled:cursor-not-allowed cursor-pointer"
+                >
+                  <span className="material-symbols-outlined text-[18px]" aria-hidden="true">
+                    download
+                  </span>
+                  <span className="font-label text-label-md whitespace-nowrap">Export Excel</span>
+                </button>
+              </>
+            )}
+          </div>
+        </header>
+      ) : (
+        <div className="flex flex-wrap items-center justify-between gap-gutter-sm px-4 py-3 rounded-sm bg-light-surface-container-lowest border border-light-outline-variant">
+          <div className="flex flex-wrap items-center gap-gutter-sm">
+            <span className="font-title text-title-sm text-light-primary">
+              Fee Counter Receipts Ledger
+            </span>
             <span className="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-xs bg-light-surface-container-low border border-light-outline-variant font-label text-label-md text-light-primary tabular-nums">
               <span className="material-symbols-outlined text-[15px]" aria-hidden="true">
                 sync
@@ -298,51 +424,49 @@ export const ExamFeesView: React.FC = () => {
               <span>Last synced: {formatSyncTimestamp(examFeesLastSynced)}</span>
             </span>
           </div>
+          <div className="flex flex-wrap items-center gap-gutter-xs shrink-0">
+            <button
+              type="button"
+              disabled={refreshing}
+              onClick={() => void handleRefresh()}
+              className="inline-flex items-center gap-gutter-xs px-3 py-1.5 rounded-sm bg-light-surface-container-lowest text-light-primary border border-light-outline-variant hover:bg-light-surface-container-low disabled:opacity-60 cursor-pointer"
+            >
+              <span className={`material-symbols-outlined text-[17px] ${refreshing ? 'animate-spin' : ''}`} aria-hidden="true">
+                refresh
+              </span>
+              <span className="font-label text-label-md whitespace-nowrap">
+                {refreshing ? 'Refreshing...' : 'Refresh'}
+              </span>
+            </button>
+            {canExport && (
+              <>
+                <button
+                  type="button"
+                  disabled={sortedFiltered.length === 0}
+                  onClick={() => exportExamFeesCsv(sortedFiltered)}
+                  className="inline-flex items-center gap-gutter-xs px-3 py-1.5 rounded-sm bg-light-surface-container-lowest text-light-primary border border-light-outline-variant hover:bg-light-surface-container-low disabled:opacity-50 disabled:cursor-not-allowed cursor-pointer"
+                >
+                  <span className="material-symbols-outlined text-[17px]" aria-hidden="true">
+                    csv
+                  </span>
+                  <span className="font-label text-label-md whitespace-nowrap">Export CSV</span>
+                </button>
+                <button
+                  type="button"
+                  disabled={sortedFiltered.length === 0}
+                  onClick={() => exportExamFeesExcel(sortedFiltered)}
+                  className="inline-flex items-center gap-gutter-xs px-3 py-1.5 rounded-sm bg-light-primary text-light-on-primary hover:bg-light-primary-container disabled:opacity-50 disabled:cursor-not-allowed cursor-pointer"
+                >
+                  <span className="material-symbols-outlined text-[17px]" aria-hidden="true">
+                    download
+                  </span>
+                  <span className="font-label text-label-md whitespace-nowrap">Export Excel</span>
+                </button>
+              </>
+            )}
+          </div>
         </div>
-
-        <div className="flex flex-wrap items-center gap-gutter-xs shrink-0">
-          <button
-            type="button"
-            disabled={refreshing}
-            onClick={() => void handleRefresh()}
-            className="inline-flex items-center gap-gutter-xs px-3 py-2 rounded-sm bg-light-surface-container-lowest text-light-primary border border-light-outline-variant hover:bg-light-surface-container-low disabled:opacity-60 cursor-pointer"
-          >
-            <span className={`material-symbols-outlined text-[18px] ${refreshing ? 'animate-spin' : ''}`} aria-hidden="true">
-              refresh
-            </span>
-            <span className="font-label text-label-md whitespace-nowrap">
-              {refreshing ? 'Refreshing...' : 'Refresh'}
-            </span>
-          </button>
-
-          {canExport && (
-            <>
-              <button
-                type="button"
-                disabled={sortedFiltered.length === 0}
-                onClick={() => exportExamFeesCsv(sortedFiltered)}
-                className="inline-flex items-center gap-gutter-xs px-3 py-2 rounded-sm bg-light-surface-container-lowest text-light-primary border border-light-outline-variant hover:bg-light-surface-container-low disabled:opacity-50 disabled:cursor-not-allowed cursor-pointer"
-              >
-                <span className="material-symbols-outlined text-[18px]" aria-hidden="true">
-                  csv
-                </span>
-                <span className="font-label text-label-md whitespace-nowrap">Export CSV</span>
-              </button>
-              <button
-                type="button"
-                disabled={sortedFiltered.length === 0}
-                onClick={() => exportExamFeesExcel(sortedFiltered)}
-                className="inline-flex items-center gap-gutter-xs px-3 py-2 rounded-sm bg-light-primary text-light-on-primary hover:bg-light-primary-container disabled:opacity-50 disabled:cursor-not-allowed cursor-pointer"
-              >
-                <span className="material-symbols-outlined text-[18px]" aria-hidden="true">
-                  download
-                </span>
-                <span className="font-label text-label-md whitespace-nowrap">Export Excel</span>
-              </button>
-            </>
-          )}
-        </div>
-      </header>
+      )}
 
       {/* Server Error Alert */}
       {examFeesError && (
@@ -439,10 +563,11 @@ export const ExamFeesView: React.FC = () => {
               </span>
               <input
                 type="search"
-                value={search}
+                value={searchInput}
                 onChange={(e) => {
-                  setSearch(e.target.value);
-                  setPage(1);
+                  const raw = e.target.value;
+                  setSearchInput(raw);
+                  updateLedgerQuery({ q: raw.trim() || undefined, page: undefined });
                 }}
                 placeholder="Name, roll no., receipt no."
                 className="w-full pl-9 pr-3 py-2 rounded-sm bg-light-surface-container-lowest border border-light-outline-variant text-light-on-surface font-body text-body-md focus:border-light-primary focus:ring-1 focus:ring-light-primary"
@@ -455,9 +580,12 @@ export const ExamFeesView: React.FC = () => {
             <select
               value={course}
               onChange={(e) => {
-                setCourse(e.target.value);
-                setBatch('All batches');
-                setPage(1);
+                const v = e.target.value;
+                updateLedgerQuery({
+                  course: v === 'All courses' ? undefined : v,
+                  batch: undefined,
+                  page: undefined,
+                });
               }}
               className="w-full px-3 py-2 rounded-sm bg-light-surface-container-lowest border border-light-outline-variant text-light-on-surface font-body text-body-md"
             >
@@ -475,8 +603,11 @@ export const ExamFeesView: React.FC = () => {
             <select
               value={batch}
               onChange={(e) => {
-                setBatch(e.target.value);
-                setPage(1);
+                const v = e.target.value;
+                updateLedgerQuery({
+                  batch: v === 'All batches' ? undefined : v,
+                  page: undefined,
+                });
               }}
               className="w-full px-3 py-2 rounded-sm bg-light-surface-container-lowest border border-light-outline-variant text-light-on-surface font-body text-body-md"
             >
@@ -494,8 +625,11 @@ export const ExamFeesView: React.FC = () => {
             <select
               value={academicYear}
               onChange={(e) => {
-                setAcademicYear(e.target.value);
-                setPage(1);
+                const v = e.target.value;
+                updateLedgerQuery({
+                  ay: v === 'All years' ? undefined : v,
+                  page: undefined,
+                });
               }}
               className="w-full px-3 py-2 rounded-sm bg-light-surface-container-lowest border border-light-outline-variant text-light-on-surface font-body text-body-md"
             >
@@ -513,8 +647,11 @@ export const ExamFeesView: React.FC = () => {
             <select
               value={feeType}
               onChange={(e) => {
-                setFeeType(e.target.value as 'All' | ExamFeeType);
-                setPage(1);
+                const v = e.target.value;
+                updateLedgerQuery({
+                  type: v === 'All' ? undefined : v,
+                  page: undefined,
+                });
               }}
               className="w-full px-3 py-2 rounded-sm bg-light-surface-container-lowest border border-light-outline-variant text-light-on-surface font-body text-body-md"
             >
@@ -534,8 +671,11 @@ export const ExamFeesView: React.FC = () => {
             <select
               value={feeHead}
               onChange={(e) => {
-                setFeeHead(e.target.value as 'All' | ExamFeeHead);
-                setPage(1);
+                const v = e.target.value;
+                updateLedgerQuery({
+                  head: v === 'All' ? undefined : v,
+                  page: undefined,
+                });
               }}
               className="w-full px-3 py-2 rounded-sm bg-light-surface-container-lowest border border-light-outline-variant text-light-on-surface font-body text-body-md"
             >
@@ -553,8 +693,11 @@ export const ExamFeesView: React.FC = () => {
             <select
               value={matchFilter}
               onChange={(e) => {
-                setMatchFilter(e.target.value as 'All' | 'Matched' | 'Unmatched');
-                setPage(1);
+                const v = e.target.value;
+                updateLedgerQuery({
+                  matched: v === 'All' ? undefined : v,
+                  page: undefined,
+                });
               }}
               className="w-full px-3 py-2 rounded-sm bg-light-surface-container-lowest border border-light-outline-variant text-light-on-surface font-body text-body-md"
             >
@@ -570,8 +713,10 @@ export const ExamFeesView: React.FC = () => {
               type="date"
               value={dateFrom}
               onChange={(e) => {
-                setDateFrom(e.target.value);
-                setPage(1);
+                updateLedgerQuery({
+                  from: e.target.value || undefined,
+                  page: undefined,
+                });
               }}
               className="w-full px-3 py-2 rounded-sm bg-light-surface-container-lowest border border-light-outline-variant text-light-on-surface font-mono text-mono-md"
             />
@@ -583,8 +728,10 @@ export const ExamFeesView: React.FC = () => {
               type="date"
               value={dateTo}
               onChange={(e) => {
-                setDateTo(e.target.value);
-                setPage(1);
+                updateLedgerQuery({
+                  to: e.target.value || undefined,
+                  page: undefined,
+                });
               }}
               className="w-full px-3 py-2 rounded-sm bg-light-surface-container-lowest border border-light-outline-variant text-light-on-surface font-mono text-mono-md"
             />
@@ -592,11 +739,11 @@ export const ExamFeesView: React.FC = () => {
 
           <button
             type="button"
-            disabled={!hasActiveFilters}
+            disabled={!hasActiveFilters && sortField === 'receiptDate' && sortDir === 'desc' && page === 1}
             onClick={resetFilters}
             className="px-3 py-2 rounded-sm border border-light-outline-variant text-light-primary hover:bg-light-surface-container-low disabled:opacity-50 disabled:cursor-not-allowed font-label text-label-md cursor-pointer whitespace-nowrap"
           >
-            Reset
+            Reset filters
           </button>
         </div>
       </section>
@@ -611,8 +758,7 @@ export const ExamFeesView: React.FC = () => {
             <button
               type="button"
               onClick={() => {
-                setMatchFilter('Unmatched');
-                setPage(1);
+                updateLedgerQuery({ matched: 'Unmatched', page: undefined });
               }}
               className="px-2.5 py-1 rounded-sm bg-light-primary text-light-on-primary font-label text-label-md cursor-pointer"
             >
@@ -693,6 +839,7 @@ export const ExamFeesView: React.FC = () => {
                   return (
                     <tr
                       key={item.id}
+                      data-nav-row-id={item.id}
                       onClick={() => handleRowOpen(item)}
                       title={
                         isUnmatched
@@ -780,7 +927,10 @@ export const ExamFeesView: React.FC = () => {
             <button
               type="button"
               disabled={safePage <= 1}
-              onClick={() => setPage((p) => Math.max(1, p - 1))}
+              onClick={() => {
+                const nextP = Math.max(1, safePage - 1);
+                updateLedgerQuery({ page: nextP <= 1 ? undefined : String(nextP) });
+              }}
               className="px-3 py-1 rounded-sm border border-light-outline-variant bg-light-surface-container-lowest text-light-primary hover:bg-light-surface-container disabled:bg-light-surface-container disabled:text-light-on-surface-variant disabled:cursor-not-allowed font-label text-label-md cursor-pointer"
             >
               Previous
@@ -788,7 +938,10 @@ export const ExamFeesView: React.FC = () => {
             <button
               type="button"
               disabled={safePage >= totalPages}
-              onClick={() => setPage((p) => Math.min(totalPages, p + 1))}
+              onClick={() => {
+                const nextP = Math.min(totalPages, safePage + 1);
+                updateLedgerQuery({ page: nextP <= 1 ? undefined : String(nextP) });
+              }}
               className="px-3 py-1 rounded-sm border border-light-outline-variant bg-light-surface-container-lowest text-light-primary hover:bg-light-surface-container disabled:bg-light-surface-container disabled:text-light-on-surface-variant disabled:cursor-not-allowed font-label text-label-md cursor-pointer"
             >
               Next

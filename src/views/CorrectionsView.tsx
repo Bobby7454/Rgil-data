@@ -1,9 +1,18 @@
 import React, { useMemo, useState } from 'react';
 import { useRecords } from '../context/RecordsContext';
+import { useRouteRestoration } from '../hooks/useRouteRestoration';
+import { parseEnumParam } from '../utils/navigationState';
 import type { IssueType, StudentRecord } from '../types/academic';
 
 type IssueFilter = 'All' | Exclude<IssueType, ''>;
 type MergeField = 'district' | 'caste' | 'admissionCategory';
+const VALID_ISSUE_FILTERS: readonly IssueFilter[] = [
+  'All',
+  'Missing Aadhaar',
+  'District variant',
+  'Missing mobile',
+  'Missing DOB',
+] as const;
 
 interface EditableCellProps {
   value: string;
@@ -62,10 +71,37 @@ const EditableCell: React.FC<EditableCellProps> = ({
 };
 
 export const CorrectionsView: React.FC = () => {
-  const { activeStudents, flaggedStudents, updateStudent, mergeFieldValues, autoTidyRecords, navigate, hasPermission } = useRecords();
+  const {
+    activeStudents,
+    flaggedStudents,
+    isLoadingRecords,
+    updateStudent,
+    mergeFieldValues,
+    autoTidyRecords,
+    currentRoute,
+    historyState,
+    navigationNonce,
+    navigate,
+    updateRouteQuery,
+    consumeRowHighlight,
+    resetRouteFilters,
+    hasPermission,
+  } = useRecords();
   const canEdit = hasPermission('canEdit');
-  const [filter, setFilter] = useState<IssueFilter>('All');
+  const qObj = useMemo(
+    () => (currentRoute.routeKey === 'corrections' ? currentRoute.query : {}),
+    [currentRoute.routeKey, currentRoute.query],
+  );
+  const filter: IssueFilter = parseEnumParam(qObj.issue, VALID_ISSUE_FILTERS, 'All');
   const [tidying, setTidying] = useState(false);
+
+  useRouteRestoration({
+    routeKey: 'corrections',
+    ready: !(isLoadingRecords && activeStudents.length === 0),
+    historyState,
+    navigationNonce,
+    onConsumeHighlight: consumeRowHighlight,
+  });
 
   const [mergeField, setMergeField] = useState<MergeField>('district');
   const [mergeTarget, setMergeTarget] = useState('Kakinada');
@@ -174,7 +210,12 @@ export const CorrectionsView: React.FC = () => {
             <button
               key={btn.key}
               type="button"
-              onClick={() => setFilter(btn.key)}
+              onClick={() =>
+                updateRouteQuery({
+                  ...qObj,
+                  issue: btn.key === 'All' ? undefined : btn.key,
+                })
+              }
               className={`inline-flex items-center gap-gutter-xs px-3 py-1.5 rounded-sm font-label text-label-md cursor-pointer transition-colors duration-state-change ${
                 active
                   ? 'bg-light-primary text-light-on-primary'
@@ -185,6 +226,15 @@ export const CorrectionsView: React.FC = () => {
             </button>
           );
         })}
+        {filter !== 'All' && (
+          <button
+            type="button"
+            onClick={() => resetRouteFilters('corrections')}
+            className="px-3 py-1.5 rounded-sm border border-light-outline-variant bg-light-surface-container-lowest text-light-primary hover:bg-light-surface-container-low font-label text-label-md cursor-pointer"
+          >
+            Reset filters
+          </button>
+        )}
       </div>
 
       {/* Inline Editable Grid */}
@@ -228,11 +278,17 @@ export const CorrectionsView: React.FC = () => {
                 </tr>
               ) : (
                 visibleRows.map((s) => (
-                  <tr key={s.id}>
+                  <tr key={s.id} data-nav-row-id={s.id}>
                     <td className="px-4 py-2.5 font-mono text-mono-md text-light-primary tabular-nums">
                       <button
                         type="button"
-                        onClick={() => navigate('student-details', { studentId: s.id })}
+                        onClick={() =>
+                          navigate('student-details', {
+                            studentId: s.id,
+                            rowId: s.id,
+                            peerStudentIds: visibleRows.map((r) => r.id),
+                          })
+                        }
                         className="hover:underline cursor-pointer"
                       >
                         {s.regNo}

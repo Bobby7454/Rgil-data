@@ -1,7 +1,9 @@
-import React, { useMemo, useState } from 'react';
+import React, { useCallback, useMemo, useState } from 'react';
 import * as XLSX from 'xlsx';
 import { LocalLlmPanel } from '../components/LocalLlmPanel';
 import { useRecords } from '../context/RecordsContext';
+import { useRouteRestoration } from '../hooks/useRouteRestoration';
+import { parseEnumParam } from '../utils/navigationState';
 import {
   analyzeExamTurnaround,
   buildOrganizationMatrix,
@@ -13,6 +15,9 @@ import {
   saveScholarshipRules,
   type ScholarshipRulesConfig,
 } from '../utils/offlineIntelligence';
+
+const VALID_AUTO_TABS = ['alerts', 'local-ai', 'scholarships', 'quality', 'matrix'] as const;
+const VALID_SCHOLARSHIP_FILTERS = ['unmarked', 'eligible', 'flagged'] as const;
 
 const CASTE_PRESETS = ['SC', 'ST', 'BC-A', 'BC-B', 'BC-C', 'BC-D', 'BC-E', 'EBC', 'KAPU', 'MINORITY', 'OC'];
 const QUOTA_PRESETS = ['Convener', 'Management', 'Spot'];
@@ -36,19 +41,43 @@ export const AutomationView: React.FC = () => {
     results,
     examSchedules,
     hasPermission,
+    currentRoute,
+    historyState,
+    navigationNonce,
     navigate,
+    updateRouteQuery,
+    consumeRowHighlight,
+    resetRouteFilters,
     bulkApplyStudentPatches,
     autoTidyRecords,
     showToast,
   } = useRecords();
 
   const canEdit = hasPermission('canEdit');
-  const [tab, setTab] = useState<'alerts' | 'local-ai' | 'scholarships' | 'quality' | 'matrix'>('alerts');
+  const qObj = useMemo(
+    () => (currentRoute.routeKey === 'automation' ? currentRoute.query : {}),
+    [currentRoute.routeKey, currentRoute.query],
+  );
+  const tab = parseEnumParam(qObj.tab, VALID_AUTO_TABS, 'alerts');
+  const scholarshipFilter = parseEnumParam(qObj.sch, VALID_SCHOLARSHIP_FILTERS, 'unmarked');
   const [rules, setRules] = useState<ScholarshipRulesConfig>(() => loadScholarshipRules());
   const [applyingAction, setApplyingAction] = useState<string | null>(null);
-  const [scholarshipFilter, setScholarshipFilter] = useState<'unmarked' | 'eligible' | 'flagged'>(
-    'unmarked',
+
+  const updateAutoQuery = useCallback(
+    (patch: Record<string, string | number | boolean | null | undefined>) => {
+      if (currentRoute.routeKey !== 'automation') return;
+      updateRouteQuery({ ...qObj, ...patch });
+    },
+    [currentRoute.routeKey, qObj, updateRouteQuery],
   );
+
+  useRouteRestoration({
+    routeKey: 'automation',
+    ready: true,
+    historyState,
+    navigationNonce,
+    onConsumeHighlight: consumeRowHighlight,
+  });
 
   const scholarshipReport = useMemo(
     () => evaluateScholarshipEligibility(activeStudents, rules),
@@ -189,7 +218,7 @@ export const AutomationView: React.FC = () => {
             <button
               key={item.id}
               type="button"
-              onClick={() => setTab(item.id)}
+              onClick={() => updateAutoQuery({ tab: item.id === 'alerts' ? undefined : item.id })}
               className={`px-3 py-1.5 rounded-xs font-label text-label-md transition-colors cursor-pointer ${
                 tab === item.id
                   ? 'bg-light-primary text-light-on-primary'
@@ -322,13 +351,14 @@ export const AutomationView: React.FC = () => {
                     <button
                       type="button"
                       onClick={() => {
-                        if (alert.id === 'unmarked-scholarship') setTab('scholarships');
-                        else if (
+                        if (alert.id === 'unmarked-scholarship') {
+                          updateAutoQuery({ tab: 'scholarships' });
+                        } else if (
                           alert.id === 'duplicate-records' ||
                           alert.id === 'batch-course-mismatch' ||
                           alert.id === 'stale-classifications'
                         ) {
-                          setTab('quality');
+                          updateAutoQuery({ tab: 'quality' });
                         } else {
                           navigate(alert.targetPage);
                         }
@@ -591,7 +621,7 @@ export const AutomationView: React.FC = () => {
               <div className="inline-flex rounded-sm border border-light-outline-variant p-0.5">
                 <button
                   type="button"
-                  onClick={() => setScholarshipFilter('unmarked')}
+                  onClick={() => updateAutoQuery({ sch: undefined })}
                   className={`px-3 py-1 text-xs font-semibold rounded-xs cursor-pointer ${
                     scholarshipFilter === 'unmarked'
                       ? 'bg-light-primary text-light-on-primary'
@@ -602,7 +632,7 @@ export const AutomationView: React.FC = () => {
                 </button>
                 <button
                   type="button"
-                  onClick={() => setScholarshipFilter('eligible')}
+                  onClick={() => updateAutoQuery({ sch: 'eligible' })}
                   className={`px-3 py-1 text-xs font-semibold rounded-xs cursor-pointer ${
                     scholarshipFilter === 'eligible'
                       ? 'bg-light-primary text-light-on-primary'
@@ -613,7 +643,7 @@ export const AutomationView: React.FC = () => {
                 </button>
                 <button
                   type="button"
-                  onClick={() => setScholarshipFilter('flagged')}
+                  onClick={() => updateAutoQuery({ sch: 'flagged' })}
                   className={`px-3 py-1 text-xs font-semibold rounded-xs cursor-pointer ${
                     scholarshipFilter === 'flagged'
                       ? 'bg-light-primary text-light-on-primary'
@@ -625,6 +655,15 @@ export const AutomationView: React.FC = () => {
               </div>
 
               <div className="flex items-center gap-2">
+                {scholarshipFilter !== 'unmarked' && (
+                  <button
+                    type="button"
+                    onClick={() => resetRouteFilters('automation', { tab: 'scholarships' })}
+                    className="px-3 py-1.5 rounded-sm border border-light-outline-variant text-light-primary font-label text-label-md hover:bg-light-surface-container-low cursor-pointer"
+                  >
+                    Reset filters
+                  </button>
+                )}
                 {canEdit && scholarshipReport.unmarkedEligible.length > 0 && (
                   <button
                     type="button"
@@ -670,7 +709,16 @@ export const AutomationView: React.FC = () => {
                     displayedScholarshipRows.slice(0, 120).map((item) => (
                       <tr
                         key={item.student.id}
-                        onClick={() => navigate('student-details', { studentId: item.student.id })}
+                        data-nav-row-id={item.student.id}
+                        onClick={() =>
+                          navigate('student-details', {
+                            studentId: item.student.id,
+                            rowId: item.student.id,
+                            peerStudentIds: displayedScholarshipRows
+                              .slice(0, 120)
+                              .map((r) => r.student.id),
+                          })
+                        }
                         className="hover:bg-light-surface-container-low cursor-pointer"
                       >
                         <td className="py-2.5 px-4">
@@ -783,7 +831,14 @@ export const AutomationView: React.FC = () => {
                         <button
                           key={st.id}
                           type="button"
-                          onClick={() => navigate('student-details', { studentId: st.id })}
+                          data-nav-row-id={st.id}
+                          onClick={() =>
+                            navigate('student-details', {
+                              studentId: st.id,
+                              rowId: st.id,
+                              peerStudentIds: grp.students.map((s) => s.id),
+                            })
+                          }
                           className="text-left p-2.5 rounded-sm border border-light-outline-variant hover:border-light-primary bg-light-surface-container-low cursor-pointer"
                         >
                           <p className="text-xs font-semibold text-light-on-surface truncate">
@@ -819,7 +874,14 @@ export const AutomationView: React.FC = () => {
                     <button
                       key={m.student.id}
                       type="button"
-                      onClick={() => navigate('student-details', { studentId: m.student.id })}
+                      data-nav-row-id={m.student.id}
+                      onClick={() =>
+                        navigate('student-details', {
+                          studentId: m.student.id,
+                          rowId: m.student.id,
+                          peerStudentIds: qualityReport.batchMismatches.map((x) => x.student.id),
+                        })
+                      }
                       className="w-full px-4 py-2.5 text-left hover:bg-light-surface-container-low flex items-center justify-between gap-3 cursor-pointer"
                     >
                       <div>

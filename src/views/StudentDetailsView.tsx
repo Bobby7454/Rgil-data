@@ -20,6 +20,10 @@ import type {
   SavedReadmissionOrder,
   StudentStatus,
 } from '../types/academic';
+import {
+  getRouteDisplayLabel,
+  parseEnumParam,
+} from '../utils/navigationState';
 import { computeContinuingBatch, semesterToRoman } from '../utils/readmission';
 
 function getInitials(name: string): string {
@@ -222,10 +226,17 @@ const PaperTable: React.FC<{ papers: PaperResultRecord[]; courseKey: 'LLB' | 'BA
 export const StudentDetailsView: React.FC = () => {
   const {
     selectedStudent,
+    selectedStudentId,
+    students,
+    isLoadingRecords,
     results,
     cohortProgressMap,
     savedReadmissionOrders,
+    currentRoute,
+    historyState,
     navigate,
+    updateRouteQuery,
+    goBack,
     updateStudent,
     deleteStudent,
     fetchSingleStudentFromAknu,
@@ -246,9 +257,16 @@ export const StudentDetailsView: React.FC = () => {
   const canDelete = hasPermission('canDelete');
   const canAknuSync = hasPermission('canAknuSync');
   const canBulkUpload = hasPermission('canBulkUpload');
-  const [activeTab, setActiveTab] = useState<'details' | 'results'>('details');
+
+  const activeTab = parseEnumParam(
+    currentRoute.query.tab,
+    ['details', 'results'] as const,
+    'details',
+  );
+  const jumpFilter = currentRoute.query.sem || 'all';
+  const orderIdFromUrl = currentRoute.query.orderId || '';
+
   const [editOpen, setEditOpen] = useState(false);
-  const [viewingOrder, setViewingOrder] = useState<SavedReadmissionOrder | null>(null);
   const [readmissionHistory, setReadmissionHistory] = useState<ReadmissionHistoryRecord[]>([]);
   const [resultModal, setResultModal] = useState<{ open: boolean; semester?: number }>({ open: false });
   const [confirmDelete, setConfirmDelete] = useState(false);
@@ -258,10 +276,74 @@ export const StudentDetailsView: React.FC = () => {
   const [photoLightboxOpen, setPhotoLightboxOpen] = useState(false);
   const [printMemoOpen, setPrintMemoOpen] = useState(false);
   const [printMemoScope, setPrintMemoScope] = useState<string>('all');
-  const [jumpFilter, setJumpFilter] = useState('all');
   const [trackedStudentId, setTrackedStudentId] = useState<string>('');
 
   const [editingStatus, setEditingStatus] = useState(false);
+
+  const viewingOrder = useMemo(() => {
+    if (!orderIdFromUrl) return null;
+    return savedReadmissionOrders.find((o) => o.id === orderIdFromUrl) || null;
+  }, [orderIdFromUrl, savedReadmissionOrders]);
+
+  const setActiveTab = (tab: 'details' | 'results') => {
+    updateRouteQuery({
+      ...currentRoute.query,
+      tab: tab === 'results' ? 'results' : undefined,
+      sem: tab === 'results' && jumpFilter !== 'all' ? jumpFilter : undefined,
+    });
+  };
+
+  const setJumpFilter = (val: string) => {
+    updateRouteQuery({
+      ...currentRoute.query,
+      tab: 'results',
+      sem: val === 'all' ? undefined : val,
+    });
+  };
+
+  const openOrderModal = (order: SavedReadmissionOrder) => {
+    updateRouteQuery(
+      {
+        ...currentRoute.query,
+        orderId: order.id,
+      },
+      { push: true },
+    );
+  };
+
+  const closeOrderModal = () => {
+    if (orderIdFromUrl) {
+      goBack('student-details');
+    }
+  };
+
+  const fallbackRouteKey = historyState?.fromRouteKey || 'students';
+  const backLabel = historyState?.fromLabel || getRouteDisplayLabel(fallbackRouteKey);
+
+  const peerIds = useMemo(() => {
+    const raw = historyState?.peerStudentIds;
+    if (!Array.isArray(raw) || raw.length <= 1) return [];
+    return raw;
+  }, [historyState?.peerStudentIds]);
+
+  const peerIndex = useMemo(() => {
+    if (!selectedStudent || peerIds.length === 0) return -1;
+    const byId = peerIds.indexOf(selectedStudent.id);
+    if (byId >= 0) return byId;
+    return peerIds.indexOf(selectedStudent.regNo);
+  }, [peerIds, selectedStudent]);
+
+  const prevPeerId = peerIndex > 0 ? peerIds[peerIndex - 1] : '';
+  const nextPeerId = peerIndex >= 0 && peerIndex < peerIds.length - 1 ? peerIds[peerIndex + 1] : '';
+
+  const stepToPeer = (targetId: string) => {
+    if (!targetId) return;
+    navigate('student-details', {
+      studentId: targetId,
+      replace: true,
+      peerStudentIds: peerIds,
+    });
+  };
 
   useEffect(() => {
     let active = true;
@@ -284,12 +366,73 @@ export const StudentDetailsView: React.FC = () => {
 
   if (selectedStudent && selectedStudent.id !== trackedStudentId) {
     setTrackedStudentId(selectedStudent.id);
-    setJumpFilter('all');
     setEditingStatus(false);
     setPhotoFailedUrl(null);
     setPhotoLightboxOpen(false);
     setPrintMemoOpen(false);
   }
+
+  // Esc closes nested preview or returns to parent list; Left/Right cycles prev/next student
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      const target = e.target as HTMLElement | null;
+      const tag = target?.tagName?.toUpperCase() || '';
+      const isInputFocused =
+        tag === 'INPUT' ||
+        tag === 'TEXTAREA' ||
+        tag === 'SELECT' ||
+        Boolean(target?.isContentEditable);
+
+      if (e.key === 'Escape') {
+        if (isInputFocused) return;
+        if (photoLightboxOpen) {
+          e.preventDefault();
+          setPhotoLightboxOpen(false);
+          return;
+        }
+        if (confirmDelete) {
+          e.preventDefault();
+          setConfirmDelete(false);
+          return;
+        }
+        if (editOpen || resultModal.open || printMemoOpen || editingStatus) {
+          return;
+        }
+        if (orderIdFromUrl) {
+          e.preventDefault();
+          goBack('student-details');
+          return;
+        }
+        e.preventDefault();
+        goBack(fallbackRouteKey);
+        return;
+      }
+
+      if (
+        !isInputFocused &&
+        !editOpen &&
+        !resultModal.open &&
+        !printMemoOpen &&
+        !photoLightboxOpen &&
+        !editingStatus &&
+        !orderIdFromUrl &&
+        !e.metaKey &&
+        !e.ctrlKey &&
+        !e.altKey
+      ) {
+        if (e.key === 'ArrowLeft' && prevPeerId) {
+          e.preventDefault();
+          stepToPeer(prevPeerId);
+        } else if (e.key === 'ArrowRight' && nextPeerId) {
+          e.preventDefault();
+          stepToPeer(nextPeerId);
+        }
+      }
+    };
+
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  });
 
   const [statusBusy, setStatusBusy] = useState(false);
   const [draftStatus, setDraftStatus] = useState<StudentStatus>('Provisional');
@@ -422,9 +565,53 @@ export const StudentDetailsView: React.FC = () => {
   }, [studentResults]);
 
   if (!selectedStudent) {
+    if (selectedStudentId && (isLoadingRecords || students.length === 0)) {
+      return (
+        <div className="bg-light-surface-container-lowest border border-light-outline-variant rounded p-gutter-lg flex items-center justify-between gap-gutter-md">
+          <div className="flex items-center gap-gutter-sm">
+            <span className="material-symbols-outlined text-[20px] text-light-primary animate-spin" aria-hidden="true">
+              progress_activity
+            </span>
+            <p className="font-body text-body-md text-light-on-surface-variant">
+              Loading student record ({selectedStudentId})...
+            </p>
+          </div>
+          <button
+            type="button"
+            onClick={() => goBack(fallbackRouteKey)}
+            className="inline-flex items-center gap-gutter-xs text-light-primary hover:underline cursor-pointer"
+          >
+            <span className="material-symbols-outlined text-[16px]" aria-hidden="true">
+              arrow_back
+            </span>
+            <span className="font-label text-label-md">Back to {backLabel}</span>
+          </button>
+        </div>
+      );
+    }
+
     return (
-      <div className="bg-light-surface-container-lowest border border-light-outline-variant rounded p-gutter-lg">
-        <p className="font-body text-body-md text-light-on-surface-variant">No student selected.</p>
+      <div className="bg-light-surface-container-lowest border border-light-outline-variant rounded p-gutter-lg flex flex-col gap-gutter-sm">
+        <p className="font-title text-title-md text-light-on-surface">
+          {selectedStudentId ? 'Student record not found' : 'No student selected'}
+        </p>
+        <p className="font-body text-body-md text-light-on-surface-variant">
+          {selectedStudentId
+            ? `No active student matches "${selectedStudentId}".`
+            : 'Choose a student from the list to view full details.'}
+        </p>
+        <div>
+          <button
+            type="button"
+            onClick={() => goBack(fallbackRouteKey)}
+            className="inline-flex items-center gap-gutter-xs px-3 py-1.5 rounded-sm bg-light-primary text-light-on-primary font-label text-label-md cursor-pointer"
+          >
+            <span className="material-symbols-outlined text-[16px]" aria-hidden="true">
+              arrow_back
+            </span>
+            <span>Back to {backLabel}</span>
+          </button>
+        </div>
       </div>
     );
   }
@@ -443,7 +630,7 @@ export const StudentDetailsView: React.FC = () => {
   const handleConfirmDelete = async () => {
     await deleteStudent(selectedStudent.id);
     setConfirmDelete(false);
-    navigate('students');
+    goBack(fallbackRouteKey);
   };
 
   const isDiscontinuedLocked = selectedStudent.status === 'Discontinued';
@@ -526,17 +713,49 @@ export const StudentDetailsView: React.FC = () => {
     <div className="flex flex-col gap-gutter-md">
       {/* Contextual Detail Header */}
       <header className="flex flex-col gap-gutter-md pb-gutter-md border-b border-light-outline-variant">
-        <div>
+        <div className="flex flex-wrap items-center justify-between gap-gutter-sm">
           <button
             type="button"
-            onClick={() => navigate('students')}
+            onClick={() => goBack(fallbackRouteKey)}
             className="inline-flex items-center gap-gutter-xs text-light-primary hover:underline cursor-pointer"
           >
             <span className="material-symbols-outlined text-[16px]" aria-hidden="true">
               arrow_back
             </span>
-            <span className="font-label text-label-md">Back to Students</span>
+            <span className="font-label text-label-md">Back to {backLabel}</span>
           </button>
+
+          {peerIndex >= 0 && peerIds.length > 1 && (
+            <div className="inline-flex items-center gap-gutter-xs">
+              <span className="font-label text-label-sm text-light-on-surface-variant tabular-nums mr-1">
+                {peerIndex + 1} of {peerIds.length}
+              </span>
+              <button
+                type="button"
+                disabled={!prevPeerId}
+                onClick={() => stepToPeer(prevPeerId)}
+                title="Previous student (Left Arrow)"
+                className="inline-flex items-center gap-1 px-2.5 py-1 rounded-sm bg-light-surface-container-lowest border border-light-outline-variant text-light-primary hover:bg-light-surface-container-low font-label text-label-sm cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed"
+              >
+                <span className="material-symbols-outlined text-[15px]" aria-hidden="true">
+                  chevron_left
+                </span>
+                <span>Prev</span>
+              </button>
+              <button
+                type="button"
+                disabled={!nextPeerId}
+                onClick={() => stepToPeer(nextPeerId)}
+                title="Next student (Right Arrow)"
+                className="inline-flex items-center gap-1 px-2.5 py-1 rounded-sm bg-light-surface-container-lowest border border-light-outline-variant text-light-primary hover:bg-light-surface-container-low font-label text-label-sm cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed"
+              >
+                <span>Next</span>
+                <span className="material-symbols-outlined text-[15px]" aria-hidden="true">
+                  chevron_right
+                </span>
+              </button>
+            </div>
+          )}
         </div>
 
         <div className="flex flex-col md:flex-row md:items-center md:justify-between gap-gutter-md">
@@ -731,12 +950,7 @@ export const StudentDetailsView: React.FC = () => {
                     <button
                       type="button"
                       onClick={() => {
-                        try {
-                          window.sessionStorage.setItem('rgil_upload_tab', 'readmission');
-                        } catch {
-                          // ignore
-                        }
-                        navigate('upload');
+                        navigate('upload', { query: { tab: 'readmission' } });
                       }}
                       className="inline-flex items-center gap-gutter-xs px-3 py-1.5 rounded-sm bg-light-primary text-light-on-primary hover:bg-light-primary-container font-label text-label-md cursor-pointer"
                     >
@@ -865,7 +1079,7 @@ export const StudentDetailsView: React.FC = () => {
                         {linkedReadmissionOrder && (
                           <button
                             type="button"
-                            onClick={() => setViewingOrder(linkedReadmissionOrder)}
+                            onClick={() => openOrderModal(linkedReadmissionOrder)}
                             className="inline-flex items-center gap-1 px-2.5 py-1 rounded-sm bg-light-primary text-light-on-primary hover:bg-light-primary-container font-label text-label-sm cursor-pointer"
                           >
                             <span className="material-symbols-outlined text-[15px]" aria-hidden="true">
@@ -1077,7 +1291,7 @@ export const StudentDetailsView: React.FC = () => {
                                 {matchedOrd && (
                                   <button
                                     type="button"
-                                    onClick={() => setViewingOrder(matchedOrd)}
+                                    onClick={() => openOrderModal(matchedOrd)}
                                     className="px-2 py-1 rounded-sm border border-light-outline-variant bg-light-surface-container-low hover:bg-light-surface-container font-label text-[11px] text-light-primary cursor-pointer shrink-0"
                                   >
                                     View Order
@@ -2190,7 +2404,7 @@ export const StudentDetailsView: React.FC = () => {
 
       <ReadmissionOrderViewerModal
         order={viewingOrder}
-        onClose={() => setViewingOrder(null)}
+        onClose={closeOrderModal}
       />
 
       <MarksMemoPrintView

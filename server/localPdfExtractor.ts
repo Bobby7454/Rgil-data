@@ -1,3 +1,4 @@
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -243,6 +244,90 @@ function groupWordsIntoLines(words: PositionedWord[], yTolerance = 0.0085): {
     line.text = line.words.map((w) => w.text).join(' ').replace(/\s+/g, ' ').trim();
   }
   return lines;
+}
+
+export async function extractPdfTextWithOcrFallback(
+  buffer: Buffer,
+  mimeType = 'application/pdf',
+): Promise<{
+  text: string;
+  usedOcr: boolean;
+  pageCount: number;
+  sha256: string;
+}> {
+  const sha256 = crypto.createHash('sha256').update(buffer).digest('hex');
+  const normMime = String(mimeType || 'application/pdf').toLowerCase();
+
+  if (normMime.startsWith('image/')) {
+    const words = await runOcrOnImageBuffers([{ pageNo: 1, buffer }]);
+    const lines = groupWordsIntoLines(words, 0.009);
+    return {
+      text: lines.map((l) => l.text).filter(Boolean).join('\n'),
+      usedOcr: true,
+      pageCount: 1,
+      sha256,
+    };
+  }
+
+  let pageCount = 1;
+  let textLayerWords: PositionedWord[] = [];
+  let totalChars = 0;
+  try {
+    const layer = await extractWordsFromPdfTextLayer(buffer);
+    pageCount = Math.max(1, layer.pageCount);
+    textLayerWords = layer.words;
+    totalChars = layer.totalChars;
+  } catch {
+    // fallback to embedded JPEG OCR if pdfjs text extraction fails
+  }
+
+  const formatPageLines = (words: PositionedWord[]): string => {
+    const byPage = new Map<number, PositionedWord[]>();
+    for (const w of words) {
+      const list = byPage.get(w.page) || [];
+      list.push(w);
+      byPage.set(w.page, list);
+    }
+    const pages = Array.from(byPage.keys()).sort((a, b) => a - b);
+    const out: string[] = [];
+    for (const p of pages) {
+      const lines = groupWordsIntoLines(byPage.get(p) || [], 0.0085);
+      for (const line of lines) {
+        if (line.text) out.push(line.text);
+      }
+    }
+    return out.join('\n').trim();
+  };
+
+  if (totalChars >= 80 && textLayerWords.length > 0) {
+    return {
+      text: formatPageLines(textLayerWords),
+      usedOcr: false,
+      pageCount,
+      sha256,
+    };
+  }
+
+  const jpegs = await extractEmbeddedJpegsFromPdf(buffer);
+  if (jpegs.length > 0) {
+    const ocrWords = await runOcrOnImageBuffers(jpegs);
+    const ocrText = formatPageLines(ocrWords);
+    if (ocrText.length >= totalChars) {
+      return {
+        text: ocrText,
+        usedOcr: true,
+        pageCount: Math.max(pageCount, jpegs.length),
+        sha256,
+      };
+    }
+  }
+
+  return {
+    text: formatPageLines(textLayerWords),
+    usedOcr: false,
+    pageCount,
+    sha256,
+  };
 }
 
 function median(values: number[]): number {

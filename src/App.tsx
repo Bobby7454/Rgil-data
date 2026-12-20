@@ -14,7 +14,6 @@ import { AutomationView } from './views/AutomationView';
 import { BulkUploadView } from './views/BulkUploadView';
 import { CorrectionsView } from './views/CorrectionsView';
 import { DashboardView } from './views/DashboardView';
-import { ExamFeesView } from './views/ExamFeesView';
 import { ExamsView } from './views/ExamsView';
 import { ExportView } from './views/ExportView';
 import { FetchAknuView } from './views/FetchAknuView';
@@ -25,7 +24,7 @@ import { StudentsView } from './views/StudentsView';
 import { UsersAccessView } from './views/UsersAccessView';
 
 const WorkspaceShell: React.FC = () => {
-  const { authReady, isLoadingRecords, user, currentPage, toast } = useRecords();
+  const { authReady, isLoadingRecords, user, currentPage, currentRoute, toast } = useRecords();
   const [dismissedForceBanner, setDismissedForceBanner] = useState(false);
   const [credentialsOpen, setCredentialsOpen] = useState(false);
 
@@ -76,9 +75,9 @@ const WorkspaceShell: React.FC = () => {
       case 'results':
         return <ResultsView />;
       case 'exams':
-        return <ExamsView />;
+        return <ExamsView initialSection={currentRoute.examSection} />;
       case 'exam-fees':
-        return <ExamFeesView />;
+        return <ExamsView initialSection="fee-ledger" />;
       case 'automation':
         return <AutomationView />;
       case 'local-ai':

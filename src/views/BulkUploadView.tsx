@@ -1,35 +1,61 @@
-import React, { useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import { FileCheck2, Images, Lock, Table } from 'lucide-react';
 import { BulkPhotoUploadPanel } from '../components/BulkPhotoUploadPanel';
 import { ReadmissionOrderPanel } from '../components/ReadmissionOrderPanel';
 import { useRecords } from '../context/RecordsContext';
+import { parseEnumParam } from '../utils/navigationState';
 import {
   downloadResultsTemplate,
   downloadStudentsTemplate,
   parseSpreadsheetFile,
 } from '../utils/spreadsheet';
 
+const VALID_UPLOAD_TABS = ['spreadsheets', 'photos', 'readmission'] as const;
+
 export const BulkUploadView: React.FC = () => {
-  const { bulkImportStudents, bulkImportResults, showToast, hasPermission } = useRecords();
+  const {
+    bulkImportStudents,
+    bulkImportResults,
+    showToast,
+    hasPermission,
+    currentRoute,
+    updateRouteQuery,
+  } = useRecords();
   const canBulkUpload = hasPermission('canBulkUpload');
   const canProcessReadmissions = hasPermission('canEdit') || hasPermission('canBulkUpload');
 
-  const [activeTab, setActiveTab] = useState<'spreadsheets' | 'photos' | 'readmission'>(() => {
+  const qObj = useMemo(
+    () => (currentRoute.routeKey === 'upload' ? currentRoute.query : {}),
+    [currentRoute.routeKey, currentRoute.query],
+  );
+  const defaultTab: 'spreadsheets' | 'photos' | 'readmission' =
+    !canBulkUpload && canProcessReadmissions ? 'readmission' : 'spreadsheets';
+  const activeTab = parseEnumParam(qObj.tab, VALID_UPLOAD_TABS, defaultTab);
+
+  // Consume optional session hint (e.g. from StudentDetails button) cleanly into URL query
+  useEffect(() => {
+    if (currentRoute.routeKey !== 'upload' || qObj.tab) return;
     try {
       const hint = window.sessionStorage.getItem('rgil_upload_tab');
-      if (hint === 'readmission') {
+      if (hint === 'readmission' || hint === 'photos') {
         window.sessionStorage.removeItem('rgil_upload_tab');
-        if (canProcessReadmissions) return 'readmission';
-      }
-      if (hint === 'photos') {
-        window.sessionStorage.removeItem('rgil_upload_tab');
-        if (canProcessReadmissions) return 'photos';
+        if (canProcessReadmissions) {
+          updateRouteQuery({ ...qObj, tab: hint });
+        }
       }
     } catch {
       // ignore storage restrictions
     }
-    return !canBulkUpload && canProcessReadmissions ? 'readmission' : 'spreadsheets';
-  });
+  }, [canProcessReadmissions, currentRoute.routeKey, qObj, updateRouteQuery]);
+
+  const setActiveTab = (next: 'spreadsheets' | 'photos' | 'readmission') => {
+    if (currentRoute.routeKey !== 'upload') return;
+    updateRouteQuery({
+      ...qObj,
+      tab: next === defaultTab ? undefined : next,
+      orderId: next === 'readmission' ? qObj.orderId : undefined,
+    });
+  };
 
   const [studentFile, setStudentFile] = useState<File | null>(null);
   const [resultsFile, setResultsFile] = useState<File | null>(null);

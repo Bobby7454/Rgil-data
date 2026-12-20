@@ -2,6 +2,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { DatabaseSync } from 'node:sqlite';
+import { SUBJECT_CATALOG_SEED } from '../src/utils/examLogic.ts';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -16,6 +17,7 @@ function resolveDbPath(): string {
 }
 
 const DB_FILE = resolveDbPath();
+const DB_EXISTED_BEFORE_OPEN = fs.existsSync(DB_FILE) && fs.statSync(DB_FILE).size > 0;
 fs.mkdirSync(path.dirname(DB_FILE), { recursive: true });
 
 export const db = new DatabaseSync(DB_FILE);
@@ -27,6 +29,24 @@ db.exec(`
   PRAGMA foreign_keys = ON;
   PRAGMA busy_timeout = 5000;
 `);
+
+// Create an atomic pre-migration backup once if Stage A tables do not yet exist on an existing database
+{
+  const hasBatchProgress = db
+    .prepare("SELECT name FROM sqlite_master WHERE type='table' AND name='batch_semester_progress'")
+    .get();
+  if (DB_EXISTED_BEFORE_OPEN && !hasBatchProgress) {
+    try {
+      const backupDir = path.join(path.dirname(DB_FILE), 'backups');
+      fs.mkdirSync(backupDir, { recursive: true });
+      const stamp = new Date().toISOString().replace(/[:.]/g, '-');
+      const backupPath = path.join(backupDir, `rgil-pre-exam-hub-${stamp}.sqlite`).replace(/'/g, "''");
+      db.exec(`VACUUM INTO '${backupPath}'`);
+    } catch (err) {
+      console.warn('Pre-migration DB backup skipped:', err instanceof Error ? err.message : err);
+    }
+  }
+}
 
 db.exec(`
   CREATE TABLE IF NOT EXISTS users (
@@ -368,6 +388,190 @@ db.exec(`
   CREATE INDEX IF NOT EXISTS idx_exam_fees_ay_type ON exam_fees(academic_year, fee_type);
   CREATE INDEX IF NOT EXISTS idx_exam_fees_date ON exam_fees(receipt_date DESC);
   CREATE INDEX IF NOT EXISTS idx_exam_fees_matched ON exam_fees(matched);
+
+  CREATE TABLE IF NOT EXISTS paper_catalog (
+    id TEXT PRIMARY KEY,
+    programme TEXT NOT NULL,
+    course_key TEXT NOT NULL CHECK(course_key IN ('LLB', 'BALLB')),
+    semester INTEGER NOT NULL,
+    paper_code TEXT NOT NULL UNIQUE,
+    paper_order INTEGER NOT NULL DEFAULT 1,
+    paper_name TEXT NOT NULL,
+    official_label TEXT NOT NULL,
+    paper_type TEXT NOT NULL CHECK(paper_type IN ('theory', 'seminar_clinical', 'optional')),
+    optional_group TEXT NOT NULL DEFAULT '',
+    counts_for_fee INTEGER NOT NULL DEFAULT 1,
+    max_internal INTEGER NOT NULL DEFAULT 25,
+    max_external INTEGER NOT NULL DEFAULT 75,
+    credits INTEGER NOT NULL DEFAULT 6,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+  );
+
+  CREATE INDEX IF NOT EXISTS idx_paper_catalog_prog_sem ON paper_catalog(course_key, semester, paper_order);
+
+  CREATE TABLE IF NOT EXISTS batch_semester_progress (
+    id TEXT PRIMARY KEY,
+    programme TEXT NOT NULL,
+    course_key TEXT NOT NULL CHECK(course_key IN ('LLB', 'BALLB')),
+    batch TEXT NOT NULL,
+    current_semester INTEGER NOT NULL DEFAULT 1,
+    additional_semesters_json TEXT NOT NULL DEFAULT '[]',
+    highest_result_semester INTEGER NOT NULL DEFAULT 0,
+    confirmed INTEGER NOT NULL DEFAULT 0,
+    history_json TEXT NOT NULL DEFAULT '[]',
+    updated_by TEXT NOT NULL DEFAULT '',
+    updated_at TEXT NOT NULL,
+    UNIQUE(course_key, batch)
+  );
+
+  CREATE TABLE IF NOT EXISTS exam_notifications (
+    id TEXT PRIMARY KEY,
+    reference_no TEXT NOT NULL DEFAULT '',
+    title TEXT NOT NULL DEFAULT '',
+    session_label TEXT NOT NULL DEFAULT '',
+    academic_year TEXT NOT NULL DEFAULT '',
+    term TEXT NOT NULL DEFAULT '',
+    exam_session TEXT NOT NULL DEFAULT '',
+    semesters_by_programme_json TEXT NOT NULL DEFAULT '{}',
+    extra_supplementary_json TEXT NOT NULL DEFAULT '{}',
+    arrear_semesters_by_programme_json TEXT NOT NULL DEFAULT '{}',
+    include_all_arrear_semesters INTEGER NOT NULL DEFAULT 0,
+    max_arrear_years INTEGER NOT NULL DEFAULT 0,
+    max_arrear_attempts INTEGER NOT NULL DEFAULT 0,
+    start_date TEXT NOT NULL DEFAULT '',
+    last_date_no_fine TEXT NOT NULL DEFAULT '',
+    last_date_with_fine TEXT NOT NULL DEFAULT '',
+    exam_start_date TEXT NOT NULL DEFAULT '',
+    status TEXT NOT NULL DEFAULT 'draft' CHECK(status IN ('draft', 'open', 'closed')),
+    batches_advanced_at TEXT NOT NULL DEFAULT '',
+    file_path TEXT NOT NULL DEFAULT '',
+    source_file_name TEXT NOT NULL DEFAULT '',
+    source_mime_type TEXT NOT NULL DEFAULT '',
+    source_file_size INTEGER NOT NULL DEFAULT 0,
+    created_by TEXT NOT NULL DEFAULT '',
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+  );
+
+  CREATE INDEX IF NOT EXISTS idx_exam_notifications_status ON exam_notifications(status, created_at DESC);
+
+  CREATE TABLE IF NOT EXISTS exam_fee_schedules (
+    id TEXT PRIMARY KEY,
+    notification_id TEXT NOT NULL UNIQUE,
+    regular_fee_per_semester REAL NOT NULL DEFAULT 1000,
+    supplementary_tier1_fee REAL NOT NULL DEFAULT 500,
+    supplementary_tier2_fee REAL NOT NULL DEFAULT 750,
+    supplementary_tier3_plus_fee REAL NOT NULL DEFAULT 1000,
+    supplementary_seminar_flat_fee REAL NOT NULL DEFAULT 1000,
+    regular_fee_llb REAL,
+    regular_fee_ballb REAL,
+    supplementary_fee_per_paper REAL,
+    improvement_fee REAL,
+    other_fees_json TEXT NOT NULL DEFAULT '[]',
+    late_fee_tiers_json TEXT NOT NULL DEFAULT '[]',
+    updated_by TEXT NOT NULL DEFAULT '',
+    updated_at TEXT NOT NULL,
+    FOREIGN KEY (notification_id) REFERENCES exam_notifications(id) ON DELETE CASCADE
+  );
+
+  CREATE TABLE IF NOT EXISTS exam_registrations (
+    id TEXT PRIMARY KEY,
+    notification_id TEXT NOT NULL,
+    student_id TEXT NOT NULL,
+    roll_no TEXT NOT NULL,
+    kind TEXT NOT NULL CHECK(kind IN ('Regular', 'Supplementary')),
+    semester INTEGER NOT NULL DEFAULT 0,
+    papers_snapshot_json TEXT NOT NULL DEFAULT '[]',
+    fee_due REAL NOT NULL DEFAULT 0,
+    fee_paid REAL NOT NULL DEFAULT 0,
+    status TEXT NOT NULL DEFAULT 'Eligible' CHECK(status IN ('Eligible', 'Partially Paid', 'Paid', 'Acknowledged', 'Exempt', 'Withdrawn')),
+    exempt_reason TEXT NOT NULL DEFAULT '',
+    acknowledgement_no TEXT NOT NULL DEFAULT '',
+    verification_token TEXT NOT NULL DEFAULT '',
+    issued_at TEXT NOT NULL DEFAULT '',
+    issued_by TEXT NOT NULL DEFAULT '',
+    voided_at TEXT NOT NULL DEFAULT '',
+    voided_by TEXT NOT NULL DEFAULT '',
+    void_reason TEXT NOT NULL DEFAULT '',
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    UNIQUE(notification_id, student_id, kind, semester),
+    FOREIGN KEY (notification_id) REFERENCES exam_notifications(id) ON DELETE CASCADE
+  );
+
+  CREATE INDEX IF NOT EXISTS idx_exam_registrations_notif ON exam_registrations(notification_id, kind, status);
+  CREATE INDEX IF NOT EXISTS idx_exam_registrations_roll ON exam_registrations(roll_no);
+
+  CREATE TABLE IF NOT EXISTS exam_registration_payments (
+    id TEXT PRIMARY KEY,
+    registration_id TEXT NOT NULL,
+    exam_fee_id TEXT NOT NULL,
+    allocated_amount REAL NOT NULL DEFAULT 0,
+    match_mode TEXT NOT NULL DEFAULT 'auto' CHECK(match_mode IN ('auto', 'manual')),
+    matched_by TEXT NOT NULL DEFAULT 'system',
+    notes TEXT NOT NULL DEFAULT '',
+    created_at TEXT NOT NULL,
+    UNIQUE(registration_id, exam_fee_id),
+    FOREIGN KEY (registration_id) REFERENCES exam_registrations(id) ON DELETE CASCADE,
+    FOREIGN KEY (exam_fee_id) REFERENCES exam_fees(id) ON DELETE CASCADE
+  );
+
+  CREATE INDEX IF NOT EXISTS idx_exam_reg_pay_fee ON exam_registration_payments(exam_fee_id);
+
+  CREATE TABLE IF NOT EXISTS student_optional_choices (
+    id TEXT PRIMARY KEY,
+    student_id TEXT NOT NULL,
+    roll_no TEXT NOT NULL,
+    programme TEXT NOT NULL,
+    semester INTEGER NOT NULL,
+    optional_group TEXT NOT NULL DEFAULT '',
+    paper_code TEXT NOT NULL,
+    chosen_by TEXT NOT NULL DEFAULT '',
+    reason TEXT NOT NULL DEFAULT '',
+    updated_at TEXT NOT NULL,
+    UNIQUE(student_id, semester, optional_group)
+  );
+
+  CREATE INDEX IF NOT EXISTS idx_student_opt_choices_stu ON student_optional_choices(student_id, semester);
+
+  CREATE TABLE IF NOT EXISTS student_semester_overrides (
+    student_id TEXT PRIMARY KEY,
+    academic_year TEXT NOT NULL DEFAULT '',
+    term TEXT NOT NULL DEFAULT '',
+    override_semester INTEGER NOT NULL,
+    reason TEXT NOT NULL DEFAULT '',
+    updated_by TEXT NOT NULL DEFAULT '',
+    updated_at TEXT NOT NULL
+  );
+
+  CREATE TABLE IF NOT EXISTS student_arrear_adjustments (
+    id TEXT PRIMARY KEY,
+    notification_id TEXT NOT NULL DEFAULT '',
+    student_id TEXT NOT NULL,
+    semester INTEGER NOT NULL,
+    paper_code TEXT NOT NULL,
+    paper_name TEXT NOT NULL DEFAULT '',
+    action TEXT NOT NULL CHECK(action IN ('add', 'remove')),
+    reason TEXT NOT NULL DEFAULT '',
+    created_by TEXT NOT NULL DEFAULT '',
+    created_at TEXT NOT NULL,
+    UNIQUE(notification_id, student_id, paper_code)
+  );
+
+  CREATE INDEX IF NOT EXISTS idx_stu_arrear_adj_stu ON student_arrear_adjustments(student_id);
+
+  CREATE TABLE IF NOT EXISTS student_supplementary_selections (
+    id TEXT PRIMARY KEY,
+    notification_id TEXT NOT NULL,
+    student_id TEXT NOT NULL,
+    selected_paper_codes_json TEXT NOT NULL DEFAULT '[]',
+    updated_by TEXT NOT NULL DEFAULT '',
+    reason TEXT NOT NULL DEFAULT '',
+    updated_at TEXT NOT NULL,
+    UNIQUE(notification_id, student_id),
+    FOREIGN KEY (notification_id) REFERENCES exam_notifications(id) ON DELETE CASCADE
+  );
 `);
 
 // Safe additive migration for pre-existing SQLite databases
@@ -396,6 +600,381 @@ db.exec(`
   if (!examColNames.has('result_date_source')) {
     db.exec("ALTER TABLE exam_schedules ADD COLUMN result_date_source TEXT NOT NULL DEFAULT ''");
   }
+
+  const auditCols = db
+    .prepare('PRAGMA table_info(audit_logs)')
+    .all() as unknown as Array<{ name: string }>;
+  const auditColNames = new Set(auditCols.map((c) => c.name));
+  if (!auditColNames.has('before_json')) {
+    db.exec('ALTER TABLE audit_logs ADD COLUMN before_json TEXT');
+  }
+  if (!auditColNames.has('after_json')) {
+    db.exec('ALTER TABLE audit_logs ADD COLUMN after_json TEXT');
+  }
+  if (!auditColNames.has('reason')) {
+    db.exec('ALTER TABLE audit_logs ADD COLUMN reason TEXT');
+  }
+
+  const notifCols = db
+    .prepare('PRAGMA table_info(exam_notifications)')
+    .all() as unknown as Array<{ name: string }>;
+  let notifColNames = new Set(notifCols.map((c) => c.name));
+
+  // Create atomic pre-Stage-1 backup once before Stage 1 schema migrations run on an existing DB
+  if (DB_EXISTED_BEFORE_OPEN && !notifColNames.has('deleted_at')) {
+    try {
+      const backupDir = path.join(path.dirname(DB_FILE), 'backups');
+      fs.mkdirSync(backupDir, { recursive: true });
+      const stamp = new Date().toISOString().replace(/[:.]/g, '-');
+      const backupPath = path.join(backupDir, `rgil-pre-stage1-${stamp}.sqlite`).replace(/'/g, "''");
+      db.exec(`VACUUM INTO '${backupPath}'`);
+    } catch (err) {
+      console.warn('Pre-Stage-1 DB backup skipped:', err instanceof Error ? err.message : err);
+    }
+  }
+
+  // Create atomic backup before Stage 2 Points 2 & 3 schema migrations run on an existing DB
+  if (DB_EXISTED_BEFORE_OPEN && !notifColNames.has('optional_papers_by_target_json')) {
+    try {
+      const backupDir = path.join(path.dirname(DB_FILE), 'backups');
+      fs.mkdirSync(backupDir, { recursive: true });
+      const stamp = new Date().toISOString().replace(/[:.]/g, '-');
+      const backupPath = path.join(backupDir, `rgil-pre-stage2-pts23-${stamp}.sqlite`).replace(/'/g, "''");
+      db.exec(`VACUUM INTO '${backupPath}'`);
+    } catch (err) {
+      console.warn('Pre-Stage-2 DB backup skipped:', err instanceof Error ? err.message : err);
+    }
+  }
+
+  // Drop legacy CHECK(term IN ('Odd', 'Even')) constraint on exam_notifications BEFORE adding Stage 1 columns
+  const notifSchema = db
+    .prepare("SELECT sql FROM sqlite_master WHERE type='table' AND name='exam_notifications'")
+    .get() as unknown as { sql?: string } | undefined;
+  if (notifSchema?.sql && /CHECK\s*\(\s*term\b/i.test(notifSchema.sql)) {
+    const newTableCols = [
+      'id',
+      'reference_no',
+      'title',
+      'session_label',
+      'academic_year',
+      'term',
+      'exam_session',
+      'semesters_by_programme_json',
+      'extra_supplementary_json',
+      'arrear_semesters_by_programme_json',
+      'include_all_arrear_semesters',
+      'max_arrear_years',
+      'max_arrear_attempts',
+      'start_date',
+      'last_date_no_fine',
+      'last_date_with_fine',
+      'exam_start_date',
+      'status',
+      'batches_advanced_at',
+      'file_path',
+      'source_file_name',
+      'source_mime_type',
+      'source_file_size',
+      'deleted_at',
+      'deleted_by',
+      'delete_reason',
+      'university_fee_schedule_json',
+      'last_chance_rules_json',
+      'source_file_sha256',
+      'source_document_id',
+      'created_by',
+      'created_at',
+      'updated_at',
+    ];
+    const copyCols = newTableCols.filter((col) => notifColNames.has(col)).join(', ');
+    db.exec(`
+      PRAGMA foreign_keys = OFF;
+      DROP TABLE IF EXISTS exam_notifications_new;
+      CREATE TABLE exam_notifications_new (
+        id TEXT PRIMARY KEY,
+        reference_no TEXT NOT NULL DEFAULT '',
+        title TEXT NOT NULL DEFAULT '',
+        session_label TEXT NOT NULL DEFAULT '',
+        academic_year TEXT NOT NULL DEFAULT '',
+        term TEXT NOT NULL DEFAULT '',
+        exam_session TEXT NOT NULL DEFAULT '',
+        semesters_by_programme_json TEXT NOT NULL DEFAULT '{}',
+        extra_supplementary_json TEXT NOT NULL DEFAULT '{}',
+        arrear_semesters_by_programme_json TEXT NOT NULL DEFAULT '{}',
+        include_all_arrear_semesters INTEGER NOT NULL DEFAULT 0,
+        max_arrear_years INTEGER NOT NULL DEFAULT 0,
+        max_arrear_attempts INTEGER NOT NULL DEFAULT 0,
+        start_date TEXT NOT NULL DEFAULT '',
+        last_date_no_fine TEXT NOT NULL DEFAULT '',
+        last_date_with_fine TEXT NOT NULL DEFAULT '',
+        exam_start_date TEXT NOT NULL DEFAULT '',
+        status TEXT NOT NULL DEFAULT 'draft' CHECK(status IN ('draft', 'open', 'closed')),
+        batches_advanced_at TEXT NOT NULL DEFAULT '',
+        file_path TEXT NOT NULL DEFAULT '',
+        source_file_name TEXT NOT NULL DEFAULT '',
+        source_mime_type TEXT NOT NULL DEFAULT '',
+        source_file_size INTEGER NOT NULL DEFAULT 0,
+        deleted_at TEXT DEFAULT NULL,
+        deleted_by TEXT NOT NULL DEFAULT '',
+        delete_reason TEXT NOT NULL DEFAULT '',
+        university_fee_schedule_json TEXT NOT NULL DEFAULT '{}',
+        last_chance_rules_json TEXT NOT NULL DEFAULT '[]',
+        source_file_sha256 TEXT NOT NULL DEFAULT '',
+        source_document_id TEXT NOT NULL DEFAULT '',
+        created_by TEXT NOT NULL DEFAULT '',
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+      );
+      INSERT INTO exam_notifications_new (${copyCols})
+      SELECT ${copyCols} FROM exam_notifications;
+      DROP TABLE exam_notifications;
+      ALTER TABLE exam_notifications_new RENAME TO exam_notifications;
+      CREATE INDEX IF NOT EXISTS idx_exam_notifications_status ON exam_notifications(status, created_at DESC);
+      PRAGMA foreign_keys = ON;
+    `);
+    notifColNames = new Set(
+      (
+        db.prepare('PRAGMA table_info(exam_notifications)').all() as unknown as Array<{ name: string }>
+      ).map((c) => c.name),
+    );
+  }
+
+  if (!notifColNames.has('reference_no')) {
+    db.exec("ALTER TABLE exam_notifications ADD COLUMN reference_no TEXT NOT NULL DEFAULT ''");
+  }
+  if (!notifColNames.has('session_label')) {
+    db.exec("ALTER TABLE exam_notifications ADD COLUMN session_label TEXT NOT NULL DEFAULT ''");
+    db.exec("UPDATE exam_notifications SET session_label = exam_session WHERE session_label = ''");
+  }
+  if (!notifColNames.has('extra_supplementary_json')) {
+    db.exec("ALTER TABLE exam_notifications ADD COLUMN extra_supplementary_json TEXT NOT NULL DEFAULT '{}'");
+  }
+  if (!notifColNames.has('batches_advanced_at')) {
+    db.exec("ALTER TABLE exam_notifications ADD COLUMN batches_advanced_at TEXT NOT NULL DEFAULT ''");
+  }
+  if (!notifColNames.has('deleted_at')) {
+    db.exec('ALTER TABLE exam_notifications ADD COLUMN deleted_at TEXT DEFAULT NULL');
+  }
+  if (!notifColNames.has('deleted_by')) {
+    db.exec("ALTER TABLE exam_notifications ADD COLUMN deleted_by TEXT NOT NULL DEFAULT ''");
+  }
+  if (!notifColNames.has('delete_reason')) {
+    db.exec("ALTER TABLE exam_notifications ADD COLUMN delete_reason TEXT NOT NULL DEFAULT ''");
+  }
+  if (!notifColNames.has('university_fee_schedule_json')) {
+    db.exec("ALTER TABLE exam_notifications ADD COLUMN university_fee_schedule_json TEXT NOT NULL DEFAULT '{}'");
+  }
+  if (!notifColNames.has('last_chance_rules_json')) {
+    db.exec("ALTER TABLE exam_notifications ADD COLUMN last_chance_rules_json TEXT NOT NULL DEFAULT '[]'");
+  }
+  if (!notifColNames.has('source_file_sha256')) {
+    db.exec("ALTER TABLE exam_notifications ADD COLUMN source_file_sha256 TEXT NOT NULL DEFAULT ''");
+  }
+  if (!notifColNames.has('source_document_id')) {
+    db.exec("ALTER TABLE exam_notifications ADD COLUMN source_document_id TEXT NOT NULL DEFAULT ''");
+  }
+  if (!notifColNames.has('optional_papers_by_target_json')) {
+    db.exec("ALTER TABLE exam_notifications ADD COLUMN optional_papers_by_target_json TEXT NOT NULL DEFAULT '{}'");
+  }
+  db.exec(
+    'CREATE INDEX IF NOT EXISTS idx_exam_notifications_deleted_at ON exam_notifications(deleted_at, created_at DESC)',
+  );
+
+  // Upgrade student_optional_choices for exception tracking and session provenance
+  const optChoiceCols = db
+    .prepare('PRAGMA table_info(student_optional_choices)')
+    .all() as unknown as Array<{ name: string }>;
+  const optChoiceColNames = new Set(optChoiceCols.map((c) => c.name));
+  if (!optChoiceColNames.has('is_exception')) {
+    db.exec('ALTER TABLE student_optional_choices ADD COLUMN is_exception INTEGER NOT NULL DEFAULT 0');
+  }
+  if (!optChoiceColNames.has('source')) {
+    db.exec("ALTER TABLE student_optional_choices ADD COLUMN source TEXT NOT NULL DEFAULT 'manual'");
+  }
+  if (!optChoiceColNames.has('notification_id')) {
+    db.exec("ALTER TABLE student_optional_choices ADD COLUMN notification_id TEXT NOT NULL DEFAULT ''");
+  }
+
+  // Upgrade student_supplementary_selections to store untick reasons
+  const suppSelCols = db
+    .prepare('PRAGMA table_info(student_supplementary_selections)')
+    .all() as unknown as Array<{ name: string }>;
+  const suppSelColNames = new Set(suppSelCols.map((c) => c.name));
+  if (!suppSelColNames.has('unticked_reasons_json')) {
+    db.exec("ALTER TABLE student_supplementary_selections ADD COLUMN unticked_reasons_json TEXT NOT NULL DEFAULT '{}'");
+  }
+
+  // Combined exam_acknowledgements table (one active acknowledgement per student per notification)
+  db.exec(`
+    CREATE TABLE IF NOT EXISTS exam_acknowledgements (
+      id TEXT PRIMARY KEY,
+      notification_id TEXT NOT NULL,
+      student_id TEXT NOT NULL,
+      roll_no TEXT NOT NULL,
+      acknowledgement_no TEXT NOT NULL UNIQUE,
+      verification_token TEXT NOT NULL,
+      is_partial INTEGER NOT NULL DEFAULT 0,
+      partial_reason TEXT NOT NULL DEFAULT '',
+      regular_summary_json TEXT NOT NULL DEFAULT '[]',
+      supplementary_summary_json TEXT NOT NULL DEFAULT '[]',
+      optional_summary_json TEXT NOT NULL DEFAULT '[]',
+      transaction_ids_json TEXT NOT NULL DEFAULT '[]',
+      receipt_nos_json TEXT NOT NULL DEFAULT '[]',
+      total_fee_due REAL NOT NULL DEFAULT 0,
+      total_fee_paid REAL NOT NULL DEFAULT 0,
+      status TEXT NOT NULL DEFAULT 'Issued' CHECK(status IN ('Issued', 'Voided')),
+      issued_by TEXT NOT NULL DEFAULT '',
+      issued_at TEXT NOT NULL,
+      voided_by TEXT NOT NULL DEFAULT '',
+      voided_at TEXT NOT NULL DEFAULT '',
+      void_reason TEXT NOT NULL DEFAULT '',
+      FOREIGN KEY (notification_id) REFERENCES exam_notifications(id) ON DELETE CASCADE
+    );
+    CREATE INDEX IF NOT EXISTS idx_exam_ack_notif_stu ON exam_acknowledgements(notification_id, student_id, status);
+    CREATE INDEX IF NOT EXISTS idx_exam_ack_roll ON exam_acknowledgements(roll_no);
+  `);
+
+  if (!examColNames.has('notification_id')) {
+    db.exec("ALTER TABLE exam_schedules ADD COLUMN notification_id TEXT NOT NULL DEFAULT ''");
+  }
+  db.exec(
+    'CREATE INDEX IF NOT EXISTS idx_exam_schedules_notification ON exam_schedules(notification_id)',
+  );
+
+  db.exec(`
+    CREATE TABLE IF NOT EXISTS source_documents (
+      id TEXT PRIMARY KEY,
+      doc_type TEXT NOT NULL DEFAULT 'exam_notification',
+      linked_entity_id TEXT NOT NULL DEFAULT '',
+      file_name TEXT NOT NULL,
+      mime_type TEXT NOT NULL,
+      file_size INTEGER NOT NULL DEFAULT 0,
+      sha256 TEXT NOT NULL DEFAULT '',
+      file_path TEXT NOT NULL DEFAULT '',
+      extracted_text TEXT NOT NULL DEFAULT '',
+      parsed_json TEXT NOT NULL DEFAULT '{}',
+      uploaded_by TEXT NOT NULL DEFAULT '',
+      created_at TEXT NOT NULL,
+      deleted_at TEXT DEFAULT NULL
+    );
+    CREATE INDEX IF NOT EXISTS idx_source_documents_sha256 ON source_documents(sha256);
+    CREATE INDEX IF NOT EXISTS idx_source_documents_entity ON source_documents(doc_type, linked_entity_id);
+  `);
+
+  const feeCols = db
+    .prepare('PRAGMA table_info(exam_fee_schedules)')
+    .all() as unknown as Array<{ name: string }>;
+  const feeColNames = new Set(feeCols.map((c) => c.name));
+  if (!feeColNames.has('regular_fee_per_semester')) {
+    db.exec('ALTER TABLE exam_fee_schedules ADD COLUMN regular_fee_per_semester REAL NOT NULL DEFAULT 1000');
+  }
+  if (!feeColNames.has('supplementary_tier1_fee')) {
+    db.exec('ALTER TABLE exam_fee_schedules ADD COLUMN supplementary_tier1_fee REAL NOT NULL DEFAULT 500');
+  }
+  if (!feeColNames.has('supplementary_tier2_fee')) {
+    db.exec('ALTER TABLE exam_fee_schedules ADD COLUMN supplementary_tier2_fee REAL NOT NULL DEFAULT 750');
+  }
+  if (!feeColNames.has('supplementary_tier3_plus_fee')) {
+    db.exec('ALTER TABLE exam_fee_schedules ADD COLUMN supplementary_tier3_plus_fee REAL NOT NULL DEFAULT 1000');
+  }
+  if (!feeColNames.has('supplementary_seminar_flat_fee')) {
+    db.exec('ALTER TABLE exam_fee_schedules ADD COLUMN supplementary_seminar_flat_fee REAL NOT NULL DEFAULT 1000');
+  }
+
+  const ovCols = db
+    .prepare('PRAGMA table_info(student_semester_overrides)')
+    .all() as unknown as Array<{ name: string }>;
+  const ovColNames = new Set(ovCols.map((c) => c.name));
+  if (!ovColNames.has('additional_semesters_json')) {
+    db.exec("ALTER TABLE student_semester_overrides ADD COLUMN additional_semesters_json TEXT NOT NULL DEFAULT '[]'");
+  }
+
+  // Upgrade exam_registrations unique index if an older DB has UNIQUE(notification_id, student_id, kind) without semester
+  const regSchema = db
+    .prepare("SELECT sql FROM sqlite_master WHERE type='table' AND name='exam_registrations'")
+    .get() as unknown as { sql?: string } | undefined;
+  if (regSchema?.sql && /UNIQUE\s*\(\s*notification_id\s*,\s*student_id\s*,\s*kind\s*\)/i.test(regSchema.sql)) {
+    db.exec(`
+      PRAGMA foreign_keys = OFF;
+      CREATE TABLE exam_registrations_new (
+        id TEXT PRIMARY KEY,
+        notification_id TEXT NOT NULL,
+        student_id TEXT NOT NULL,
+        roll_no TEXT NOT NULL,
+        kind TEXT NOT NULL CHECK(kind IN ('Regular', 'Supplementary')),
+        semester INTEGER NOT NULL DEFAULT 0,
+        papers_snapshot_json TEXT NOT NULL DEFAULT '[]',
+        fee_due REAL NOT NULL DEFAULT 0,
+        fee_paid REAL NOT NULL DEFAULT 0,
+        status TEXT NOT NULL DEFAULT 'Eligible' CHECK(status IN ('Eligible', 'Partially Paid', 'Paid', 'Acknowledged', 'Exempt', 'Withdrawn')),
+        exempt_reason TEXT NOT NULL DEFAULT '',
+        acknowledgement_no TEXT NOT NULL DEFAULT '',
+        verification_token TEXT NOT NULL DEFAULT '',
+        issued_at TEXT NOT NULL DEFAULT '',
+        issued_by TEXT NOT NULL DEFAULT '',
+        voided_at TEXT NOT NULL DEFAULT '',
+        voided_by TEXT NOT NULL DEFAULT '',
+        void_reason TEXT NOT NULL DEFAULT '',
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL,
+        UNIQUE(notification_id, student_id, kind, semester),
+        FOREIGN KEY (notification_id) REFERENCES exam_notifications(id) ON DELETE CASCADE
+      );
+      INSERT INTO exam_registrations_new SELECT * FROM exam_registrations;
+      DROP TABLE exam_registrations;
+      ALTER TABLE exam_registrations_new RENAME TO exam_registrations;
+      CREATE INDEX IF NOT EXISTS idx_exam_registrations_notif ON exam_registrations(notification_id, kind, status);
+      CREATE INDEX IF NOT EXISTS idx_exam_registrations_roll ON exam_registrations(roll_no);
+      PRAGMA foreign_keys = ON;
+    `);
+  }
+}
+
+// Idempotent paper_catalog seed (preserves existing staff configuration such as counts_for_fee)
+{
+  const seedStmt = db.prepare(`
+    INSERT INTO paper_catalog (
+      id, programme, course_key, semester, paper_code, paper_order,
+      paper_name, official_label, paper_type, optional_group,
+      counts_for_fee, max_internal, max_external, credits,
+      created_at, updated_at
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    ON CONFLICT(paper_code) DO NOTHING
+  `);
+  const nowIso = new Date().toISOString();
+  db.exec('BEGIN IMMEDIATE');
+  try {
+    for (const p of SUBJECT_CATALOG_SEED) {
+      seedStmt.run(
+        `cat_${p.paperCode.toLowerCase()}`,
+        p.programme,
+        p.courseKey,
+        p.semester,
+        p.paperCode,
+        p.paperOrder,
+        p.paperName,
+        p.officialLabel,
+        p.paperType,
+        p.optionalGroup,
+        1,
+        p.maxInternal,
+        p.maxExternal,
+        p.credits,
+        nowIso,
+        nowIso,
+      );
+    }
+    // Business rule: all papers count for fees
+    db.exec('UPDATE paper_catalog SET counts_for_fee = 1 WHERE counts_for_fee = 0');
+    db.exec('COMMIT');
+  } catch (err) {
+    try {
+      db.exec('ROLLBACK');
+    } catch {
+      // ignore
+    }
+    throw err;
+  }
 }
 
 export const DB_PATH_RESOLVED = DB_FILE;
@@ -423,11 +1002,25 @@ export function writeAuditLog(entry: {
   action: string;
   target?: string | null;
   details?: string | null;
+  before?: unknown;
+  after?: unknown;
+  reason?: string | null;
   ipAddress?: string | null;
 }): void {
+  const serializeJson = (v: unknown): string | null => {
+    if (v === undefined || v === null) return null;
+    try {
+      return JSON.stringify(v).slice(0, 4000);
+    } catch {
+      return null;
+    }
+  };
   const stmt = db.prepare(`
-    INSERT INTO audit_logs (actor_id, actor_username, actor_role, action, target, details, ip_address, created_at)
-    VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+    INSERT INTO audit_logs (
+      actor_id, actor_username, actor_role, action, target, details,
+      before_json, after_json, reason, ip_address, created_at
+    )
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
   `);
   stmt.run(
     entry.actorId ?? null,
@@ -436,6 +1029,9 @@ export function writeAuditLog(entry: {
     String(entry.action || 'UNKNOWN').slice(0, 80),
     entry.target ? String(entry.target).slice(0, 120) : null,
     entry.details ? String(entry.details).slice(0, 400) : null,
+    serializeJson(entry.before),
+    serializeJson(entry.after),
+    entry.reason ? String(entry.reason).slice(0, 300) : null,
     entry.ipAddress ? String(entry.ipAddress).slice(0, 64) : null,
     new Date().toISOString(),
   );

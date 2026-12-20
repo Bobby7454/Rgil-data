@@ -2,11 +2,14 @@ import React, { useMemo, useState } from 'react';
 import { ChevronRight, Download, RefreshCw } from 'lucide-react';
 import { DashboardLoadingSkeleton } from '../components/RecordsLoadingState';
 import { useRecords } from '../context/RecordsContext';
+import { useRouteRestoration } from '../hooks/useRouteRestoration';
+import { parseEnumParam } from '../utils/navigationState';
 import { generateBatchOptions } from '../data/aknuCatalog';
 import type { StudentRecord } from '../types/academic';
 import { exportFullWorkbook } from '../utils/spreadsheet';
 
 type AnalyticsScope = 'studying' | 'passed_out' | 'all';
+const VALID_SCOPES: readonly AnalyticsScope[] = ['studying', 'passed_out', 'all'] as const;
 
 const MONTH_NAMES = [
   'January',
@@ -63,14 +66,33 @@ export const AnalyticsReportView: React.FC = () => {
     activeStudents,
     results,
     isLoadingRecords,
+    currentRoute,
+    historyState,
+    navigationNonce,
     navigate,
+    updateRouteQuery,
+    consumeRowHighlight,
+    resetRouteFilters,
     runAknuSync,
     hasPermission,
   } = useRecords();
   const canExport = hasPermission('canExport');
   const canAknuSync = hasPermission('canAknuSync');
   const [refreshing, setRefreshing] = useState(false);
-  const [scope, setScope] = useState<AnalyticsScope>('studying');
+
+  const qObj = useMemo(
+    () => (currentRoute.routeKey === 'analytics' ? currentRoute.query : {}),
+    [currentRoute.routeKey, currentRoute.query],
+  );
+  const scope: AnalyticsScope = parseEnumParam(qObj.scope, VALID_SCOPES, 'studying');
+
+  useRouteRestoration({
+    routeKey: 'analytics',
+    ready: !(isLoadingRecords && activeStudents.length === 0),
+    historyState,
+    navigationNonce,
+    onConsumeHighlight: consumeRowHighlight,
+  });
 
   const now = useMemo(() => new Date(), []);
   const currentYear = now.getFullYear();
@@ -491,7 +513,12 @@ export const AnalyticsReportView: React.FC = () => {
                 type="button"
                 role="tab"
                 aria-selected={active}
-                onClick={() => setScope(tab.key)}
+                onClick={() =>
+                  updateRouteQuery({
+                    ...qObj,
+                    scope: tab.key === 'studying' ? undefined : tab.key,
+                  })
+                }
                 className={`inline-flex items-center gap-2 px-3 py-1.5 rounded-xs font-label text-label-md transition-colors duration-state-change cursor-pointer ${
                   active
                     ? 'bg-light-primary text-light-on-primary'
@@ -511,11 +538,22 @@ export const AnalyticsReportView: React.FC = () => {
           })}
         </div>
 
-        <span className="font-body text-body-sm text-light-on-surface-variant">
-          {scopedMetrics.readmitted > 0
-            ? `Includes ${scopedMetrics.readmitted} readmitted RGIL student${scopedMetrics.readmitted === 1 ? '' : 's'} in this view`
-            : 'Readmitted students automatically appear once reinstated'}
-        </span>
+        <div className="flex flex-wrap items-center gap-gutter-sm">
+          {scope !== 'studying' && (
+            <button
+              type="button"
+              onClick={() => resetRouteFilters('analytics')}
+              className="px-2.5 py-1 rounded-sm border border-light-outline-variant bg-light-surface-container-lowest text-light-primary hover:bg-light-surface-container-low font-label text-label-sm cursor-pointer"
+            >
+              Reset filters
+            </button>
+          )}
+          <span className="font-body text-body-sm text-light-on-surface-variant">
+            {scopedMetrics.readmitted > 0
+              ? `Includes ${scopedMetrics.readmitted} readmitted RGIL student${scopedMetrics.readmitted === 1 ? '' : 's'} in this view`
+              : 'Readmitted students automatically appear once reinstated'}
+          </span>
+        </div>
       </section>
 
       {/* Top 5-Metric Strip */}
@@ -983,7 +1021,14 @@ export const AnalyticsReportView: React.FC = () => {
                   <button
                     key={st.id}
                     type="button"
-                    onClick={() => navigate('student-details', { studentId: st.id })}
+                    data-nav-row-id={st.id}
+                    onClick={() =>
+                      navigate('student-details', {
+                        studentId: st.id,
+                        rowId: st.id,
+                        peerStudentIds: scopedMonthBirthdays.map((s) => s.id),
+                      })
+                    }
                     className="w-full py-2 flex items-center justify-between gap-gutter-sm hover:bg-light-surface-container-low px-1.5 rounded-xs transition-colors duration-state-change text-left cursor-pointer"
                   >
                     <div className="min-w-0">

@@ -72,6 +72,11 @@ import {
   type ActiveCohortLookup,
 } from './server/examTimetableParser.ts';
 import {
+  reconcileAllOpenNotificationsForExamFees,
+  recomputeBatchSemesterProgress,
+  registerExamNotificationRoutes,
+} from './server/examNotifications.ts';
+import {
   answerWithLearnedKnowledge,
   checkLocalLlmStatus,
   draftCollegeNotice,
@@ -954,6 +959,9 @@ async function startServer(): Promise<void> {
       req.path === '/api/readmissions/parse' ||
       req.path === '/api/readmissions/apply' ||
       req.path === '/api/students/photos/bulk' ||
+      req.path === '/api/exam-notifications/parse-pdf' ||
+      ((req.path === '/api/exam-notifications' || req.path.startsWith('/api/exam-notifications/')) &&
+        (req.method === 'POST' || req.method === 'PUT')) ||
       /^\/api\/students\/[^/]+\/photo$/.test(req.path)
     ) {
       next();
@@ -973,7 +981,7 @@ async function startServer(): Promise<void> {
     // Automatically invalidate AI schema & analytics caches whenever institutional records change
     if (
       (req.method === 'POST' || req.method === 'PUT' || req.method === 'PATCH' || req.method === 'DELETE') &&
-      /^\/api\/(?:students|results|readmission|exam-schedules|exam-fees|sync-logs|aknu)\b/.test(req.path)
+      /^\/api\/(?:students|results|readmission|exam-schedules|exam-notifications|batch-semesters|paper-catalog|exam-fees|sync-logs|aknu)\b/.test(req.path)
     ) {
       res.on('finish', () => {
         if (res.statusCode >= 200 && res.statusCode < 400) {
@@ -1768,6 +1776,9 @@ async function startServer(): Promise<void> {
       action: string;
       target: string | null;
       details: string | null;
+      before_json: string | null;
+      after_json: string | null;
+      reason: string | null;
       ip_address: string | null;
       created_at: string;
     }[];
@@ -1781,6 +1792,9 @@ async function startServer(): Promise<void> {
         action: l.action,
         target: l.target,
         details: l.details,
+        beforeJson: l.before_json,
+        afterJson: l.after_json,
+        reason: l.reason,
         ipAddress: l.ip_address,
         createdAt: l.created_at,
       })),
@@ -2547,6 +2561,11 @@ async function startServer(): Promise<void> {
           ipAddress: extractClientIp(req),
         });
       });
+      try {
+        recomputeBatchSemesterProgress(actor.username);
+      } catch {
+        // non-fatal safeguard
+      }
       res.json({ ok: true, count: sanitizedPapers.length, autoLinkedExams });
     } catch (err) {
       res.status(400).json({ ok: false, error: err instanceof Error ? err.message : 'Unable to save results.' });
@@ -2619,6 +2638,11 @@ async function startServer(): Promise<void> {
       } catch {
         // non-fatal safeguard
       }
+      try {
+        recomputeBatchSemesterProgress(actor.username);
+      } catch {
+        // non-fatal safeguard
+      }
       res.json({ ok: true, count: sanitizedPapers.length, autoLinkedExams, cohortAutoDiscontinued });
     } catch (err) {
       res.status(400).json({ ok: false, error: err instanceof Error ? err.message : 'Bulk results import failed.' });
@@ -2671,6 +2695,11 @@ async function startServer(): Promise<void> {
           ipAddress: extractClientIp(req),
         });
       });
+      try {
+        recomputeBatchSemesterProgress(actor.username);
+      } catch {
+        // non-fatal safeguard
+      }
       res.json({ ok: true, savedPapers: savedCount, protectedPapers: protectedCount, autoLinkedExams });
     } catch (err) {
       res.status(400).json({ ok: false, error: err instanceof Error ? err.message : 'Failed to save AKNU data.' });
@@ -3062,6 +3091,15 @@ async function startServer(): Promise<void> {
         });
       }
 
+      let reconciledNotifications = 0;
+      if (toUpsert.size > 0) {
+        try {
+          reconciledNotifications = reconcileAllOpenNotificationsForExamFees(source);
+        } catch {
+          // Non-fatal: receipts are saved and can be reconciled manually
+        }
+      }
+
       res.json({
         ok: true,
         received: body.items.length,
@@ -3069,6 +3107,7 @@ async function startServer(): Promise<void> {
         ignored,
         invalid,
         unmatched,
+        reconciledNotifications,
         lastSynced: nowIso,
       });
     } catch (err) {
@@ -4145,6 +4184,14 @@ async function startServer(): Promise<void> {
       updatedAt: String(row.updated_at || ''),
     };
   }
+
+  registerExamNotificationRoutes({
+    app,
+    requireAuth,
+    requirePermission,
+    extractClientIp,
+    verifyExamFeeApiKey,
+  });
 
   app.get('/api/exams', requireAuth, requirePermission('canView'), (_req: AuthenticatedRequest, res: Response) => {
     const rows = db

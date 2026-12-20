@@ -1,7 +1,8 @@
-import React, { useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import { AddResultModal } from '../components/AddResultModal';
 import { TableSkeletonRows } from '../components/RecordsLoadingState';
 import { useRecords } from '../context/RecordsContext';
+import { useRouteRestoration } from '../hooks/useRouteRestoration';
 import {
   generateBatchOptionsForCourse,
   isBatchValidForCourse,
@@ -9,6 +10,10 @@ import {
   totalSemestersForCourse,
 } from '../data/aknuCatalog';
 import type { PaperResultRecord, StudentRecord } from '../types/academic';
+import {
+  parseEnumParam,
+  parsePositiveIntParam,
+} from '../utils/navigationState';
 import { exportFilteredResults } from '../utils/spreadsheet';
 
 const ROMAN_SEM = ['', 'I', 'II', 'III', 'IV', 'V', 'VI', 'VII', 'VIII', 'IX', 'X'];
@@ -80,36 +85,116 @@ function computeSemesterSgpa(papers: PaperResultRecord[]): number {
   return den > 0 ? Number((num / den).toFixed(2)) : 0;
 }
 
+const VALID_VIEW_MODES: readonly ResultsTabMode[] = ['students', 'subjects', 'papers'];
+const VALID_RESULT_COURSES = ['ALL', 'B.A. LL.B. (5-Year)', 'LL.B. (3-Year)'] as const;
+const VALID_STANDING: readonly StandingFilter[] = [
+  'ALL',
+  'CLEAR',
+  'ARREARS',
+  'DISTINCTION',
+  'FIRST',
+  'SECOND',
+  'PASS',
+  'FAIL',
+];
+const VALID_PAPER_RES = ['ANY', 'Pass', 'Fail', 'AB'] as const;
+const VALID_MODES = ['ANY', 'Regular', 'Supplementary', 'Revaluation'] as const;
+const VALID_SUBJ_SORTS = ['semester', 'lowestPass', 'mostArrears'] as const;
+
 export const ResultsView: React.FC = () => {
-  const { activeStudents, results, isLoadingRecords, navigate, hasPermission, showToast } = useRecords();
+  const {
+    activeStudents,
+    results,
+    isLoadingRecords,
+    currentRoute,
+    historyState,
+    navigationNonce,
+    navigate,
+    updateRouteQuery,
+    consumeRowHighlight,
+    resetRouteFilters,
+    hasPermission,
+    showToast,
+  } = useRecords();
   const canAdd = hasPermission('canAdd');
   const canEdit = hasPermission('canEdit');
   const canExport = hasPermission('canExport');
 
-  const [viewMode, setViewMode] = useState<ResultsTabMode>('students');
-  const [search, setSearch] = useState('');
-  const [courseFilter, setCourseFilter] = useState('ALL');
-  const [batchFilter, setBatchFilter] = useState('ALL');
-  const [semesterFilter, setSemesterFilter] = useState<number | 'ALL'>('ALL');
-  const [standingFilter, setStandingFilter] = useState<StandingFilter>('ALL');
-  const [paperResultFilter, setPaperResultFilter] = useState<'ANY' | 'Pass' | 'Fail' | 'AB'>('ANY');
-  const [clearedFilter, setClearedFilter] = useState('ANY');
-  const [subjectSort, setSubjectSort] = useState<'semester' | 'lowestPass' | 'mostArrears'>('semester');
+  const qObj = currentRoute.routeKey === 'results' ? currentRoute.query : {};
+  const viewMode = parseEnumParam(qObj.tab, VALID_VIEW_MODES, 'students');
+  const search = qObj.q || '';
+  const courseFilter = parseEnumParam(qObj.course, VALID_RESULT_COURSES, 'ALL');
+  const batchFilter = qObj.batch || 'ALL';
+  const semNum = parsePositiveIntParam(qObj.sem, 0, 1, 10);
+  const semesterFilter: number | 'ALL' = semNum > 0 ? semNum : 'ALL';
+  const standingFilter = parseEnumParam(qObj.standing, VALID_STANDING, 'ALL');
+  const paperResultFilter = parseEnumParam(qObj.res, VALID_PAPER_RES, 'ANY');
+  const clearedFilter = parseEnumParam(qObj.mode, VALID_MODES, 'ANY');
+  const subjectSort = parseEnumParam(qObj.subjSort, VALID_SUBJ_SORTS, 'semester');
 
-  const [studentPage, setStudentPage] = useState(1);
-  const [paperPage, setPaperPage] = useState(1);
+  const studentPage = parsePositiveIntParam(qObj.page, 1, 1, 10000);
+  const paperPage = parsePositiveIntParam(qObj.ppage, 1, 1, 10000);
 
   // Expanded student & selected semester inside expansion
-  const [expandedStudentId, setExpandedStudentId] = useState<string | null>(null);
-  const [selectedSemByStudent, setSelectedSemByStudent] = useState<Record<string, number>>({});
+  const expandedStudentId = qObj.expStu || null;
+  const expandedSemNum = parsePositiveIntParam(qObj.expSem, 0, 1, 10);
+  const [selectedSemByStudent, setSelectedSemByStudent] = useState<Record<string, number>>(() =>
+    expandedStudentId && expandedSemNum > 0 ? { [expandedStudentId]: expandedSemNum } : {},
+  );
   // Expanded subject row in Subject Analysis tab
-  const [expandedSubjectKey, setExpandedSubjectKey] = useState<string | null>(null);
+  const expandedSubjectKey = qObj.expSubj || null;
 
+  const [searchInput, setSearchInput] = useState(search);
   const [modalState, setModalState] = useState<{
     open: boolean;
     studentId?: string;
     semester?: number;
   }>({ open: false });
+
+  useEffect(() => {
+    setSearchInput((prev) => (prev.trim() === search ? prev : search));
+  }, [search, navigationNonce]);
+
+  useEffect(() => {
+    if (expandedStudentId && expandedSemNum > 0) {
+      setSelectedSemByStudent((prev) =>
+        prev[expandedStudentId] === expandedSemNum
+          ? prev
+          : { ...prev, [expandedStudentId]: expandedSemNum },
+      );
+    }
+  }, [expandedStudentId, expandedSemNum]);
+
+  useRouteRestoration({
+    routeKey: 'results',
+    ready: !isLoadingRecords,
+    historyState,
+    navigationNonce,
+    onConsumeHighlight: consumeRowHighlight,
+  });
+
+  const commitQuery = (patch: Record<string, string | number | boolean | null | undefined>) => {
+    updateRouteQuery({
+      tab: viewMode !== 'students' ? viewMode : undefined,
+      q: search || undefined,
+      course: courseFilter !== 'ALL' ? courseFilter : undefined,
+      batch: batchFilter !== 'ALL' ? batchFilter : undefined,
+      sem: semesterFilter !== 'ALL' ? semesterFilter : undefined,
+      standing: standingFilter !== 'ALL' ? standingFilter : undefined,
+      res: paperResultFilter !== 'ANY' ? paperResultFilter : undefined,
+      mode: clearedFilter !== 'ANY' ? clearedFilter : undefined,
+      subjSort: subjectSort !== 'semester' ? subjectSort : undefined,
+      page: studentPage > 1 ? studentPage : undefined,
+      ppage: paperPage > 1 ? paperPage : undefined,
+      expStu: expandedStudentId || undefined,
+      expSem:
+        expandedStudentId && selectedSemByStudent[expandedStudentId]
+          ? selectedSemByStudent[expandedStudentId]
+          : undefined,
+      expSubj: expandedSubjectKey || undefined,
+      ...patch,
+    });
+  };
 
   // Index active students by id and regNo for fast batch/status lookup
   const studentIndex = useMemo(() => {
@@ -436,15 +521,11 @@ export const ResultsView: React.FC = () => {
   };
 
   const resetFilters = () => {
-    setSearch('');
-    setCourseFilter('ALL');
-    setBatchFilter('ALL');
-    setSemesterFilter('ALL');
-    setStandingFilter('ALL');
-    setPaperResultFilter('ANY');
-    setClearedFilter('ANY');
-    setStudentPage(1);
-    setPaperPage(1);
+    setSearchInput('');
+    setSelectedSemByStudent({});
+    resetRouteFilters('results', {
+      tab: viewMode !== 'students' ? viewMode : undefined,
+    });
   };
 
   const hasActiveFilter =
@@ -571,7 +652,7 @@ export const ResultsView: React.FC = () => {
           <div className="inline-flex rounded-lg border border-light-outline-variant bg-light-surface-container-low p-0.5 self-start">
             <button
               type="button"
-              onClick={() => setViewMode('students')}
+              onClick={() => commitQuery({ tab: undefined })}
               className={`px-3.5 py-1.5 text-xs font-semibold rounded-md transition-colors cursor-pointer ${
                 viewMode === 'students'
                   ? 'bg-light-primary text-light-on-primary'
@@ -582,7 +663,7 @@ export const ResultsView: React.FC = () => {
             </button>
             <button
               type="button"
-              onClick={() => setViewMode('subjects')}
+              onClick={() => commitQuery({ tab: 'subjects' })}
               className={`px-3.5 py-1.5 text-xs font-semibold rounded-md transition-colors cursor-pointer ${
                 viewMode === 'subjects'
                   ? 'bg-light-primary text-light-on-primary'
@@ -593,7 +674,7 @@ export const ResultsView: React.FC = () => {
             </button>
             <button
               type="button"
-              onClick={() => setViewMode('papers')}
+              onClick={() => commitQuery({ tab: 'papers' })}
               className={`px-3.5 py-1.5 text-xs font-semibold rounded-md transition-colors cursor-pointer ${
                 viewMode === 'papers'
                   ? 'bg-light-primary text-light-on-primary'
@@ -610,7 +691,7 @@ export const ResultsView: React.FC = () => {
               onClick={resetFilters}
               className="text-xs font-semibold text-light-primary hover:underline self-start sm:self-auto cursor-pointer"
             >
-              Clear all filters
+              Reset filters
             </button>
           )}
         </div>
@@ -620,11 +701,11 @@ export const ResultsView: React.FC = () => {
             <span className="text-[11px] font-semibold text-light-on-surface-variant">Search</span>
             <input
               type="search"
-              value={search}
+              value={searchInput}
               onChange={(e) => {
-                setSearch(e.target.value);
-                setStudentPage(1);
-                setPaperPage(1);
+                const val = e.target.value;
+                setSearchInput(val);
+                commitQuery({ q: val.trim() || undefined, page: undefined, ppage: undefined });
               }}
               placeholder="Reg No., name, or subject"
               className="w-full px-3 py-2 text-xs rounded-lg bg-light-surface-container-lowest border border-light-outline-variant text-light-on-surface focus:border-light-primary"
@@ -637,15 +718,17 @@ export const ResultsView: React.FC = () => {
               value={courseFilter}
               onChange={(e) => {
                 const next = e.target.value;
-                setCourseFilter(next);
-                if (next !== 'ALL' && batchFilter !== 'ALL' && !isBatchValidForCourse(batchFilter, next)) {
-                  setBatchFilter('ALL');
-                }
-                if (next === 'LL.B. (3-Year)' && typeof semesterFilter === 'number' && semesterFilter > 6) {
-                  setSemesterFilter('ALL');
-                }
-                setStudentPage(1);
-                setPaperPage(1);
+                const clearBatch =
+                  next !== 'ALL' && batchFilter !== 'ALL' && !isBatchValidForCourse(batchFilter, next);
+                const clearSem =
+                  next === 'LL.B. (3-Year)' && typeof semesterFilter === 'number' && semesterFilter > 6;
+                commitQuery({
+                  course: next !== 'ALL' ? next : undefined,
+                  batch: clearBatch ? undefined : batchFilter !== 'ALL' ? batchFilter : undefined,
+                  sem: clearSem ? undefined : semesterFilter !== 'ALL' ? semesterFilter : undefined,
+                  page: undefined,
+                  ppage: undefined,
+                });
               }}
               className="w-full px-3 py-2 text-xs rounded-lg bg-light-surface-container-lowest border border-light-outline-variant text-light-on-surface"
             >
@@ -660,9 +743,12 @@ export const ResultsView: React.FC = () => {
             <select
               value={batchFilter}
               onChange={(e) => {
-                setBatchFilter(e.target.value);
-                setStudentPage(1);
-                setPaperPage(1);
+                const val = e.target.value;
+                commitQuery({
+                  batch: val !== 'ALL' ? val : undefined,
+                  page: undefined,
+                  ppage: undefined,
+                });
               }}
               className="w-full px-3 py-2 text-xs rounded-lg bg-light-surface-container-lowest border border-light-outline-variant text-light-on-surface"
             >
@@ -681,9 +767,11 @@ export const ResultsView: React.FC = () => {
               value={semesterFilter}
               onChange={(e) => {
                 const val = e.target.value;
-                setSemesterFilter(val === 'ALL' ? 'ALL' : Number(val));
-                setStudentPage(1);
-                setPaperPage(1);
+                commitQuery({
+                  sem: val === 'ALL' ? undefined : Number(val),
+                  page: undefined,
+                  ppage: undefined,
+                });
               }}
               className="w-full px-3 py-2 text-xs rounded-lg bg-light-surface-container-lowest border border-light-outline-variant text-light-on-surface"
             >
@@ -704,8 +792,11 @@ export const ResultsView: React.FC = () => {
               <select
                 value={standingFilter}
                 onChange={(e) => {
-                  setStandingFilter(e.target.value as StandingFilter);
-                  setStudentPage(1);
+                  const val = e.target.value;
+                  commitQuery({
+                    standing: val !== 'ALL' ? val : undefined,
+                    page: undefined,
+                  });
                 }}
                 className="w-full px-3 py-2 text-xs rounded-lg bg-light-surface-container-lowest border border-light-outline-variant text-light-on-surface"
               >
@@ -726,9 +817,10 @@ export const ResultsView: React.FC = () => {
               </span>
               <select
                 value={subjectSort}
-                onChange={(e) =>
-                  setSubjectSort(e.target.value as 'semester' | 'lowestPass' | 'mostArrears')
-                }
+                onChange={(e) => {
+                  const val = e.target.value;
+                  commitQuery({ subjSort: val !== 'semester' ? val : undefined });
+                }}
                 className="w-full px-3 py-2 text-xs rounded-lg bg-light-surface-container-lowest border border-light-outline-variant text-light-on-surface"
               >
                 <option value="semester">Semester & Paper Code</option>
@@ -743,8 +835,8 @@ export const ResultsView: React.FC = () => {
                 <select
                   value={paperResultFilter}
                   onChange={(e) => {
-                    setPaperResultFilter(e.target.value as 'ANY' | 'Pass' | 'Fail' | 'AB');
-                    setPaperPage(1);
+                    const val = e.target.value;
+                    commitQuery({ res: val !== 'ANY' ? val : undefined, ppage: undefined });
                   }}
                   className="w-full px-2.5 py-2 text-xs rounded-lg bg-light-surface-container-lowest border border-light-outline-variant text-light-on-surface"
                 >
@@ -759,8 +851,8 @@ export const ResultsView: React.FC = () => {
                 <select
                   value={clearedFilter}
                   onChange={(e) => {
-                    setClearedFilter(e.target.value);
-                    setPaperPage(1);
+                    const val = e.target.value;
+                    commitQuery({ mode: val !== 'ANY' ? val : undefined, ppage: undefined });
                   }}
                   className="w-full px-2.5 py-2 text-xs rounded-lg bg-light-surface-container-lowest border border-light-outline-variant text-light-on-surface"
                 >
@@ -823,8 +915,12 @@ export const ResultsView: React.FC = () => {
                     return (
                       <React.Fragment key={g.studentId}>
                         <tr
+                          data-nav-row-id={g.studentId}
                           onClick={() =>
-                            setExpandedStudentId(isExpanded ? null : g.studentId)
+                            commitQuery({
+                              expStu: isExpanded ? undefined : g.studentId,
+                              expSem: isExpanded ? undefined : activeSem?.semester,
+                            })
                           }
                           className={`transition-colors cursor-pointer ${
                             isExpanded
@@ -897,7 +993,11 @@ export const ResultsView: React.FC = () => {
                               <button
                                 type="button"
                                 onClick={() =>
-                                  navigate('student-details', { studentId: g.studentId })
+                                  navigate('student-details', {
+                                    studentId: g.studentId,
+                                    rowId: g.studentId,
+                                    peerStudentIds: studentGroups.map((item) => item.studentId),
+                                  })
                                 }
                                 className="font-semibold text-light-primary hover:underline cursor-pointer"
                               >
@@ -936,12 +1036,16 @@ export const ResultsView: React.FC = () => {
                                       <button
                                         key={sem.semester}
                                         type="button"
-                                        onClick={() =>
+                                        onClick={() => {
                                           setSelectedSemByStudent((prev) => ({
                                             ...prev,
                                             [g.studentId]: sem.semester,
-                                          }))
-                                        }
+                                          }));
+                                          commitQuery({
+                                            expStu: g.studentId,
+                                            expSem: sem.semester,
+                                          });
+                                        }}
                                         className={`px-3 py-2 rounded-lg border text-left transition-colors cursor-pointer ${
                                           isSelected
                                             ? 'bg-light-primary text-light-on-primary border-light-primary'
@@ -1096,7 +1200,10 @@ export const ResultsView: React.FC = () => {
               <button
                 type="button"
                 disabled={safeStudentPage <= 1}
-                onClick={() => setStudentPage((p) => Math.max(1, p - 1))}
+                onClick={() => {
+                  const nextP = Math.max(1, safeStudentPage - 1);
+                  commitQuery({ page: nextP > 1 ? nextP : undefined });
+                }}
                 className={`px-3 py-1 rounded-md border border-light-outline-variant text-xs font-semibold ${
                   safeStudentPage <= 1
                     ? 'bg-light-surface-container text-light-on-surface-variant cursor-not-allowed'
@@ -1111,7 +1218,10 @@ export const ResultsView: React.FC = () => {
               <button
                 type="button"
                 disabled={safeStudentPage >= totalStudentPages}
-                onClick={() => setStudentPage((p) => Math.min(totalStudentPages, p + 1))}
+                onClick={() => {
+                  const nextP = Math.min(totalStudentPages, safeStudentPage + 1);
+                  commitQuery({ page: nextP > 1 ? nextP : undefined });
+                }}
                 className={`px-3 py-1 rounded-md border border-light-outline-variant text-xs font-semibold ${
                   safeStudentPage >= totalStudentPages
                     ? 'bg-light-surface-container text-light-on-surface-variant cursor-not-allowed'
@@ -1138,7 +1248,7 @@ export const ResultsView: React.FC = () => {
                 {semesterFilter !== 'ALL' && (
                   <button
                     type="button"
-                    onClick={() => setSemesterFilter('ALL')}
+                    onClick={() => commitQuery({ sem: undefined, page: undefined, ppage: undefined })}
                     className="text-xs font-semibold text-light-primary hover:underline cursor-pointer"
                   >
                     Show all semesters
@@ -1153,7 +1263,11 @@ export const ResultsView: React.FC = () => {
                       key={sc.semester}
                       type="button"
                       onClick={() =>
-                        setSemesterFilter(isActive ? 'ALL' : sc.semester)
+                        commitQuery({
+                          sem: isActive ? undefined : sc.semester,
+                          page: undefined,
+                          ppage: undefined,
+                        })
                       }
                       className={`p-3.5 rounded-xl border text-left transition-colors cursor-pointer ${
                         isActive
@@ -1249,7 +1363,10 @@ export const ResultsView: React.FC = () => {
                       return (
                         <React.Fragment key={sg.key}>
                           <tr
-                            onClick={() => setExpandedSubjectKey(isOpen ? null : sg.key)}
+                            data-nav-row-id={sg.key}
+                            onClick={() =>
+                              commitQuery({ expSubj: isOpen ? undefined : sg.key })
+                            }
                             className={`cursor-pointer transition-colors ${
                               isOpen
                                 ? 'bg-light-surface-container-low'
@@ -1333,8 +1450,15 @@ export const ResultsView: React.FC = () => {
                                       {sg.rows.map((r) => (
                                         <tr
                                           key={r.id}
+                                          data-nav-row-id={r.id}
                                           onClick={() =>
-                                            navigate('student-details', { studentId: r.studentId })
+                                            navigate('student-details', {
+                                              studentId: r.studentId,
+                                              rowId: r.id,
+                                              peerStudentIds: Array.from(
+                                                new Set(sg.rows.map((item) => item.studentId)),
+                                              ),
+                                            })
                                           }
                                           className="hover:bg-light-surface-container-low cursor-pointer"
                                         >
@@ -1424,7 +1548,16 @@ export const ResultsView: React.FC = () => {
                   pagedPapers.map((r) => (
                     <tr
                       key={r.id}
-                      onClick={() => navigate('student-details', { studentId: r.studentId })}
+                      data-nav-row-id={r.id}
+                      onClick={() =>
+                        navigate('student-details', {
+                          studentId: r.studentId,
+                          rowId: r.id,
+                          peerStudentIds: Array.from(
+                            new Set(paperLedgerRows.map((item) => item.studentId)),
+                          ),
+                        })
+                      }
                       className="hover:bg-light-surface-container-low/60 transition-colors cursor-pointer"
                     >
                       <td className="py-3 px-4 font-mono text-light-primary tabular-nums">
@@ -1505,7 +1638,10 @@ export const ResultsView: React.FC = () => {
               <button
                 type="button"
                 disabled={safePaperPage <= 1}
-                onClick={() => setPaperPage((p) => Math.max(1, p - 1))}
+                onClick={() => {
+                  const nextP = Math.max(1, safePaperPage - 1);
+                  commitQuery({ ppage: nextP > 1 ? nextP : undefined });
+                }}
                 className={`px-3 py-1 rounded-md border border-light-outline-variant text-xs font-semibold ${
                   safePaperPage <= 1
                     ? 'bg-light-surface-container text-light-on-surface-variant cursor-not-allowed'
@@ -1520,7 +1656,10 @@ export const ResultsView: React.FC = () => {
               <button
                 type="button"
                 disabled={safePaperPage >= totalPaperPages}
-                onClick={() => setPaperPage((p) => Math.min(totalPaperPages, p + 1))}
+                onClick={() => {
+                  const nextP = Math.min(totalPaperPages, safePaperPage + 1);
+                  commitQuery({ ppage: nextP > 1 ? nextP : undefined });
+                }}
                 className={`px-3 py-1 rounded-md border border-light-outline-variant text-xs font-semibold ${
                   safePaperPage >= totalPaperPages
                     ? 'bg-light-surface-container text-light-on-surface-variant cursor-not-allowed'

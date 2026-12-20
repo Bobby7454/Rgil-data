@@ -59,6 +59,9 @@ export interface AuditLogRecord {
   action: string;
   target: string | null;
   details: string | null;
+  beforeJson?: string | null;
+  afterJson?: string | null;
+  reason?: string | null;
   ipAddress: string | null;
   createdAt: string;
 }
@@ -463,4 +466,653 @@ export interface ExamFeesSummaryResponse {
   byCourse: ExamFeesSummaryBucket[];
   byBatch: ExamFeesSummaryBucket[];
 }
+
+export type PaperCatalogType = 'theory' | 'seminar_clinical' | 'optional';
+
+export interface PaperCatalogRecord {
+  id: string;
+  programme: 'LL.B. (3-Year)' | 'B.A. LL.B. (5-Year)';
+  courseKey: 'LLB' | 'BALLB';
+  semester: number;
+  paperCode: string;
+  paperOrder: number;
+  paperName: string;
+  officialLabel: string;
+  paperType: PaperCatalogType;
+  optionalGroup: string;
+  countsForFee: boolean;
+  maxInternal: number;
+  maxExternal: number;
+  credits: number;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export type ExamNotificationStatus = 'draft' | 'open' | 'closed';
+
+export interface BatchSemesterHistoryEntry {
+  previousSemester: number;
+  nextSemester: number;
+  previousAdditional?: number[];
+  nextAdditional?: number[];
+  action: 'seed' | 'confirm' | 'edit' | 'advance';
+  reason: string;
+  notificationId?: string;
+  updatedBy: string;
+  updatedAt: string;
+}
+
+export interface BatchSemesterProgressRecord {
+  id: string;
+  programme: 'LL.B. (3-Year)' | 'B.A. LL.B. (5-Year)';
+  courseKey: 'LLB' | 'BALLB';
+  batch: string;
+  currentSemester: number;
+  additionalSemesters: number[];
+  highestResultSemester: number;
+  studentCount: number;
+  confirmed: boolean;
+  updatedBy: string;
+  updatedAt: string;
+  history: BatchSemesterHistoryEntry[];
+}
+
+export interface ExamLateFeeTier {
+  label: string;
+  fromDate: string; // YYYY-MM-DD
+  toDate: string; // YYYY-MM-DD
+  amount: number;
+}
+
+export interface ExamOtherFeeItem {
+  label: string;
+  amount: number;
+  appliesTo: 'Regular' | 'Supplementary' | 'Both';
+}
+
+export interface ExamFeeScheduleRecord {
+  id: string;
+  notificationId: string;
+  regularFeePerSemester: number;
+  supplementaryTier1Fee: number;
+  supplementaryTier2Fee: number;
+  supplementaryTier3PlusFee: number;
+  supplementarySeminarFlatFee: number;
+  improvementFee: number | null;
+  otherFees: ExamOtherFeeItem[];
+  lateFeeTiers: ExamLateFeeTier[];
+  updatedBy: string;
+  updatedAt: string;
+}
+
+export type NotificationProgrammeKey = 'LLB' | 'BALLB' | 'BBALLB';
+
+export interface UniversityFineTier {
+  label: string;
+  amount: number;
+  dateHint: string;
+  deadlineRule?: string;
+  chargeToStudent: boolean;
+}
+
+export interface UniversityFeeSchedule {
+  regularFee: number | null;
+  backlogPerPaperFee: number | null;
+  backlogMaxFee: number | null;
+  registrationFee: number | null;
+  fineTiers: UniversityFineTier[];
+}
+
+export interface LastChanceRule {
+  year: number;
+  programme: NotificationProgrammeKey;
+  note: string;
+  snippet?: string;
+}
+
+export interface DetectedFieldWithEvidence<T> {
+  value: T;
+  snippet: string;
+  uncertain: boolean;
+}
+
+export interface NotificationDateHints {
+  notificationDateHint: string;
+  lastDateNoFineHint: string;
+  ddDateHint: string;
+  specialMessengerHint: string;
+  fineDateHints: Array<{
+    label: string;
+    amount: number;
+    dateHint: string;
+    snippet: string;
+  }>;
+  examStartDateHint: string;
+  snippets: string[];
+}
+
+export interface NotificationPdfParseResult {
+  fileName: string;
+  mimeType: string;
+  fileSize: number;
+  sha256: string;
+  usedOcr: boolean;
+  usedLlm: boolean;
+  pageCount: number;
+  extractedText: string;
+  duplicateWarning: {
+    exists: boolean;
+    notificationId?: string;
+    notificationTitle?: string;
+    sourceDocumentId?: string;
+    uploadedAt?: string;
+  } | null;
+  fields: {
+    reference: DetectedFieldWithEvidence<string>;
+    title: DetectedFieldWithEvidence<string>;
+    sessionLabel: DetectedFieldWithEvidence<string>;
+    programmes: DetectedFieldWithEvidence<NotificationProgrammeKey[]>;
+    semesters: DetectedFieldWithEvidence<number[]>;
+    universityFeeSchedule: DetectedFieldWithEvidence<UniversityFeeSchedule>;
+    lastChanceRules: DetectedFieldWithEvidence<LastChanceRule[]>;
+  };
+  dateHints: NotificationDateHints;
+}
+
+export interface NotificationDeletePreview {
+  notificationId: string;
+  title: string;
+  registrationsCount: number;
+  matchedPaymentsCount: number;
+  issuedAcknowledgementsCount: number;
+  timetablesCount: number;
+  sourceDocumentsCount: number;
+  requiresTypedConfirmation: boolean;
+  requiresReason: boolean;
+}
+
+export interface DetectedBatchOutlier {
+  studentId: string;
+  regNo: string;
+  fullName: string;
+  detectedSemester: number;
+  reason: string;
+}
+
+export interface DetectedBatchSemesterSummary {
+  id: string;
+  programme: string;
+  courseKey: 'LLB' | 'BALLB';
+  notificationProgrammeKey: NotificationProgrammeKey;
+  batch: string;
+  majoritySemester: number;
+  highestRegularResultSemester: number;
+  activeStudentCount: number;
+  regularCandidateCount: number;
+  arrearCandidateCount: number;
+  confirmed: boolean;
+  hasConflict: boolean;
+  isLastChance: boolean;
+  lastChanceNote: string;
+  outliers: DetectedBatchOutlier[];
+  noResultsStudents: Array<{ studentId: string; regNo: string; fullName: string }>;
+  warnings: string[];
+}
+
+export type CandidateStatusFilterOption = 'ALL' | 'PAID' | 'NOT_PAID' | 'ACKNOWLEDGED';
+
+export type ComponentPendingBadge =
+  | 'Supplementary pending'
+  | 'Regular pending'
+  | 'Both pending'
+  | 'Partially paid'
+  | null;
+
+export type CandidateComponentAttentionFilter =
+  | 'ALL'
+  | 'NEEDS_ATTENTION'
+  | 'REGULAR_PAID_SUPP_PENDING'
+  | 'SUPP_PAID_REGULAR_PENDING'
+  | 'NEEDS_VERIFICATION';
+
+export interface NotificationOptionalTargetSpec {
+  targetKey: string;
+  programmeKey: NotificationProgrammeKey;
+  courseKey: 'LLB' | 'BALLB';
+  programmeLabel: string;
+  semester: number;
+  optionalGroup: string;
+  hasRegularSemester: boolean;
+  options: Array<{ paperCode: string; paperName: string; officialLabel: string }>;
+  selectedPaperCode?: string;
+  prefilledFromTitle?: string;
+  prefilledFromId?: string;
+}
+
+export interface ExamNotificationRecord {
+  id: string;
+  reference: string;
+  title: string;
+  sessionLabel: string;
+  semestersByProgramme: {
+    LLB: number[];
+    BALLB: number[];
+    BBALLB?: number[];
+  };
+  extraSupplementaryByProgramme: {
+    LLB: number[];
+    BALLB: number[];
+    BBALLB?: number[];
+  };
+  optionalPapersByTarget?: Record<string, string>;
+  maxArrearYears: number;
+  maxArrearAttempts: number;
+  startDate: string;
+  lastDateNoFine: string;
+  lastDateWithFine: string;
+  examStartDate: string;
+  status: ExamNotificationStatus;
+  batchesAdvancedAt: string;
+  sourceFileName: string;
+  sourceMimeType: string;
+  sourceFileSize: number;
+  sourceSha256?: string;
+  sourceDocumentId?: string;
+  hasFileCopy: boolean;
+  feeSchedule: ExamFeeScheduleRecord | null;
+  universityFeeSchedule?: UniversityFeeSchedule | null;
+  lastChanceRules?: LastChanceRule[];
+  deletedAt?: string | null;
+  deletedBy?: string;
+  deleteReason?: string;
+  createdBy: string;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export type ExamRegistrationStatus =
+  | 'Eligible'
+  | 'Partially Paid'
+  | 'Paid'
+  | 'Acknowledged'
+  | 'Exempt'
+  | 'Withdrawn';
+
+export interface StudentOptionalChoiceRecord {
+  id: string;
+  studentId: string;
+  rollNo: string;
+  programme: string;
+  semester: number;
+  optionalGroup: string;
+  paperCode: string;
+  chosenBy: string;
+  reason: string;
+  isException?: boolean;
+  source?: 'manual_exception' | 'notification_session' | 'result_history' | 'manual';
+  notificationId?: string;
+  updatedAt: string;
+}
+
+export interface StudentSemesterOverrideRecord {
+  studentId: string;
+  overrideSemester: number;
+  additionalSemesters?: number[];
+  reason: string;
+  updatedBy: string;
+  updatedAt: string;
+}
+
+export interface StudentArrearAdjustmentRecord {
+  id: string;
+  notificationId: string;
+  studentId: string;
+  semester: number;
+  paperCode: string;
+  paperName: string;
+  action: 'add' | 'remove';
+  reason: string;
+  createdBy: string;
+  createdAt: string;
+}
+
+export interface StudentSupplementarySelectionRecord {
+  id: string;
+  notificationId: string;
+  studentId: string;
+  selectedPaperCodes: string[];
+  untickedReasons?: Record<string, string>;
+  updatedBy: string;
+  reason: string;
+  updatedAt: string;
+}
+
+export interface SupplementarySemesterBreakdown {
+  semester: number;
+  paperCount: number;
+  hasSeminar: boolean;
+  appliedRule: 'seminar_flat' | 'tier_1' | 'tier_2' | 'tier_3_plus';
+  fee: number;
+  paperCodes: string[];
+}
+
+export interface ExamCandidatePaperItem {
+  paperCode: string;
+  paperName: string;
+  officialLabel: string;
+  semester: number;
+  paperType: PaperCatalogType;
+  optionalGroup: string;
+  countsForFee: boolean;
+  selected?: boolean;
+  resultStatus?: string;
+  grade?: string;
+  attempts?: number;
+  manualAdjustmentId?: string;
+  manualAction?: 'add' | 'remove';
+  manualReason?: string;
+  optionalResolutionSource?:
+    | 'session_setting'
+    | 'student_exception'
+    | 'earlier_record'
+    | 'notification_fallback'
+    | 'missing';
+  needsVerification?: boolean;
+  verificationNote?: string;
+  untickReason?: string;
+}
+
+export interface ExamCandidateItem {
+  studentId: string;
+  regNo: string;
+  fullName: string;
+  fatherName: string;
+  course: string;
+  courseKey: 'LLB' | 'BALLB';
+  notificationProgrammeKey?: NotificationProgrammeKey;
+  batch: string;
+  studentStatus: StudentStatus;
+  kind: 'Regular' | 'Supplementary';
+  regularSemester: number | null;
+  batchCurrentSemester: number | null;
+  effectiveSemester: number | null;
+  semesterOverridden: boolean;
+  semesterOverrideReason: string;
+  isLastChance?: boolean;
+  lastChanceNote?: string;
+  papers: ExamCandidatePaperItem[];
+  selectedPaperCodes: string[];
+  semesterBreakdown: SupplementarySemesterBreakdown[];
+  missingOptionalGroups: Array<{
+    semester: number;
+    optionalGroup: string;
+    options: Array<{ paperCode: string; paperName: string }>;
+  }>;
+  registrationId: string | null;
+  registrationStatus: ExamRegistrationStatus;
+  feeDue: number | null;
+  feePaid: number;
+  transactionIds: string[];
+  receiptNos: string[];
+  acknowledgementNo: string;
+  alsoSupplementarySummary?: string;
+  alsoRegularSummary?: string;
+  combinedFeeDue?: number;
+  combinedFeePaid?: number;
+  combinedDisplayStatus?: 'Paid' | 'Not Paid' | 'Acknowledged';
+  pendingBadge?: ComponentPendingBadge;
+  combinedAcknowledgementNo?: string;
+  needsVerification?: boolean;
+}
+
+export interface CandidateRegularComponent {
+  semester: number;
+  papers: ExamCandidatePaperItem[];
+  missingOptionalGroups: ExamCandidateItem['missingOptionalGroups'];
+  registrationId: string | null;
+  feeDue: number;
+  feePaid: number;
+  balance: number;
+  registrationStatus: ExamRegistrationStatus;
+  transactionIds: string[];
+  receiptNos: string[];
+  isLastChance?: boolean;
+  lastChanceNote?: string;
+  semesterOverridden: boolean;
+  semesterOverrideReason: string;
+  batchCurrentSemester: number | null;
+}
+
+export interface CandidateSupplementarySemesterComponent {
+  semester: number;
+  papers: ExamCandidatePaperItem[];
+  selectedPaperCodes: string[];
+  breakdown: SupplementarySemesterBreakdown | null;
+  registrationId: string | null;
+  feeDue: number;
+  feePaid: number;
+  balance: number;
+  registrationStatus: ExamRegistrationStatus;
+  transactionIds: string[];
+  receiptNos: string[];
+  needsVerification: boolean;
+}
+
+export interface ExamAcknowledgementRecord {
+  id: string;
+  notificationId: string;
+  studentId: string;
+  rollNo: string;
+  acknowledgementNo: string;
+  verificationToken: string;
+  isPartial: boolean;
+  partialReason: string;
+  regularSummary: Array<{
+    semester: number;
+    feeDue: number;
+    feePaid: number;
+    status: ExamRegistrationStatus;
+    papers: Array<{
+      paperCode: string;
+      paperName: string;
+      paperType: PaperCatalogType;
+      optionalGroup?: string;
+    }>;
+    optionalPaperCode?: string;
+    optionalPaperName?: string;
+    transactionIds: string[];
+    receiptNos: string[];
+  }>;
+  supplementarySummary: Array<{
+    semester: number;
+    feeDue: number;
+    feePaid: number;
+    status: ExamRegistrationStatus;
+    appliedRule?: string;
+    papers: Array<{
+      paperCode: string;
+      paperName: string;
+      paperType: PaperCatalogType;
+      optionalGroup?: string;
+      optionalResolutionSource?: string;
+      needsVerification?: boolean;
+    }>;
+    transactionIds: string[];
+    receiptNos: string[];
+  }>;
+  optionalSummary: Array<{
+    kind?: 'Regular' | 'Supplementary';
+    semester: number;
+    optionalGroup?: string;
+    paperCode: string;
+    paperName: string;
+    source: string;
+    needsVerification?: boolean;
+  }>;
+  transactionIds: string[];
+  receiptNos: string[];
+  totalFeeDue: number;
+  totalFeePaid: number;
+  status: 'Issued' | 'Voided';
+  issuedBy: string;
+  issuedAt: string;
+  voidedBy: string;
+  voidedAt: string;
+  voidReason: string;
+}
+
+export interface CombinedExamCandidate {
+  studentId: string;
+  regNo: string;
+  fullName: string;
+  fatherName: string;
+  course: string;
+  courseKey: 'LLB' | 'BALLB';
+  notificationProgrammeKey: NotificationProgrammeKey;
+  batch: string;
+  studentStatus: StudentStatus;
+  hasRegular: boolean;
+  hasSupplementary: boolean;
+  regularComponents: CandidateRegularComponent[];
+  regularComponent: CandidateRegularComponent | null;
+  supplementaryComponents: CandidateSupplementarySemesterComponent[];
+  feeDue: number;
+  feePaid: number;
+  balance: number;
+  overallStatus: 'Paid' | 'Not Paid' | 'Acknowledged';
+  pendingBadge: ComponentPendingBadge;
+  needsAttention: boolean;
+  needsVerification: boolean;
+  acknowledgement: ExamAcknowledgementRecord | null;
+  acknowledgementNo: string;
+  transactionIds: string[];
+  receiptNos: string[];
+}
+
+export interface EligibilityApiResponse {
+  ok: boolean;
+  rollNo: string;
+  student: {
+    id: string;
+    regNo: string;
+    fullName: string;
+    fatherName: string;
+    course: string;
+    batch: string;
+    status: StudentStatus;
+  };
+  notification: {
+    id: string;
+    reference: string;
+    title: string;
+    sessionLabel: string;
+    lastDateNoFine: string;
+    lastDateWithFine: string;
+    examStartDate: string;
+  } | null;
+  regular: {
+    eligible: boolean;
+    semesters: Array<{
+      semester: number;
+      feeDue: number;
+      feePaid: number;
+      balance: number;
+      status: ExamRegistrationStatus;
+      papers: Array<{
+        paperCode: string;
+        paperName: string;
+        paperType: PaperCatalogType;
+        optionalGroup: string;
+      }>;
+    }>;
+    expectedFee: number;
+    paidFee: number;
+    balance: number;
+  };
+  supplementary: {
+    eligible: boolean;
+    semesters: Array<{
+      semester: number;
+      paperCount: number;
+      appliedRule: string;
+      feeDue: number;
+      feePaid: number;
+      balance: number;
+      status: ExamRegistrationStatus;
+      papers: Array<{
+        paperCode: string;
+        paperName: string;
+        paperType: PaperCatalogType;
+        selected: boolean;
+        needsVerification?: boolean;
+      }>;
+    }>;
+    expectedFee: number;
+    paidFee: number;
+    balance: number;
+  };
+  combined: {
+    expectedFee: number;
+    paidFee: number;
+    balance: number;
+    overallStatus: 'Paid' | 'Not Paid' | 'Acknowledged';
+    pendingBadge: ComponentPendingBadge;
+  };
+  warnings: string[];
+}
+
+export interface ExamNotificationPreviewTarget {
+  programme: string;
+  courseKey: NotificationProgrammeKey;
+  semester: number;
+  isExtraSupplementary: boolean;
+  matchedBatches: string[];
+  regularCount: number;
+  arrearCount: number;
+  warnings?: string[];
+}
+
+export interface ExamNotificationPreviewResponse {
+  targets: ExamNotificationPreviewTarget[];
+  totalRegularRegistrations: number;
+  totalArrearCandidates: number;
+  unconfirmedBatchCount: number;
+  detectedBatches?: DetectedBatchSemesterSummary[];
+  warningsCount?: number;
+}
+
+export interface BatchAdvanceCandidate {
+  id: string;
+  programme: 'LL.B. (3-Year)' | 'B.A. LL.B. (5-Year)';
+  courseKey: 'LLB' | 'BALLB';
+  batch: string;
+  currentSemester: number;
+  nextSemester: number;
+  maxSemester: number;
+  canAdvance: boolean;
+  studentCount: number;
+}
+
+export interface ExamNotificationCandidatesResponse {
+  notification: ExamNotificationRecord;
+  regular: ExamCandidateItem[];
+  arrears: ExamCandidateItem[];
+  combined?: CombinedExamCandidate[];
+  acknowledgements?: ExamAcknowledgementRecord[];
+  summary: {
+    regularCount: number;
+    arrearsCount: number;
+    missingOptionalCount: number;
+    feeConfigured: boolean;
+    needsAttentionCount?: number;
+    regPaidSuppPendingCount?: number;
+    suppPaidRegPendingCount?: number;
+    acknowledgementCount?: number;
+    needsVerificationCount?: number;
+  };
+}
+
+
+
+
 

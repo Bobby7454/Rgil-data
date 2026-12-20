@@ -1,5 +1,6 @@
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import { useRecords, type ReadmissionApplyItem } from '../context/RecordsContext';
+import { useRouteRestoration } from '../hooks/useRouteRestoration';
 import type {
   ReadmissionCorrectionInput,
   ReadmissionCorrectionRecord,
@@ -180,7 +181,13 @@ export const ReadmissionOrderPanel: React.FC = () => {
     fetchReadmissionCorrections,
     deleteReadmissionCorrection,
     hasPermission,
+    currentRoute,
+    historyState,
+    navigationNonce,
     navigate,
+    updateRouteQuery,
+    consumeRowHighlight,
+    goBack,
     showToast,
   } = useRecords();
 
@@ -227,9 +234,54 @@ export const ReadmissionOrderPanel: React.FC = () => {
     appliedRegNos: string[];
     savedOrder?: SavedReadmissionOrder;
   } | null>(null);
-  const [viewingOrder, setViewingOrder] = useState<SavedReadmissionOrder | null>(null);
+  const [recentSavedOrder, setRecentSavedOrder] = useState<SavedReadmissionOrder | null>(null);
   const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
   const [downloadingId, setDownloadingId] = useState<string | null>(null);
+
+  const qObj = useMemo(
+    () => (currentRoute.routeKey === 'upload' ? currentRoute.query : {}),
+    [currentRoute.routeKey, currentRoute.query],
+  );
+  const activeOrderId = qObj.orderId || '';
+  const viewingOrder = useMemo(() => {
+    if (!activeOrderId) return null;
+    return (
+      savedReadmissionOrders.find((o) => o.id === activeOrderId) ||
+      (recentSavedOrder?.id === activeOrderId ? recentSavedOrder : null)
+    );
+  }, [activeOrderId, recentSavedOrder, savedReadmissionOrders]);
+
+  const openOrderViewer = useCallback(
+    (order: SavedReadmissionOrder | null | undefined) => {
+      if (!order) return;
+      setRecentSavedOrder(order);
+      updateRouteQuery(
+        { ...qObj, tab: 'readmission', orderId: order.id },
+        { push: true, highlightId: order.id },
+      );
+    },
+    [qObj, updateRouteQuery],
+  );
+
+  useEffect(() => {
+    if (!viewingOrder) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        goBack('upload');
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [goBack, viewingOrder]);
+
+  useRouteRestoration({
+    routeKey: 'upload',
+    ready: true,
+    historyState,
+    navigationNonce,
+    onConsumeHighlight: consumeRowHighlight,
+  });
 
   const [savedCorrections, setSavedCorrections] = useState<ReadmissionCorrectionRecord[]>([]);
   const [showCorrectionsPanel, setShowCorrectionsPanel] = useState(false);
@@ -1442,7 +1494,7 @@ export const ReadmissionOrderPanel: React.FC = () => {
                 {applySummary.savedOrder && (
                   <button
                     type="button"
-                    onClick={() => setViewingOrder(applySummary.savedOrder || null)}
+                    onClick={() => openOrderViewer(applySummary.savedOrder)}
                     className="px-3 py-1.5 rounded-sm bg-light-primary text-light-on-primary font-label text-label-md hover:bg-light-primary-container cursor-pointer"
                   >
                     View Saved Order Copy
@@ -1550,7 +1602,11 @@ export const ReadmissionOrderPanel: React.FC = () => {
               </thead>
               <tbody className="divide-y divide-light-outline-variant">
                 {savedReadmissionOrders.map((ord) => (
-                  <tr key={ord.id} className="hover:bg-light-surface-container-low">
+                  <tr
+                    key={ord.id}
+                    data-nav-row-id={ord.id}
+                    className="hover:bg-light-surface-container-low"
+                  >
                     <td className="px-3 py-2.5 align-top">
                       <div className="flex flex-wrap items-center gap-1.5">
                         <span className="font-mono text-mono-sm text-light-primary font-semibold break-all">
@@ -1598,7 +1654,7 @@ export const ReadmissionOrderPanel: React.FC = () => {
                       <div className="inline-flex items-center gap-gutter-xs">
                         <button
                           type="button"
-                          onClick={() => setViewingOrder(ord)}
+                          onClick={() => openOrderViewer(ord)}
                           className="inline-flex items-center gap-1 px-2.5 py-1 rounded-sm bg-light-primary text-light-on-primary hover:bg-light-primary-container font-label text-label-sm cursor-pointer"
                         >
                           <span className="material-symbols-outlined text-[15px]" aria-hidden="true">
@@ -1747,7 +1803,7 @@ export const ReadmissionOrderPanel: React.FC = () => {
 
       <ReadmissionOrderViewerModal
         order={viewingOrder}
-        onClose={() => setViewingOrder(null)}
+        onClose={() => goBack('upload')}
       />
     </div>
   );

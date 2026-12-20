@@ -8,7 +8,12 @@ import {
   generateBatchOptionsForCourse,
   isBatchValidForCourse,
 } from '../data/aknuCatalog';
+import { useRouteRestoration } from '../hooks/useRouteRestoration';
 import { normalizeAcademicYear } from '../utils/examFeeNormalization';
+import {
+  parseEnumParam,
+  parsePositiveIntParam,
+} from '../utils/navigationState';
 import { exportFilteredStudents } from '../utils/spreadsheet';
 
 const PAGE_SIZE = 10;
@@ -46,66 +51,141 @@ const SORT_FIELD_LABELS: Record<StudentSortField, string> = {
   status: 'Status',
 };
 
+const VALID_COURSES = ['All courses', 'LL.B. (3-Year)', 'B.A. LL.B. (5-Year)'] as const;
+const VALID_GENDERS = ['All genders', 'Male', 'Female', 'Other'] as const;
+const VALID_STATUSES = ['Any', 'Final', 'Provisional', 'Arrears', 'Discontinued'] as const;
+const VALID_CASTES = ['All castes', 'OC', 'BC-A', 'BC-B', 'BC-D', 'SC', 'ST'] as const;
+const VALID_FEE_STATUSES = ['Any', 'Paid', 'Not paid'] as const;
+const VALID_SORT_FIELDS: readonly StudentSortField[] = [
+  'regNo',
+  'fullName',
+  'courseBatch',
+  'mobile',
+  'cgpa',
+  'arrearsCount',
+  'status',
+];
+
 export const StudentsView: React.FC = () => {
-  const { activeStudents, examFees, isLoadingRecords, studentPreset, navigate, hasPermission } = useRecords();
+  const {
+    activeStudents,
+    examFees,
+    isLoadingRecords,
+    currentRoute,
+    historyState,
+    navigationNonce,
+    navigate,
+    updateRouteQuery,
+    consumeRowHighlight,
+    resetRouteFilters,
+    hasPermission,
+  } = useRecords();
   const canAdd = hasPermission('canAdd');
   const canExport = hasPermission('canExport');
 
-  const [search, setSearch] = useState(studentPreset.search || '');
-  const [course, setCourse] = useState(studentPreset.course || 'All courses');
-  const [batch, setBatch] = useState(studentPreset.batch || 'All batches');
-  const [status, setStatus] = useState(studentPreset.status || 'Any');
-  const [gender, setGender] = useState('All genders');
-  const [caste, setCaste] = useState('All castes');
-  const [district, setDistrict] = useState('All districts');
-  const [birthMonth, setBirthMonth] = useState<string>(
-    studentPreset.birthMonth ? String(studentPreset.birthMonth) : 'Any',
-  );
-  const [minCgpa, setMinCgpa] = useState('');
-  const [feeStatus, setFeeStatus] = useState<'Any' | 'Paid' | 'Not paid'>('Any');
-  const [feeAcademicYear, setFeeAcademicYear] = useState<string>('All years');
-  const [showAdvancedFilters, setShowAdvancedFilters] = useState(
-    Boolean(studentPreset.birthMonth),
-  );
-  const [sortField, setSortField] = useState<StudentSortField | null>(null);
-  const [sortDir, setSortDir] = useState<'asc' | 'desc'>('asc');
-  const [page, setPage] = useState(1);
+  const qObj = currentRoute.routeKey === 'students' ? currentRoute.query : {};
+  const search = qObj.q || '';
+  const course = parseEnumParam(qObj.course, VALID_COURSES, 'All courses');
+  const batch = qObj.batch || 'All batches';
+  const status = parseEnumParam(qObj.status, VALID_STATUSES, 'Any');
+  const gender = parseEnumParam(qObj.gender, VALID_GENDERS, 'All genders');
+  const caste = parseEnumParam(qObj.caste, VALID_CASTES, 'All castes');
+  const district = qObj.district || 'All districts';
+  const birthMonthNum = parsePositiveIntParam(qObj.birthMonth, 0, 1, 12);
+  const birthMonth = birthMonthNum > 0 ? String(birthMonthNum) : 'Any';
+  const minCgpa = qObj.minCgpa || '';
+  const feeStatus = parseEnumParam(qObj.feeStatus, VALID_FEE_STATUSES, 'Any');
+  const feeAcademicYear = qObj.feeAy || 'All years';
+  const showAdvancedFilters =
+    qObj.adv === '1' ||
+    birthMonth !== 'Any' ||
+    caste !== 'All castes' ||
+    district !== 'All districts' ||
+    Boolean(minCgpa);
+  const sortField = qObj.sort
+    ? parseEnumParam(qObj.sort, VALID_SORT_FIELDS, 'regNo')
+    : null;
+  const sortDir = parseEnumParam(qObj.dir, ['asc', 'desc'] as const, 'asc');
+  const page = parsePositiveIntParam(qObj.page, 1, 1, 10000);
+
+  const [searchInput, setSearchInput] = useState(search);
   const [addModalOpen, setAddModalOpen] = useState(false);
 
-  const toggleSort = (field: StudentSortField) => {
-    setPage(1);
-    if (sortField === field) {
-      setSortDir((prev) => (prev === 'asc' ? 'desc' : 'asc'));
-      return;
-    }
-    setSortField(field);
-    // Default numeric performance columns to highest-first on first click
-    setSortDir(field === 'cgpa' || field === 'arrearsCount' ? 'desc' : 'asc');
+  // Keep local search input synced when Back/Forward or Reset updates URL
+  useEffect(() => {
+    setSearchInput((prev) => (prev.trim() === search ? prev : search));
+  }, [search, navigationNonce]);
+
+  useRouteRestoration({
+    routeKey: 'students',
+    ready: !isLoadingRecords,
+    historyState,
+    navigationNonce,
+    onConsumeHighlight: consumeRowHighlight,
+  });
+
+  const commitQuery = (patch: Record<string, string | number | boolean | null | undefined>) => {
+    const merged: Record<string, string | number | boolean | null | undefined> = {
+      q: search || undefined,
+      course: course !== 'All courses' ? course : undefined,
+      batch: batch !== 'All batches' ? batch : undefined,
+      status: status !== 'Any' ? status : undefined,
+      gender: gender !== 'All genders' ? gender : undefined,
+      caste: caste !== 'All castes' ? caste : undefined,
+      district: district !== 'All districts' ? district : undefined,
+      birthMonth: birthMonth !== 'Any' ? birthMonth : undefined,
+      minCgpa: minCgpa || undefined,
+      feeStatus: feeStatus !== 'Any' ? feeStatus : undefined,
+      feeAy: feeAcademicYear !== 'All years' ? feeAcademicYear : undefined,
+      adv: showAdvancedFilters ? '1' : undefined,
+      sort: sortField || undefined,
+      dir: sortField ? sortDir : undefined,
+      page: page > 1 ? page : undefined,
+      ...patch,
+    };
+    updateRouteQuery(merged);
   };
 
-  useEffect(() => {
-    if (studentPreset.course) setCourse(studentPreset.course);
-    if (studentPreset.batch) setBatch(studentPreset.batch);
-    if (studentPreset.status) setStatus(studentPreset.status);
-    if (studentPreset.birthMonth) {
-      setBirthMonth(String(studentPreset.birthMonth));
-      setShowAdvancedFilters(true);
+  const hasActiveFiltersOrSort =
+    Boolean(search) ||
+    course !== 'All courses' ||
+    batch !== 'All batches' ||
+    status !== 'Any' ||
+    gender !== 'All genders' ||
+    caste !== 'All castes' ||
+    district !== 'All districts' ||
+    birthMonth !== 'Any' ||
+    Boolean(minCgpa) ||
+    feeStatus !== 'Any' ||
+    feeAcademicYear !== 'All years' ||
+    Boolean(sortField);
+
+  const handleResetFilters = () => {
+    setSearchInput('');
+    resetRouteFilters('students');
+  };
+
+  const toggleSort = (field: StudentSortField) => {
+    if (sortField === field) {
+      commitQuery({ dir: sortDir === 'asc' ? 'desc' : 'asc', page: undefined });
+      return;
     }
-    if (studentPreset.search) setSearch(studentPreset.search);
-    setPage(1);
-  }, [studentPreset]);
+    // Default numeric performance columns to highest-first on first click
+    const nextDir = field === 'cgpa' || field === 'arrearsCount' ? 'desc' : 'asc';
+    commitQuery({ sort: field, dir: nextDir, page: undefined });
+  };
 
   const batchesList = useMemo(() => {
     const existing = activeStudents
       .filter((st) => course === 'All courses' || st.course === course)
       .map((st) => st.batch)
       .filter(Boolean);
-    if (studentPreset.batch) existing.push(studentPreset.batch);
+    if (batch !== 'All batches') existing.push(batch);
     if (course !== 'All courses') {
       return generateBatchOptionsForCourse(course, existing);
     }
     return generateBatchOptions(existing);
-  }, [activeStudents, course, studentPreset.batch]);
+  }, [activeStudents, batch, course]);
 
   const districtsList = useMemo(() => {
     const s = new Set<string>();
@@ -316,10 +396,11 @@ export const StudentsView: React.FC = () => {
               </span>
               <input
                 type="search"
-                value={search}
+                value={searchInput}
                 onChange={(e) => {
-                  setSearch(e.target.value);
-                  setPage(1);
+                  const val = e.target.value;
+                  setSearchInput(val);
+                  commitQuery({ q: val.trim() || undefined, page: undefined });
                 }}
                 placeholder="Name, register no., mobile, father's name"
                 className="w-full pl-9 pr-3 py-2 rounded-sm bg-light-surface-container-lowest border border-light-outline-variant text-light-on-surface font-body text-body-md focus:border-light-primary focus:ring-1 focus:ring-light-primary"
@@ -332,15 +413,15 @@ export const StudentsView: React.FC = () => {
               value={course}
               onChange={(e) => {
                 const nextCourse = e.target.value;
-                setCourse(nextCourse);
-                if (
+                const clearBatch =
                   nextCourse !== 'All courses' &&
                   batch !== 'All batches' &&
-                  !isBatchValidForCourse(batch, nextCourse)
-                ) {
-                  setBatch('All batches');
-                }
-                setPage(1);
+                  !isBatchValidForCourse(batch, nextCourse);
+                commitQuery({
+                  course: nextCourse !== 'All courses' ? nextCourse : undefined,
+                  batch: clearBatch ? undefined : batch !== 'All batches' ? batch : undefined,
+                  page: undefined,
+                });
               }}
               className="w-full px-3 py-2 rounded-sm bg-light-surface-container-lowest border border-light-outline-variant text-light-on-surface font-body text-body-md focus:border-light-primary focus:ring-1 focus:ring-light-primary"
             >
@@ -354,8 +435,8 @@ export const StudentsView: React.FC = () => {
             <select
               value={batch}
               onChange={(e) => {
-                setBatch(e.target.value);
-                setPage(1);
+                const v = e.target.value;
+                commitQuery({ batch: v !== 'All batches' ? v : undefined, page: undefined });
               }}
               className="w-full px-3 py-2 rounded-sm bg-light-surface-container-lowest border border-light-outline-variant text-light-on-surface font-body text-body-md focus:border-light-primary focus:ring-1 focus:ring-light-primary"
             >
@@ -372,8 +453,8 @@ export const StudentsView: React.FC = () => {
             <select
               value={gender}
               onChange={(e) => {
-                setGender(e.target.value);
-                setPage(1);
+                const v = e.target.value;
+                commitQuery({ gender: v !== 'All genders' ? v : undefined, page: undefined });
               }}
               className="w-full px-3 py-2 rounded-sm bg-light-surface-container-lowest border border-light-outline-variant text-light-on-surface font-body text-body-md focus:border-light-primary focus:ring-1 focus:ring-light-primary"
             >
@@ -390,8 +471,8 @@ export const StudentsView: React.FC = () => {
             <select
               value={status}
               onChange={(e) => {
-                setStatus(e.target.value);
-                setPage(1);
+                const v = e.target.value;
+                commitQuery({ status: v !== 'Any' ? v : undefined, page: undefined });
               }}
               className="w-full px-3 py-2 rounded-sm bg-light-surface-container-lowest border border-light-outline-variant text-light-on-surface font-body text-body-md focus:border-light-primary focus:ring-1 focus:ring-light-primary"
             >
@@ -405,7 +486,7 @@ export const StudentsView: React.FC = () => {
           <div className="flex items-center justify-end gap-gutter-xs">
             <button
               type="button"
-              onClick={() => setShowAdvancedFilters((v) => !v)}
+              onClick={() => commitQuery({ adv: showAdvancedFilters ? undefined : '1' })}
               aria-expanded={showAdvancedFilters}
               className={`inline-flex items-center gap-gutter-xs px-3 py-2 rounded-sm border transition-colors cursor-pointer ${
                 showAdvancedFilters
@@ -418,6 +499,15 @@ export const StudentsView: React.FC = () => {
               </span>
               <span className="font-label text-label-md whitespace-nowrap">Filters</span>
             </button>
+            {hasActiveFiltersOrSort && (
+              <button
+                type="button"
+                onClick={handleResetFilters}
+                className="inline-flex items-center gap-gutter-xs px-3 py-2 rounded-sm border border-light-outline-variant bg-light-surface-container-lowest text-light-primary hover:bg-light-surface-container-low font-label text-label-md cursor-pointer whitespace-nowrap"
+              >
+                Reset filters
+              </button>
+            )}
             {canExport && (
               <button
                 type="button"
@@ -440,8 +530,8 @@ export const StudentsView: React.FC = () => {
               <select
                 value={caste}
                 onChange={(e) => {
-                  setCaste(e.target.value);
-                  setPage(1);
+                  const v = e.target.value;
+                  commitQuery({ caste: v !== 'All castes' ? v : undefined, page: undefined });
                 }}
                 className="w-full px-3 py-2 rounded-sm bg-light-surface-container-lowest border border-light-outline-variant text-light-on-surface font-body text-body-md"
               >
@@ -460,8 +550,8 @@ export const StudentsView: React.FC = () => {
               <select
                 value={district}
                 onChange={(e) => {
-                  setDistrict(e.target.value);
-                  setPage(1);
+                  const v = e.target.value;
+                  commitQuery({ district: v !== 'All districts' ? v : undefined, page: undefined });
                 }}
                 className="w-full px-3 py-2 rounded-sm bg-light-surface-container-lowest border border-light-outline-variant text-light-on-surface font-body text-body-md"
               >
@@ -481,8 +571,8 @@ export const StudentsView: React.FC = () => {
               <select
                 value={birthMonth}
                 onChange={(e) => {
-                  setBirthMonth(e.target.value);
-                  setPage(1);
+                  const v = e.target.value;
+                  commitQuery({ birthMonth: v !== 'Any' ? v : undefined, page: undefined });
                 }}
                 className="w-full px-3 py-2 rounded-sm bg-light-surface-container-lowest border border-light-outline-variant text-light-on-surface font-body text-body-md"
               >
@@ -507,8 +597,8 @@ export const StudentsView: React.FC = () => {
                     max="10"
                     value={minCgpa}
                     onChange={(e) => {
-                      setMinCgpa(e.target.value);
-                      setPage(1);
+                      const v = e.target.value;
+                      commitQuery({ minCgpa: v.trim() || undefined, page: undefined });
                     }}
                     placeholder="e.g. 8.0"
                     className="w-full px-3 py-2 rounded-sm bg-light-surface-container-lowest border border-light-outline-variant text-light-on-surface font-mono text-mono-md"
@@ -516,20 +606,7 @@ export const StudentsView: React.FC = () => {
                 </label>
                 <button
                   type="button"
-                  onClick={() => {
-                    setSearch('');
-                    setCourse('All courses');
-                    setBatch('All batches');
-                    setGender('All genders');
-                    setStatus('Any');
-                    setCaste('All castes');
-                    setDistrict('All districts');
-                    setBirthMonth('Any');
-                    setMinCgpa('');
-                    setFeeStatus('Any');
-                    setFeeAcademicYear('All years');
-                    setPage(1);
-                  }}
+                  onClick={handleResetFilters}
                   className="px-3 py-2 rounded-sm border border-light-outline-variant text-light-primary hover:bg-light-surface-container-low font-label text-label-md cursor-pointer whitespace-nowrap"
                 >
                   Reset
@@ -546,8 +623,8 @@ export const StudentsView: React.FC = () => {
             <select
               value={feeStatus}
               onChange={(e) => {
-                setFeeStatus(e.target.value as 'Any' | 'Paid' | 'Not paid');
-                setPage(1);
+                const v = e.target.value as 'Any' | 'Paid' | 'Not paid';
+                commitQuery({ feeStatus: v !== 'Any' ? v : undefined, page: undefined });
               }}
               className="w-full px-3 py-2 rounded-sm bg-light-surface-container-lowest border border-light-outline-variant text-light-on-surface font-body text-body-md"
             >
@@ -564,8 +641,8 @@ export const StudentsView: React.FC = () => {
             <select
               value={feeAcademicYear}
               onChange={(e) => {
-                setFeeAcademicYear(e.target.value);
-                setPage(1);
+                const v = e.target.value;
+                commitQuery({ feeAy: v !== 'All years' ? v : undefined, page: undefined });
               }}
               className="w-full px-3 py-2 rounded-sm bg-light-surface-container-lowest border border-light-outline-variant text-light-on-surface font-body text-body-md"
             >
@@ -601,8 +678,8 @@ export const StudentsView: React.FC = () => {
               <button
                 type="button"
                 onClick={() => {
-                  setStatus(status === 'Discontinued' ? 'Any' : 'Discontinued');
-                  setPage(1);
+                  const next = status === 'Discontinued' ? 'Any' : 'Discontinued';
+                  commitQuery({ status: next !== 'Any' ? next : undefined, page: undefined });
                 }}
                 className="inline-flex items-center gap-gutter-xs px-3 py-1 rounded-sm bg-light-error-container border border-light-error/30 font-label text-label-md text-light-on-error-container tabular-nums cursor-pointer"
               >
@@ -618,8 +695,7 @@ export const StudentsView: React.FC = () => {
           <button
             type="button"
             onClick={() => {
-              setSortField(null);
-              setPage(1);
+              commitQuery({ sort: undefined, dir: undefined, page: undefined });
             }}
             className="inline-flex items-center gap-gutter-xs px-3 py-1 rounded-sm bg-light-surface-container-lowest border border-light-primary/40 font-label text-label-md text-light-primary hover:bg-light-surface-container-low cursor-pointer"
           >
@@ -712,7 +788,14 @@ export const StudentsView: React.FC = () => {
                 pageSlice.map((st) => (
                   <tr
                     key={st.id}
-                    onClick={() => navigate('student-details', { studentId: st.id })}
+                    data-nav-row-id={st.id}
+                    onClick={() =>
+                      navigate('student-details', {
+                        studentId: st.id,
+                        rowId: st.id,
+                        peerStudentIds: sortedFiltered.map((s) => s.id),
+                      })
+                    }
                     className="hover:bg-light-surface-container-low cursor-pointer transition-colors duration-state-change"
                   >
                     <td className="px-4 py-3 font-mono text-mono-md text-light-primary tabular-nums">
@@ -780,7 +863,10 @@ export const StudentsView: React.FC = () => {
             <button
               type="button"
               disabled={safePage <= 1}
-              onClick={() => setPage((p) => Math.max(1, p - 1))}
+              onClick={() => {
+                const nextP = Math.max(1, safePage - 1);
+                commitQuery({ page: nextP > 1 ? nextP : undefined });
+              }}
               className="px-3 py-1 rounded-sm border border-light-outline-variant bg-light-surface-container-lowest text-light-primary hover:bg-light-surface-container disabled:bg-light-surface-container disabled:text-light-on-surface-variant disabled:cursor-not-allowed font-label text-label-md cursor-pointer"
             >
               Previous
@@ -788,7 +874,10 @@ export const StudentsView: React.FC = () => {
             <button
               type="button"
               disabled={safePage >= totalPages}
-              onClick={() => setPage((p) => Math.min(totalPages, p + 1))}
+              onClick={() => {
+                const nextP = Math.min(totalPages, safePage + 1);
+                commitQuery({ page: nextP > 1 ? nextP : undefined });
+              }}
               className="px-3 py-1 rounded-sm border border-light-outline-variant bg-light-surface-container-lowest text-light-primary hover:bg-light-surface-container disabled:bg-light-surface-container disabled:text-light-on-surface-variant disabled:cursor-not-allowed font-label text-label-md cursor-pointer"
             >
               Next

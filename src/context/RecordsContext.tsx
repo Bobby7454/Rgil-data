@@ -33,16 +33,29 @@ import {
 import type {
   AuditLogRecord,
   AuthUser,
+  BatchAdvanceCandidate,
+  BatchSemesterProgressRecord,
   BulkPhotoInvalidItem,
   BulkPhotoMatchedItem,
   BulkPhotoUnmatchedItem,
   BulkPhotoUploadResult,
   CohortSummary,
+  ExamAcknowledgementRecord,
   ExamFeeRecord,
+  ExamLateFeeTier,
+  ExamNotificationCandidatesResponse,
+  ExamNotificationPreviewResponse,
+  ExamNotificationRecord,
+  ExamNotificationStatus,
+  ExamOtherFeeItem,
   ExamPaperSlot,
   ExamScheduleRecord,
   IssueType,
+  LastChanceRule,
   NavPage,
+  NotificationDeletePreview,
+  NotificationPdfParseResult,
+  PaperCatalogRecord,
   PaperResultRecord,
   ParsedTimetableResponse,
   ReadmissionCorrectionInput,
@@ -53,6 +66,7 @@ import type {
   StudentRecord,
   StudentStatus,
   SyncLogRecord,
+  UniversityFeeSchedule,
   UserPermissions,
   UserRole,
 } from '../types/academic';
@@ -61,6 +75,18 @@ import {
   computeContinuingBatch,
   type ParsedReadmissionOrder,
 } from '../utils/readmission';
+import {
+  NavigationController,
+  clearRouteFiltersFromSession,
+  extractRgilHistoryState,
+  getBrowserAdapter,
+  parseHashUrl,
+  type ExamHubSection,
+  type NavigateOptions,
+  type ParsedAppRoute,
+  type RgilHistoryState,
+  type RouteKey,
+} from '../utils/navigationState';
 import { mapStudentSpreadsheetRows } from '../utils/spreadsheet';
 
 export interface ReadmissionApplyItem {
@@ -184,9 +210,32 @@ interface RecordsContextValue {
   revokeStaffSessions: (userId: string) => Promise<void>;
 
   currentPage: NavPage;
+  currentRoute: ParsedAppRoute;
+  historyState: RgilHistoryState | null;
+  navigationNonce: number;
   selectedStudentId: string;
   studentPreset: StudentFilterPreset;
-  navigate: (page: NavPage, options?: { studentId?: string; preset?: StudentFilterPreset }) => void;
+  navigate: (page: NavPage, options?: NavigateOptions) => void;
+  updateRouteQuery: (
+    query: Record<string, string | number | boolean | null | undefined>,
+    options?: {
+      push?: boolean;
+      highlightId?: string;
+      openGroups?: string[];
+      persistToSession?: boolean;
+    },
+  ) => ParsedAppRoute;
+  snapshotListState: (patch: {
+    scrollY?: number;
+    highlightId?: string;
+    openGroups?: string[];
+  }) => void;
+  consumeRowHighlight: () => void;
+  goBack: (fallbackRouteKey?: RouteKey) => void;
+  resetRouteFilters: (
+    routeKey: RouteKey,
+    defaultsQuery?: Record<string, string | number | boolean | null | undefined>,
+  ) => void;
 
   students: StudentRecord[];
   activeStudents: StudentRecord[];
@@ -338,6 +387,208 @@ interface RecordsContextValue {
   ) => Promise<ExamScheduleRecord>;
   deleteExamSchedule: (examId: string) => Promise<void>;
   fetchExamTimetableFile: (examId: string) => Promise<{ blob: Blob; mimeType: string; fileName: string }>;
+  examNotifications: ExamNotificationRecord[];
+  deletedExamNotifications: ExamNotificationRecord[];
+  batchSemesterProgress: BatchSemesterProgressRecord[];
+  paperCatalog: PaperCatalogRecord[];
+  refreshExamNotifications: () => Promise<void>;
+  refreshDeletedExamNotifications: () => Promise<void>;
+  refreshBatchSemesterProgress: () => Promise<BatchSemesterProgressRecord[]>;
+  updateBatchSemesterProgress: (
+    id: string,
+    input: {
+      currentSemester: number;
+      additionalSemesters?: number[];
+      confirmed?: boolean;
+      reason?: string;
+    },
+  ) => Promise<BatchSemesterProgressRecord>;
+  confirmAllBatchSemesters: (reason?: string) => Promise<number>;
+  refreshPaperCatalog: () => Promise<void>;
+  updatePaperCatalogItem: (
+    id: string,
+    patch: { paperName?: string; reason?: string },
+  ) => Promise<PaperCatalogRecord>;
+  parseNotificationPdf: (input: {
+    fileName: string;
+    mimeType: string;
+    dataBase64: string;
+    useLlm?: boolean;
+  }) => Promise<NotificationPdfParseResult>;
+  previewExamNotification: (input: {
+    semestersByProgramme: { LLB: number[]; BALLB: number[]; BBALLB?: number[] };
+    extraSupplementaryByProgramme: { LLB: number[]; BALLB: number[]; BBALLB?: number[] };
+    lastChanceRules?: LastChanceRule[];
+  }) => Promise<ExamNotificationPreviewResponse>;
+  createExamNotification: (input: {
+    reference?: string;
+    title: string;
+    sessionLabel?: string;
+    semestersByProgramme: { LLB: number[]; BALLB: number[]; BBALLB?: number[] };
+    extraSupplementaryByProgramme?: { LLB: number[]; BALLB: number[]; BBALLB?: number[] };
+    optionalPapersByTarget?: Record<string, string>;
+    confirmOptionalPapers?: boolean;
+    maxArrearYears?: number;
+    maxArrearAttempts?: number;
+    startDate?: string;
+    lastDateNoFine?: string;
+    lastDateWithFine?: string;
+    examStartDate?: string;
+    status?: ExamNotificationStatus;
+    sourceFile?: { fileName: string; mimeType: string; dataBase64: string } | null;
+    extractedText?: string;
+    confirmAutoDetectedSemesters?: boolean;
+    universityFeeSchedule?: UniversityFeeSchedule | null;
+    lastChanceRules?: LastChanceRule[];
+    feeSchedule?: {
+      regularFeePerSemester: number;
+      supplementaryTier1Fee: number;
+      supplementaryTier2Fee: number;
+      supplementaryTier3PlusFee: number;
+      supplementarySeminarFlatFee: number;
+      improvementFee?: number | null;
+      otherFees?: ExamOtherFeeItem[];
+      lateFeeTiers?: ExamLateFeeTier[];
+    };
+  }) => Promise<ExamNotificationRecord>;
+  updateExamNotification: (
+    id: string,
+    input: Partial<{
+      reference: string;
+      title: string;
+      sessionLabel: string;
+      semestersByProgramme: { LLB: number[]; BALLB: number[]; BBALLB?: number[] };
+      extraSupplementaryByProgramme: { LLB: number[]; BALLB: number[]; BBALLB?: number[] };
+      optionalPapersByTarget: Record<string, string>;
+      confirmOptionalPapers: boolean;
+      confirmVoidAcknowledgements: boolean;
+      reissueAfterVoid: boolean;
+      reason: string;
+      maxArrearYears: number;
+      maxArrearAttempts: number;
+      startDate: string;
+      lastDateNoFine: string;
+      lastDateWithFine: string;
+      examStartDate: string;
+      sourceFile: { fileName: string; mimeType: string; dataBase64: string } | null;
+      clearAttachment: boolean;
+      extractedText: string;
+      universityFeeSchedule: UniversityFeeSchedule | null;
+      lastChanceRules: LastChanceRule[];
+    }>,
+  ) => Promise<ExamNotificationRecord>;
+  updateNotificationOptionalPapers: (
+    id: string,
+    input: {
+      optionalPapersByTarget: Record<string, string>;
+      confirmOptionalPapers?: boolean;
+      confirmVoidAcknowledgements?: boolean;
+      reissueAfterVoid?: boolean;
+      reason?: string;
+    },
+  ) => Promise<
+    | ({
+        ok: true;
+        notification: ExamNotificationRecord;
+        voidedCount: number;
+        reissuedCount: number;
+      } & ExamNotificationCandidatesResponse)
+    | {
+        ok: false;
+        requiresVoidAndReissue: true;
+        affectedCount: number;
+        affectedStudents: Array<{ studentId: string; rollNo: string; acknowledgementNo: string }>;
+        error: string;
+      }
+  >;
+  reconcileNotificationPayments: (
+    notificationId: string,
+  ) => Promise<ExamNotificationCandidatesResponse>;
+  issueExamAcknowledgement: (
+    notificationId: string,
+    input: { studentId: string; partial?: boolean; reason?: string },
+  ) => Promise<{ acknowledgement: ExamAcknowledgementRecord } & ExamNotificationCandidatesResponse>;
+  voidExamAcknowledgement: (
+    notificationId: string,
+    ackId: string,
+    input: { reason: string; reissue?: boolean },
+  ) => Promise<
+    {
+      voided: ExamAcknowledgementRecord;
+      reissued: ExamAcknowledgementRecord | null;
+    } & ExamNotificationCandidatesResponse
+  >;
+  previewNotificationDelete: (id: string) => Promise<NotificationDeletePreview>;
+  softDeleteExamNotification: (
+    id: string,
+    input: { confirmText?: string; reason?: string },
+  ) => Promise<{ voidedAcknowledgements: number; unlinkedPayments: number }>;
+  restoreExamNotification: (id: string, reason?: string) => Promise<ExamNotificationRecord>;
+  updateExamNotificationStatus: (
+    id: string,
+    status: ExamNotificationStatus,
+    reason?: string,
+  ) => Promise<{
+    notification: ExamNotificationRecord;
+    advanceCandidates: BatchAdvanceCandidate[];
+  }>;
+  fetchNotificationAdvanceCandidates: (notificationId: string) => Promise<BatchAdvanceCandidate[]>;
+  confirmAdvanceBatches: (
+    notificationId: string,
+    input: { batchIds: string[]; reason?: string },
+  ) => Promise<{
+    notification: ExamNotificationRecord;
+    advancedCount: number;
+  }>;
+  saveNotificationFeeSchedule: (
+    notificationId: string,
+    input: {
+      regularFeePerSemester: number;
+      supplementaryTier1Fee: number;
+      supplementaryTier2Fee: number;
+      supplementaryTier3PlusFee: number;
+      supplementarySeminarFlatFee: number;
+      improvementFee?: number | null;
+      otherFees?: ExamOtherFeeItem[];
+      lateFeeTiers?: ExamLateFeeTier[];
+    },
+  ) => Promise<ExamNotificationRecord>;
+  fetchNotificationFile: (notificationId: string) => Promise<{ blob: Blob; mimeType: string; fileName: string }>;
+  fetchNotificationCandidates: (notificationId: string) => Promise<ExamNotificationCandidatesResponse>;
+  saveStudentSupplementarySelection: (
+    notificationId: string,
+    input: {
+      studentId: string;
+      selectedPaperCodes: string[];
+      untickedReasons?: Record<string, string>;
+      reason?: string;
+    },
+  ) => Promise<ExamNotificationCandidatesResponse | undefined>;
+  setStudentSemesterOverride: (
+    studentId: string,
+    input: { overrideSemester: number; additionalSemesters?: number[]; reason: string },
+  ) => Promise<void>;
+  clearStudentSemesterOverride: (studentId: string, reason?: string) => Promise<void>;
+  setStudentOptionalChoice: (
+    studentId: string,
+    input: { semester: number; paperCode: string; reason?: string; isException?: boolean },
+  ) => Promise<void>;
+  addStudentArrearAdjustment: (
+    notificationId: string,
+    input: {
+      studentId: string;
+      semester: number;
+      paperCode: string;
+      paperName?: string;
+      action: 'add' | 'remove';
+      reason: string;
+    },
+  ) => Promise<void>;
+  deleteStudentArrearAdjustment: (
+    notificationId: string,
+    adjId: string,
+    reason?: string,
+  ) => Promise<void>;
   fetchLocalLlmStatus: () => Promise<{
     online: boolean;
     baseUrl: string;
@@ -691,14 +942,52 @@ export const RecordsProvider: React.FC<{ children: React.ReactNode }> = ({ child
   const [syncLogs, setSyncLogs] = useState<SyncLogRecord[]>([]);
   const [savedReadmissionOrders, setSavedReadmissionOrders] = useState<SavedReadmissionOrder[]>([]);
   const [examSchedules, setExamSchedules] = useState<ExamScheduleRecord[]>([]);
+  const [examNotifications, setExamNotifications] = useState<ExamNotificationRecord[]>([]);
+  const [deletedExamNotifications, setDeletedExamNotifications] = useState<ExamNotificationRecord[]>([]);
+  const [batchSemesterProgress, setBatchSemesterProgress] = useState<BatchSemesterProgressRecord[]>([]);
+  const [paperCatalog, setPaperCatalog] = useState<PaperCatalogRecord[]>([]);
   const [examFees, setExamFees] = useState<ExamFeeRecord[]>([]);
   const [examFeesLastSynced, setExamFeesLastSynced] = useState<string | null>(null);
   const [examFeesError, setExamFeesError] = useState<string | null>(null);
   const [aknuJob, setAknuJob] = useState<AknuBatchJobStatus | null>(null);
 
-  const [currentPage, setCurrentPage] = useState<NavPage>('dashboard');
-  const [selectedStudentId, setSelectedStudentId] = useState<string>('');
-  const [studentPreset, setStudentPreset] = useState<StudentFilterPreset>({});
+  const navControllerRef = useRef<NavigationController | null>(null);
+  if (!navControllerRef.current) {
+    navControllerRef.current = new NavigationController(getBrowserAdapter());
+  }
+  const initialNavRef = useRef<{ route: ParsedAppRoute; historyState: RgilHistoryState } | null>(
+    null,
+  );
+  if (!initialNavRef.current) {
+    initialNavRef.current = navControllerRef.current.initializeFromLocation();
+  }
+
+  const [currentRoute, setCurrentRoute] = useState<ParsedAppRoute>(initialNavRef.current.route);
+  const [historyState, setHistoryState] = useState<RgilHistoryState | null>(
+    initialNavRef.current.historyState,
+  );
+  const [navigationNonce, setNavigationNonce] = useState<number>(1);
+  const currentRouteRef = useRef<ParsedAppRoute>(currentRoute);
+  currentRouteRef.current = currentRoute;
+
+  const currentPage: NavPage = currentRoute.page;
+  const selectedStudentId: string = currentRoute.studentId;
+  const studentPreset: StudentFilterPreset = useMemo(() => {
+    if (currentRoute.routeKey !== 'students') return {};
+    const q = currentRoute.query;
+    const birthMonthNum = q.birthMonth ? Number(q.birthMonth) : undefined;
+    return {
+      course: q.course || undefined,
+      batch: q.batch || undefined,
+      status: q.status || undefined,
+      birthMonth:
+        birthMonthNum && Number.isInteger(birthMonthNum) && birthMonthNum >= 1 && birthMonthNum <= 12
+          ? birthMonthNum
+          : undefined,
+      search: q.q || undefined,
+    };
+  }, [currentRoute]);
+
   const [toast, setToast] = useState<string | null>(null);
 
   const showToast = useCallback((msg: string) => {
@@ -711,12 +1000,107 @@ export const RecordsProvider: React.FC<{ children: React.ReactNode }> = ({ child
     return () => clearTimeout(t);
   }, [toast]);
 
-  const navigate = useCallback(
-    (page: NavPage, options?: { studentId?: string; preset?: StudentFilterPreset }) => {
-      if (options?.studentId) setSelectedStudentId(options.studentId);
-      setStudentPreset(options?.preset ?? {});
-      setCurrentPage(page);
-      window.scrollTo({ top: 0, behavior: 'smooth' });
+  // Listen to browser Back/Forward (`popstate`) and manual URL hash edits (`hashchange`)
+  useEffect(() => {
+    const controller = navControllerRef.current!;
+    const onPopState = () => {
+      const { route, historyState: nextHist } = controller.handlePopState();
+      setCurrentRoute(route);
+      setHistoryState(nextHist);
+      setNavigationNonce((n) => n + 1);
+    };
+    const onHashChange = () => {
+      const raw = typeof window !== 'undefined' ? window.location.hash || '' : '';
+      const parsed = parseHashUrl(raw);
+      if (parsed.rawHash !== currentRouteRef.current.rawHash) {
+        const res = controller.initializeFromLocation();
+        setCurrentRoute(res.route);
+        setHistoryState(res.historyState);
+        setNavigationNonce((n) => n + 1);
+      }
+    };
+    window.addEventListener('popstate', onPopState);
+    window.addEventListener('hashchange', onHashChange);
+    return () => {
+      window.removeEventListener('popstate', onPopState);
+      window.removeEventListener('hashchange', onHashChange);
+    };
+  }, []);
+
+  const navigate = useCallback((page: NavPage, options?: NavigateOptions) => {
+    const controller = navControllerRef.current!;
+    const { route, historyState: nextHist } = controller.navigate(page, options);
+    setCurrentRoute(route);
+    setHistoryState(nextHist);
+    if (typeof window !== 'undefined') {
+      window.scrollTo({ top: 0, behavior: 'auto' });
+    }
+  }, []);
+
+  const updateRouteQuery = useCallback(
+    (
+      query: Record<string, string | number | boolean | null | undefined>,
+      options?: {
+        push?: boolean;
+        highlightId?: string;
+        openGroups?: string[];
+        persistToSession?: boolean;
+      },
+    ): ParsedAppRoute => {
+      const controller = navControllerRef.current!;
+      const nextRoute = controller.updateCurrentQuery(query, options);
+      const nextHist = extractRgilHistoryState(getBrowserAdapter().getHistoryState());
+      setCurrentRoute(nextRoute);
+      setHistoryState(nextHist);
+      return nextRoute;
+    },
+    [],
+  );
+
+  const snapshotListState = useCallback(
+    (patch: { scrollY?: number; highlightId?: string; openGroups?: string[] }) => {
+      navControllerRef.current?.snapshotCurrentState(patch);
+      const nextHist = extractRgilHistoryState(getBrowserAdapter().getHistoryState());
+      if (nextHist) setHistoryState(nextHist);
+    },
+    [],
+  );
+
+  const consumeRowHighlight = useCallback(() => {
+    const adapter = getBrowserAdapter();
+    const existing = extractRgilHistoryState(adapter.getHistoryState());
+    if (!existing || !existing.highlightId) return;
+    const cleaned: RgilHistoryState = {
+      ...existing,
+      highlightId: undefined,
+    };
+    adapter.replaceState(cleaned, existing.hash);
+    setHistoryState(cleaned);
+  }, []);
+
+  const goBack = useCallback((fallbackRouteKey: RouteKey = 'students') => {
+    const controller = navControllerRef.current!;
+    const res = controller.goBack(fallbackRouteKey);
+    if (!res.usedHistoryBack && res.route) {
+      setCurrentRoute(res.route);
+      setHistoryState(res.historyState ?? null);
+      setNavigationNonce((n) => n + 1);
+    }
+  }, []);
+
+  const resetRouteFilters = useCallback(
+    (
+      routeKey: RouteKey,
+      defaultsQuery?: Record<string, string | number | boolean | null | undefined>,
+    ) => {
+      clearRouteFiltersFromSession(routeKey, getBrowserAdapter());
+      const controller = navControllerRef.current!;
+      const nextRoute = controller.updateCurrentQuery(defaultsQuery || {}, {
+        persistToSession: false,
+      });
+      const nextHist = extractRgilHistoryState(getBrowserAdapter().getHistoryState());
+      setCurrentRoute(nextRoute);
+      setHistoryState(nextHist);
     },
     [],
   );
@@ -733,13 +1117,15 @@ export const RecordsProvider: React.FC<{ children: React.ReactNode }> = ({ child
     setSyncLogs([]);
     setSavedReadmissionOrders([]);
     setExamSchedules([]);
+    setExamNotifications([]);
+    setDeletedExamNotifications([]);
+    setBatchSemesterProgress([]);
+    setPaperCatalog([]);
     setExamFees([]);
     setExamFeesLastSynced(null);
     setExamFeesError(null);
     setAknuJob(null);
-    setCurrentPage('dashboard');
-    setStudentPreset({});
-    setSelectedStudentId('');
+    // Preserve deep-linked URL/route across session expiry & re-login
   }, []);
 
   const apiFetch = useCallback(
@@ -806,6 +1192,34 @@ export const RecordsProvider: React.FC<{ children: React.ReactNode }> = ({ child
             setExamFeesError(err instanceof Error ? err.message : 'Unable to load exam fee records.');
           });
 
+        const examNotificationsPromise = apiFetch<{ notifications: ExamNotificationRecord[] }>(
+          '/api/exam-notifications',
+        )
+          .then((resp) => {
+            setExamNotifications(resp.notifications || []);
+          })
+          .catch(() => {
+            setExamNotifications([]);
+          });
+
+        const paperCatalogPromise = apiFetch<{ catalog: PaperCatalogRecord[] }>('/api/paper-catalog')
+          .then((resp) => {
+            setPaperCatalog(resp.catalog || []);
+          })
+          .catch(() => {
+            setPaperCatalog([]);
+          });
+
+        const batchSemesterPromise = apiFetch<{ batchSemesters: BatchSemesterProgressRecord[] }>(
+          '/api/batch-semesters',
+        )
+          .then((resp) => {
+            setBatchSemesterProgress(resp.batchSemesters || []);
+          })
+          .catch(() => {
+            setBatchSemesterProgress([]);
+          });
+
         const staffPromise =
           authedUser.role === 'super_admin'
             ? apiFetch<{ users: AuthUser[] }>('/api/admin/users')
@@ -823,7 +1237,15 @@ export const RecordsProvider: React.FC<{ children: React.ReactNode }> = ({ child
         setSyncLogs(data.syncLogs || []);
         setIsLoadingRecords(false);
 
-        await Promise.allSettled([ordersPromise, examsPromise, examFeesPromise, staffPromise]);
+        await Promise.allSettled([
+          ordersPromise,
+          examsPromise,
+          examFeesPromise,
+          examNotificationsPromise,
+          paperCatalogPromise,
+          batchSemesterPromise,
+          staffPromise,
+        ]);
       } catch (err) {
         showToast(err instanceof Error ? err.message : 'Unable to load records from server.');
       } finally {
@@ -1072,12 +1494,10 @@ export const RecordsProvider: React.FC<{ children: React.ReactNode }> = ({ child
     [activeStudents, results],
   );
 
-  const selectedStudent = useMemo(
-    () =>
-      activeStudents.find((s) => s.id === selectedStudentId || s.regNo === selectedStudentId) ||
-      activeStudents[0],
-    [activeStudents, selectedStudentId],
-  );
+  const selectedStudent = useMemo(() => {
+    if (!selectedStudentId) return undefined;
+    return activeStudents.find((s) => s.id === selectedStudentId || s.regNo === selectedStudentId);
+  }, [activeStudents, selectedStudentId]);
 
   const flaggedStudents = useMemo(
     () => activeStudents.filter((s) => Boolean(s.flaggedIssue)),
@@ -3499,6 +3919,709 @@ export const RecordsProvider: React.FC<{ children: React.ReactNode }> = ({ child
     [],
   );
 
+  const refreshExamNotifications = useCallback(async () => {
+    const resp = await apiFetch<{ notifications: ExamNotificationRecord[] }>('/api/exam-notifications');
+    setExamNotifications(resp.notifications || []);
+  }, [apiFetch]);
+
+  const refreshDeletedExamNotifications = useCallback(async () => {
+    const resp = await apiFetch<{ notifications: ExamNotificationRecord[] }>(
+      '/api/exam-notifications?filter=deleted',
+    );
+    setDeletedExamNotifications(resp.notifications || []);
+  }, [apiFetch]);
+
+  const refreshBatchSemesterProgress = useCallback(async (): Promise<
+    BatchSemesterProgressRecord[]
+  > => {
+    const resp = await apiFetch<{ batchSemesters: BatchSemesterProgressRecord[] }>(
+      '/api/batch-semesters',
+    );
+    const list = resp.batchSemesters || [];
+    setBatchSemesterProgress(list);
+    return list;
+  }, [apiFetch]);
+
+  const updateBatchSemesterProgress = useCallback(
+    async (
+      id: string,
+      input: {
+        currentSemester: number;
+        additionalSemesters?: number[];
+        confirmed?: boolean;
+        reason?: string;
+      },
+    ): Promise<BatchSemesterProgressRecord> => {
+      if (!hasPermission('canEdit')) {
+        const err = new Error('Edit permission is required to update batch semester progress.');
+        showToast(err.message);
+        throw err;
+      }
+      const resp = await apiFetch<{
+        batchSemester: BatchSemesterProgressRecord;
+        batchSemesters: BatchSemesterProgressRecord[];
+      }>(`/api/batch-semesters/${encodeURIComponent(id)}`, {
+        method: 'PUT',
+        body: JSON.stringify(input),
+      });
+      setBatchSemesterProgress(resp.batchSemesters || []);
+      showToast(
+        resp.batchSemester.currentSemester === 0
+          ? `Marked ${resp.batchSemester.batch} as Completed alumni.`
+          : `Updated ${resp.batchSemester.batch} to Semester ${resp.batchSemester.currentSemester}.`,
+      );
+      return resp.batchSemester;
+    },
+    [apiFetch, hasPermission, showToast],
+  );
+
+  const confirmAllBatchSemesters = useCallback(
+    async (reason?: string): Promise<number> => {
+      if (!hasPermission('canEdit')) {
+        const err = new Error('Edit permission is required to confirm batch semesters.');
+        showToast(err.message);
+        throw err;
+      }
+      const resp = await apiFetch<{
+        confirmedCount: number;
+        batchSemesters: BatchSemesterProgressRecord[];
+      }>('/api/batch-semesters/confirm-all', {
+        method: 'POST',
+        body: JSON.stringify({ reason }),
+      });
+      setBatchSemesterProgress(resp.batchSemesters || []);
+      showToast(
+        resp.confirmedCount > 0
+          ? `Confirmed ${resp.confirmedCount} batch semester entry(ies).`
+          : 'All batches are already confirmed.',
+      );
+      return resp.confirmedCount || 0;
+    },
+    [apiFetch, hasPermission, showToast],
+  );
+
+  const refreshPaperCatalog = useCallback(async () => {
+    const resp = await apiFetch<{ catalog: PaperCatalogRecord[] }>('/api/paper-catalog');
+    setPaperCatalog(resp.catalog || []);
+  }, [apiFetch]);
+
+  const updatePaperCatalogItem = useCallback(
+    async (
+      id: string,
+      patch: { paperName?: string; reason?: string },
+    ): Promise<PaperCatalogRecord> => {
+      if (!hasPermission('canEdit')) {
+        const err = new Error('Edit permission is required to modify paper catalog settings.');
+        showToast(err.message);
+        throw err;
+      }
+      const resp = await apiFetch<{ paper: PaperCatalogRecord }>(
+        `/api/paper-catalog/${encodeURIComponent(id)}`,
+        { method: 'PATCH', body: JSON.stringify(patch) },
+      );
+      setPaperCatalog((prev) => prev.map((p) => (p.id === id ? resp.paper : p)));
+      showToast(`Updated ${resp.paper.paperCode} settings.`);
+      return resp.paper;
+    },
+    [apiFetch, hasPermission, showToast],
+  );
+
+  const parseNotificationPdf = useCallback(
+    async (input: {
+      fileName: string;
+      mimeType: string;
+      dataBase64: string;
+      useLlm?: boolean;
+    }): Promise<NotificationPdfParseResult> => {
+      if (!hasPermission('canAdd') && !hasPermission('canEdit') && !hasPermission('canBulkUpload')) {
+        const err = new Error('Add or Edit permission is required to parse notification PDFs.');
+        showToast(err.message);
+        throw err;
+      }
+      const resp = await apiFetch<{ parsed: NotificationPdfParseResult }>(
+        '/api/exam-notifications/parse-pdf',
+        { method: 'POST', body: JSON.stringify(input) },
+      );
+      return resp.parsed;
+    },
+    [apiFetch, hasPermission, showToast],
+  );
+
+  const previewExamNotification = useCallback(
+    async (input: {
+      semestersByProgramme: { LLB: number[]; BALLB: number[]; BBALLB?: number[] };
+      extraSupplementaryByProgramme: { LLB: number[]; BALLB: number[]; BBALLB?: number[] };
+      lastChanceRules?: LastChanceRule[];
+    }): Promise<ExamNotificationPreviewResponse> => {
+      const resp = await apiFetch<{ preview: ExamNotificationPreviewResponse }>(
+        '/api/exam-notifications/preview',
+        { method: 'POST', body: JSON.stringify(input) },
+      );
+      return resp.preview;
+    },
+    [apiFetch],
+  );
+
+  const createExamNotification = useCallback(
+    async (input: {
+      reference?: string;
+      title: string;
+      sessionLabel?: string;
+      semestersByProgramme: { LLB: number[]; BALLB: number[]; BBALLB?: number[] };
+      extraSupplementaryByProgramme?: { LLB: number[]; BALLB: number[]; BBALLB?: number[] };
+      optionalPapersByTarget?: Record<string, string>;
+      confirmOptionalPapers?: boolean;
+      maxArrearYears?: number;
+      maxArrearAttempts?: number;
+      startDate?: string;
+      lastDateNoFine?: string;
+      lastDateWithFine?: string;
+      examStartDate?: string;
+      status?: ExamNotificationStatus;
+      sourceFile?: { fileName: string; mimeType: string; dataBase64: string } | null;
+      extractedText?: string;
+      confirmAutoDetectedSemesters?: boolean;
+      universityFeeSchedule?: UniversityFeeSchedule | null;
+      lastChanceRules?: LastChanceRule[];
+      feeSchedule?: {
+        regularFeePerSemester: number;
+        supplementaryTier1Fee: number;
+        supplementaryTier2Fee: number;
+        supplementaryTier3PlusFee: number;
+        supplementarySeminarFlatFee: number;
+        improvementFee?: number | null;
+        otherFees?: ExamOtherFeeItem[];
+        lateFeeTiers?: ExamLateFeeTier[];
+      };
+    }): Promise<ExamNotificationRecord> => {
+      if (!hasPermission('canAdd') && !hasPermission('canEdit') && !hasPermission('canBulkUpload')) {
+        const err = new Error('Add or Edit permission is required to create exam notifications.');
+        showToast(err.message);
+        throw err;
+      }
+      const resp = await apiFetch<{ notification: ExamNotificationRecord }>('/api/exam-notifications', {
+        method: 'POST',
+        body: JSON.stringify(input),
+      });
+      setExamNotifications((prev) => [resp.notification, ...prev]);
+      if (input.confirmAutoDetectedSemesters) {
+        void refreshBatchSemesterProgress().catch(() => {});
+      }
+      showToast(`Created notification "${resp.notification.title}".`);
+      return resp.notification;
+    },
+    [apiFetch, hasPermission, refreshBatchSemesterProgress, showToast],
+  );
+
+  const updateExamNotification = useCallback(
+    async (
+      id: string,
+      input: Partial<{
+        reference: string;
+        title: string;
+        sessionLabel: string;
+        semestersByProgramme: { LLB: number[]; BALLB: number[]; BBALLB?: number[] };
+        extraSupplementaryByProgramme: { LLB: number[]; BALLB: number[]; BBALLB?: number[] };
+        optionalPapersByTarget: Record<string, string>;
+        confirmOptionalPapers: boolean;
+        confirmVoidAcknowledgements: boolean;
+        reissueAfterVoid: boolean;
+        reason: string;
+        maxArrearYears: number;
+        maxArrearAttempts: number;
+        startDate: string;
+        lastDateNoFine: string;
+        lastDateWithFine: string;
+        examStartDate: string;
+        sourceFile: { fileName: string; mimeType: string; dataBase64: string } | null;
+        clearAttachment: boolean;
+        extractedText: string;
+        universityFeeSchedule: UniversityFeeSchedule | null;
+        lastChanceRules: LastChanceRule[];
+      }>,
+    ): Promise<ExamNotificationRecord> => {
+      if (!hasPermission('canEdit')) {
+        const err = new Error('Edit permission is required to update exam notifications.');
+        showToast(err.message);
+        throw err;
+      }
+      const resp = await apiFetch<{ notification: ExamNotificationRecord }>(
+        `/api/exam-notifications/${encodeURIComponent(id)}`,
+        { method: 'PUT', body: JSON.stringify(input) },
+      );
+      setExamNotifications((prev) => prev.map((n) => (n.id === id ? resp.notification : n)));
+      showToast(`Updated notification "${resp.notification.title}".`);
+      return resp.notification;
+    },
+    [apiFetch, hasPermission, showToast],
+  );
+
+  const updateNotificationOptionalPapers = useCallback(
+    async (
+      id: string,
+      input: {
+        optionalPapersByTarget: Record<string, string>;
+        confirmOptionalPapers?: boolean;
+        confirmVoidAcknowledgements?: boolean;
+        reissueAfterVoid?: boolean;
+        reason?: string;
+      },
+    ) => {
+      if (!hasPermission('canEdit')) {
+        const err = new Error('Edit permission is required to update optional papers.');
+        showToast(err.message);
+        throw err;
+      }
+      const token = tokenRef.current;
+      const res = await fetch(
+        `/api/exam-notifications/${encodeURIComponent(id)}/optional-papers`,
+        {
+          method: 'PUT',
+          credentials: 'same-origin',
+          headers: {
+            'Content-Type': 'application/json',
+            'X-Requested-With': 'RGIL-Portal',
+            ...(token ? { Authorization: `Bearer ${token}` } : {}),
+          },
+          body: JSON.stringify(input),
+        },
+      );
+      const json = (await res.json().catch(() => ({}))) as Record<string, unknown>;
+      if (res.status === 409 && json.requiresVoidAndReissue) {
+        return {
+          ok: false as const,
+          requiresVoidAndReissue: true as const,
+          affectedCount: Number(json.affectedCount) || 0,
+          affectedStudents: (json.affectedStudents as Array<{
+            studentId: string;
+            rollNo: string;
+            acknowledgementNo: string;
+          }>) || [],
+          error: String(json.error || 'Void & reissue confirmation required.'),
+        };
+      }
+      if (!res.ok || json.ok === false) {
+        throw new Error(String(json.error || `Request failed (HTTP ${res.status})`));
+      }
+      const updatedNotif = json.notification as ExamNotificationRecord;
+      setExamNotifications((prev) => prev.map((n) => (n.id === id ? updatedNotif : n)));
+      showToast(
+        Number(json.voidedCount) > 0
+          ? `Optional papers updated (voided ${json.voidedCount} & reissued ${json.reissuedCount} ack).`
+          : 'Session optional papers saved.',
+      );
+      return json as unknown as {
+        ok: true;
+        notification: ExamNotificationRecord;
+        voidedCount: number;
+        reissuedCount: number;
+      } & ExamNotificationCandidatesResponse;
+    },
+    [hasPermission, showToast],
+  );
+
+  const reconcileNotificationPayments = useCallback(
+    async (notificationId: string): Promise<ExamNotificationCandidatesResponse> => {
+      if (!hasPermission('canEdit') && !hasPermission('canAdd')) {
+        const err = new Error('Add or Edit permission is required to reconcile fee receipts.');
+        showToast(err.message);
+        throw err;
+      }
+      const resp = await apiFetch<ExamNotificationCandidatesResponse>(
+        `/api/exam-notifications/${encodeURIComponent(notificationId)}/reconcile-payments`,
+        { method: 'POST' },
+      );
+      showToast('Reconciled fee counter receipts with candidate dues.');
+      return resp;
+    },
+    [apiFetch, hasPermission, showToast],
+  );
+
+  const issueExamAcknowledgement = useCallback(
+    async (
+      notificationId: string,
+      input: { studentId: string; partial?: boolean; reason?: string },
+    ): Promise<{ acknowledgement: ExamAcknowledgementRecord } & ExamNotificationCandidatesResponse> => {
+      if (!hasPermission('canEdit') && !hasPermission('canAdd')) {
+        const err = new Error('Add or Edit permission is required to issue acknowledgements.');
+        showToast(err.message);
+        throw err;
+      }
+      const resp = await apiFetch<
+        { acknowledgement: ExamAcknowledgementRecord } & ExamNotificationCandidatesResponse
+      >(`/api/exam-notifications/${encodeURIComponent(notificationId)}/acknowledgements/issue`, {
+        method: 'POST',
+        body: JSON.stringify(input),
+      });
+      showToast(
+        resp.acknowledgement.isPartial
+          ? `Issued partial acknowledgement ${resp.acknowledgement.acknowledgementNo}.`
+          : `Issued acknowledgement ${resp.acknowledgement.acknowledgementNo}.`,
+      );
+      return resp;
+    },
+    [apiFetch, hasPermission, showToast],
+  );
+
+  const voidExamAcknowledgement = useCallback(
+    async (
+      notificationId: string,
+      ackId: string,
+      input: { reason: string; reissue?: boolean },
+    ) => {
+      if (!hasPermission('canEdit')) {
+        const err = new Error('Edit permission is required to void acknowledgements.');
+        showToast(err.message);
+        throw err;
+      }
+      const resp = await apiFetch<
+        {
+          voided: ExamAcknowledgementRecord;
+          reissued: ExamAcknowledgementRecord | null;
+        } & ExamNotificationCandidatesResponse
+      >(
+        `/api/exam-notifications/${encodeURIComponent(notificationId)}/acknowledgements/${encodeURIComponent(ackId)}/void`,
+        { method: 'POST', body: JSON.stringify(input) },
+      );
+      showToast(
+        resp.reissued
+          ? `Voided ${resp.voided.acknowledgementNo} and reissued ${resp.reissued.acknowledgementNo}.`
+          : `Voided acknowledgement ${resp.voided.acknowledgementNo}.`,
+      );
+      return resp;
+    },
+    [apiFetch, hasPermission, showToast],
+  );
+
+  const previewNotificationDelete = useCallback(
+    async (id: string): Promise<NotificationDeletePreview> => {
+      const resp = await apiFetch<{ preview: NotificationDeletePreview }>(
+        `/api/exam-notifications/${encodeURIComponent(id)}/delete-preview`,
+      );
+      return resp.preview;
+    },
+    [apiFetch],
+  );
+
+  const softDeleteExamNotification = useCallback(
+    async (
+      id: string,
+      input: { confirmText?: string; reason?: string },
+    ): Promise<{ voidedAcknowledgements: number; unlinkedPayments: number }> => {
+      if (!hasPermission('canDelete')) {
+        const err = new Error('Delete permission is required to delete exam notifications.');
+        showToast(err.message);
+        throw err;
+      }
+      const resp = await apiFetch<{
+        deletedNotification: ExamNotificationRecord;
+        voidedAcknowledgements: number;
+        unlinkedPayments: number;
+      }>(`/api/exam-notifications/${encodeURIComponent(id)}`, {
+        method: 'DELETE',
+        body: JSON.stringify(input),
+      });
+      setExamNotifications((prev) => prev.filter((n) => n.id !== id));
+      if (resp.deletedNotification) {
+        setDeletedExamNotifications((prev) => [
+          resp.deletedNotification,
+          ...prev.filter((n) => n.id !== id),
+        ]);
+      }
+      showToast(
+        `Deleted notification "${resp.deletedNotification?.title || id}" (recoverable for 30 days).`,
+      );
+      return {
+        voidedAcknowledgements: resp.voidedAcknowledgements || 0,
+        unlinkedPayments: resp.unlinkedPayments || 0,
+      };
+    },
+    [apiFetch, hasPermission, showToast],
+  );
+
+  const restoreExamNotification = useCallback(
+    async (id: string, reason?: string): Promise<ExamNotificationRecord> => {
+      if (!hasPermission('canDelete')) {
+        const err = new Error('Delete permission is required to restore exam notifications.');
+        showToast(err.message);
+        throw err;
+      }
+      const resp = await apiFetch<{ notification: ExamNotificationRecord }>(
+        `/api/exam-notifications/${encodeURIComponent(id)}/restore`,
+        { method: 'POST', body: JSON.stringify({ reason }) },
+      );
+      setDeletedExamNotifications((prev) => prev.filter((n) => n.id !== id));
+      setExamNotifications((prev) => [resp.notification, ...prev.filter((n) => n.id !== id)]);
+      showToast(`Restored notification "${resp.notification.title}".`);
+      return resp.notification;
+    },
+    [apiFetch, hasPermission, showToast],
+  );
+
+  const updateExamNotificationStatus = useCallback(
+    async (
+      id: string,
+      status: ExamNotificationStatus,
+      reason?: string,
+    ): Promise<{
+      notification: ExamNotificationRecord;
+      advanceCandidates: BatchAdvanceCandidate[];
+    }> => {
+      if (!hasPermission('canEdit')) {
+        const err = new Error('Edit permission is required to change notification status.');
+        showToast(err.message);
+        throw err;
+      }
+      const resp = await apiFetch<{
+        notification: ExamNotificationRecord;
+        advanceCandidates?: BatchAdvanceCandidate[];
+      }>(`/api/exam-notifications/${encodeURIComponent(id)}/status`, {
+        method: 'PATCH',
+        body: JSON.stringify({ status, reason }),
+      });
+      setExamNotifications((prev) => prev.map((n) => (n.id === id ? resp.notification : n)));
+      showToast(`Notification marked ${status}.`);
+      return {
+        notification: resp.notification,
+        advanceCandidates: resp.advanceCandidates || [],
+      };
+    },
+    [apiFetch, hasPermission, showToast],
+  );
+
+  const fetchNotificationAdvanceCandidates = useCallback(
+    async (notificationId: string): Promise<BatchAdvanceCandidate[]> => {
+      const resp = await apiFetch<{ advanceCandidates: BatchAdvanceCandidate[] }>(
+        `/api/exam-notifications/${encodeURIComponent(notificationId)}/advance-preview`,
+      );
+      return resp.advanceCandidates || [];
+    },
+    [apiFetch],
+  );
+
+  const confirmAdvanceBatches = useCallback(
+    async (
+      notificationId: string,
+      input: { batchIds: string[]; reason?: string },
+    ): Promise<{ notification: ExamNotificationRecord; advancedCount: number }> => {
+      if (!hasPermission('canEdit')) {
+        const err = new Error('Edit permission is required to advance batch semesters.');
+        showToast(err.message);
+        throw err;
+      }
+      const resp = await apiFetch<{
+        notification: ExamNotificationRecord;
+        advancedCount: number;
+        batchSemesters: BatchSemesterProgressRecord[];
+      }>(`/api/exam-notifications/${encodeURIComponent(notificationId)}/advance-batches`, {
+        method: 'POST',
+        body: JSON.stringify(input),
+      });
+      setExamNotifications((prev) =>
+        prev.map((n) => (n.id === notificationId ? resp.notification : n)),
+      );
+      setBatchSemesterProgress(resp.batchSemesters || []);
+      showToast(`Advanced ${resp.advancedCount} batch(es) to their next semester.`);
+      return {
+        notification: resp.notification,
+        advancedCount: resp.advancedCount,
+      };
+    },
+    [apiFetch, hasPermission, showToast],
+  );
+
+  const saveNotificationFeeSchedule = useCallback(
+    async (
+      notificationId: string,
+      input: {
+        regularFeePerSemester: number;
+        supplementaryTier1Fee: number;
+        supplementaryTier2Fee: number;
+        supplementaryTier3PlusFee: number;
+        supplementarySeminarFlatFee: number;
+        improvementFee?: number | null;
+        otherFees?: ExamOtherFeeItem[];
+        lateFeeTiers?: ExamLateFeeTier[];
+      },
+    ): Promise<ExamNotificationRecord> => {
+      if (!hasPermission('canEdit')) {
+        const err = new Error('Edit permission is required to update fee schedules.');
+        showToast(err.message);
+        throw err;
+      }
+      const resp = await apiFetch<{ notification: ExamNotificationRecord }>(
+        `/api/exam-notifications/${encodeURIComponent(notificationId)}/fee-schedule`,
+        { method: 'PUT', body: JSON.stringify(input) },
+      );
+      setExamNotifications((prev) =>
+        prev.map((n) => (n.id === notificationId ? resp.notification : n)),
+      );
+      showToast('Fee schedule saved.');
+      return resp.notification;
+    },
+    [apiFetch, hasPermission, showToast],
+  );
+
+  const fetchNotificationFile = useCallback(
+    async (notificationId: string): Promise<{ blob: Blob; mimeType: string; fileName: string }> => {
+      const token = tokenRef.current;
+      const res = await fetch(`/api/exam-notifications/${encodeURIComponent(notificationId)}/file`, {
+        credentials: 'same-origin',
+        headers: {
+          'X-Requested-With': 'RGIL-Portal',
+          ...(token ? { Authorization: `Bearer ${token}` } : {}),
+        },
+      });
+      if (!res.ok) {
+        const errJson = (await res.json().catch(() => ({}))) as { error?: string };
+        throw new Error(errJson.error || 'Unable to load notification attachment.');
+      }
+      const blob = await res.blob();
+      const mimeType = res.headers.get('Content-Type') || blob.type || 'application/pdf';
+      const disp = res.headers.get('Content-Disposition') || '';
+      const fnMatch = /filename="?([^"]+)"?/i.exec(disp);
+      const fileName = fnMatch ? fnMatch[1] : `notification-${notificationId}.pdf`;
+      return { blob, mimeType, fileName };
+    },
+    [],
+  );
+
+  const fetchNotificationCandidates = useCallback(
+    async (notificationId: string): Promise<ExamNotificationCandidatesResponse> => {
+      return apiFetch<ExamNotificationCandidatesResponse>(
+        `/api/exam-notifications/${encodeURIComponent(notificationId)}/candidates`,
+      );
+    },
+    [apiFetch],
+  );
+
+  const saveStudentSupplementarySelection = useCallback(
+    async (
+      notificationId: string,
+      input: {
+        studentId: string;
+        selectedPaperCodes: string[];
+        untickedReasons?: Record<string, string>;
+        reason?: string;
+      },
+    ): Promise<ExamNotificationCandidatesResponse | undefined> => {
+      if (!hasPermission('canEdit') && !hasPermission('canAdd')) {
+        const err = new Error('Add or Edit permission is required to save paper selections.');
+        showToast(err.message);
+        throw err;
+      }
+      return apiFetch<ExamNotificationCandidatesResponse>(
+        `/api/exam-notifications/${encodeURIComponent(notificationId)}/supplementary-selection`,
+        { method: 'PUT', body: JSON.stringify(input) },
+      );
+    },
+    [apiFetch, hasPermission, showToast],
+  );
+
+  const setStudentSemesterOverride = useCallback(
+    async (
+      studentId: string,
+      input: { overrideSemester: number; additionalSemesters?: number[]; reason: string },
+    ) => {
+      if (!hasPermission('canEdit')) {
+        const err = new Error('Edit permission is required to override student semester.');
+        showToast(err.message);
+        throw err;
+      }
+      await apiFetch(`/api/students/${encodeURIComponent(studentId)}/semester-override`, {
+        method: 'PUT',
+        body: JSON.stringify(input),
+      });
+      showToast(`Saved semester override (Sem ${input.overrideSemester}).`);
+    },
+    [apiFetch, hasPermission, showToast],
+  );
+
+  const clearStudentSemesterOverride = useCallback(
+    async (studentId: string, reason?: string) => {
+      if (!hasPermission('canEdit')) {
+        const err = new Error('Edit permission is required to clear semester override.');
+        showToast(err.message);
+        throw err;
+      }
+      await apiFetch(`/api/students/${encodeURIComponent(studentId)}/semester-override`, {
+        method: 'DELETE',
+        body: JSON.stringify({ reason }),
+      });
+      showToast('Cleared manual semester override.');
+    },
+    [apiFetch, hasPermission, showToast],
+  );
+
+  const setStudentOptionalChoice = useCallback(
+    async (
+      studentId: string,
+      input: { semester: number; paperCode: string; reason?: string; isException?: boolean },
+    ) => {
+      if (!hasPermission('canEdit') && !hasPermission('canAdd')) {
+        const err = new Error('Add or Edit permission is required to save optional paper choice.');
+        showToast(err.message);
+        throw err;
+      }
+      await apiFetch(`/api/students/${encodeURIComponent(studentId)}/optional-choice`, {
+        method: 'PUT',
+        body: JSON.stringify(input),
+      });
+      showToast(
+        input.isException
+          ? `Saved optional paper exception (${input.paperCode}).`
+          : `Saved optional paper ${input.paperCode}.`,
+      );
+    },
+    [apiFetch, hasPermission, showToast],
+  );
+
+  const addStudentArrearAdjustment = useCallback(
+    async (
+      notificationId: string,
+      input: {
+        studentId: string;
+        semester: number;
+        paperCode: string;
+        paperName?: string;
+        action: 'add' | 'remove';
+        reason: string;
+      },
+    ) => {
+      if (!hasPermission('canEdit')) {
+        const err = new Error('Edit permission is required to adjust arrear papers.');
+        showToast(err.message);
+        throw err;
+      }
+      await apiFetch(
+        `/api/exam-notifications/${encodeURIComponent(notificationId)}/arrear-adjustments`,
+        { method: 'POST', body: JSON.stringify(input) },
+      );
+      showToast(
+        input.action === 'add'
+          ? `Added arrear paper ${input.paperCode}.`
+          : `Removed arrear paper ${input.paperCode}.`,
+      );
+    },
+    [apiFetch, hasPermission, showToast],
+  );
+
+  const deleteStudentArrearAdjustment = useCallback(
+    async (notificationId: string, adjId: string, reason?: string) => {
+      if (!hasPermission('canEdit')) {
+        const err = new Error('Edit permission is required to revert arrear adjustment.');
+        showToast(err.message);
+        throw err;
+      }
+      await apiFetch(
+        `/api/exam-notifications/${encodeURIComponent(notificationId)}/arrear-adjustments/${encodeURIComponent(adjId)}`,
+        { method: 'DELETE', body: JSON.stringify({ reason }) },
+      );
+      showToast('Reverted manual arrear adjustment.');
+    },
+    [apiFetch, hasPermission, showToast],
+  );
+
   const bulkApplyStudentPatches = useCallback(
     async (
       updates: Array<{ studentId: string; patch: Partial<StudentRecord> }>,
@@ -3833,9 +4956,17 @@ export const RecordsProvider: React.FC<{ children: React.ReactNode }> = ({ child
     deleteStaffUser,
     revokeStaffSessions,
     currentPage,
+    currentRoute,
+    historyState,
+    navigationNonce,
     selectedStudentId,
     studentPreset,
     navigate,
+    updateRouteQuery,
+    snapshotListState,
+    consumeRowHighlight,
+    goBack,
+    resetRouteFilters,
     students,
     activeStudents,
     results,
@@ -3879,6 +5010,40 @@ export const RecordsProvider: React.FC<{ children: React.ReactNode }> = ({ child
     updateExamSchedule,
     deleteExamSchedule,
     fetchExamTimetableFile,
+    examNotifications,
+    deletedExamNotifications,
+    batchSemesterProgress,
+    paperCatalog,
+    refreshExamNotifications,
+    refreshDeletedExamNotifications,
+    refreshBatchSemesterProgress,
+    updateBatchSemesterProgress,
+    confirmAllBatchSemesters,
+    refreshPaperCatalog,
+    updatePaperCatalogItem,
+    parseNotificationPdf,
+    previewExamNotification,
+    createExamNotification,
+    updateExamNotification,
+    updateNotificationOptionalPapers,
+    reconcileNotificationPayments,
+    issueExamAcknowledgement,
+    voidExamAcknowledgement,
+    previewNotificationDelete,
+    softDeleteExamNotification,
+    restoreExamNotification,
+    updateExamNotificationStatus,
+    fetchNotificationAdvanceCandidates,
+    confirmAdvanceBatches,
+    saveNotificationFeeSchedule,
+    fetchNotificationFile,
+    fetchNotificationCandidates,
+    saveStudentSupplementarySelection,
+    setStudentSemesterOverride,
+    clearStudentSemesterOverride,
+    setStudentOptionalChoice,
+    addStudentArrearAdjustment,
+    deleteStudentArrearAdjustment,
     fetchLocalLlmStatus,
     selectLocalLlmModel,
     askLocalLlm,

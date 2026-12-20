@@ -1,6 +1,10 @@
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import { useRecords } from '../context/RecordsContext';
+import { parseEnumParam } from '../utils/navigationState';
 import type { AuthUser, UserPermissions, UserRole } from '../types/academic';
+
+const VALID_USERS_TABS = ['users', 'create', 'audit'] as const;
+const VALID_USER_FILTERS = ['all', 'super_admin', 'admin', 'restricted'] as const;
 
 const DEFAULT_ADMIN_PERMS: UserPermissions = {
   canView: true,
@@ -97,19 +101,47 @@ export const UsersAccessView: React.FC = () => {
     updateStaffUser,
     deleteStaffUser,
     revokeStaffSessions,
+    currentRoute,
+    navigationNonce,
+    updateRouteQuery,
+    resetRouteFilters,
   } = useRecords();
 
-  const [activeTab, setActiveTab] = useState<'users' | 'create' | 'audit'>('users');
+  const isUsersRoute = currentRoute.routeKey === 'users';
+  const qObj = useMemo(
+    () => (isUsersRoute ? currentRoute.query : {}),
+    [isUsersRoute, currentRoute.query],
+  );
+  const activeTab = parseEnumParam(qObj.tab, VALID_USERS_TABS, 'users');
+
   const [loadingList, setLoadingList] = useState(false);
   const [busyUserId, setBusyUserId] = useState<string | null>(null);
   const [creating, setCreating] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [successMsg, setSuccessMsg] = useState<string | null>(null);
 
-  // Filters
-  const [userSearch, setUserSearch] = useState('');
-  const [userFilter, setUserFilter] = useState<'all' | 'super_admin' | 'admin' | 'restricted'>('all');
-  const [auditSearch, setAuditSearch] = useState('');
+  // Filters (URL-synced)
+  const userSearch = qObj.uq || '';
+  const [userSearchInput, setUserSearchInput] = useState(userSearch);
+  useEffect(() => {
+    setUserSearchInput((prev) => (prev.trim() === userSearch ? prev : userSearch));
+  }, [userSearch, navigationNonce]);
+
+  const userFilter = parseEnumParam(qObj.ufilter, VALID_USER_FILTERS, 'all');
+
+  const auditSearch = qObj.aq || '';
+  const [auditSearchInput, setAuditSearchInput] = useState(auditSearch);
+  useEffect(() => {
+    setAuditSearchInput((prev) => (prev.trim() === auditSearch ? prev : auditSearch));
+  }, [auditSearch, navigationNonce]);
+
+  const updateUsersQuery = useCallback(
+    (patch: Record<string, string | number | boolean | null | undefined>) => {
+      if (!isUsersRoute) return;
+      updateRouteQuery({ ...qObj, ...patch });
+    },
+    [isUsersRoute, qObj, updateRouteQuery],
+  );
 
   // Create user form state
   const [username, setUsername] = useState('');
@@ -254,9 +286,8 @@ export const UsersAccessView: React.FC = () => {
       setMustChange(true);
       setPerms({ ...DEFAULT_ADMIN_PERMS });
       setShowCreatePassword(false);
-      setUserSearch('');
-      setUserFilter('all');
-      setActiveTab('users');
+      setUserSearchInput('');
+      updateUsersQuery({ tab: undefined, uq: undefined, ufilter: undefined });
       setSuccessMsg(
         `Created ${created.role === 'super_admin' ? 'Super Admin' : 'Normal Admin'} account "@${created.username}" (${created.fullName}).`,
       );
@@ -449,7 +480,7 @@ export const UsersAccessView: React.FC = () => {
               onClick={() => {
                 setErrorMsg(null);
                 setSuccessMsg(null);
-                setActiveTab('create');
+                updateUsersQuery({ tab: 'create' });
               }}
               className="inline-flex items-center gap-1.5 px-4 py-2 rounded-sm bg-light-primary text-light-on-primary hover:bg-light-primary-container font-label text-label-lg cursor-pointer"
             >
@@ -514,7 +545,7 @@ export const UsersAccessView: React.FC = () => {
             role="tab"
             aria-selected={activeTab === 'users'}
             onClick={() => {
-              setActiveTab('users');
+              updateUsersQuery({ tab: undefined });
               setErrorMsg(null);
             }}
             className={`inline-flex items-center gap-gutter-xs px-1 py-2 border-b-2 cursor-pointer transition-colors ${
@@ -534,7 +565,7 @@ export const UsersAccessView: React.FC = () => {
             role="tab"
             aria-selected={activeTab === 'create'}
             onClick={() => {
-              setActiveTab('create');
+              updateUsersQuery({ tab: 'create' });
               setErrorMsg(null);
               setSuccessMsg(null);
             }}
@@ -555,7 +586,7 @@ export const UsersAccessView: React.FC = () => {
             role="tab"
             aria-selected={activeTab === 'audit'}
             onClick={() => {
-              setActiveTab('audit');
+              updateUsersQuery({ tab: 'audit' });
               setErrorMsg(null);
               void refreshAuditLogs().catch(() => {});
             }}
@@ -626,8 +657,12 @@ export const UsersAccessView: React.FC = () => {
               </span>
               <input
                 type="search"
-                value={userSearch}
-                onChange={(e) => setUserSearch(e.target.value)}
+                value={userSearchInput}
+                onChange={(e) => {
+                  const raw = e.target.value;
+                  setUserSearchInput(raw);
+                  updateUsersQuery({ uq: raw.trim() || undefined });
+                }}
                 placeholder="Search staff by name or @username..."
                 className="w-full pl-9 pr-3 py-2 rounded-sm bg-light-surface-container-lowest border border-light-outline-variant text-light-on-surface placeholder:text-light-on-surface-variant font-body text-body-md focus:border-light-primary focus:outline-none"
               />
@@ -635,7 +670,10 @@ export const UsersAccessView: React.FC = () => {
             <select
               aria-label="Filter staff accounts"
               value={userFilter}
-              onChange={(e) => setUserFilter(e.target.value as typeof userFilter)}
+              onChange={(e) => {
+                const v = e.target.value;
+                updateUsersQuery({ ufilter: v === 'all' ? undefined : v });
+              }}
               className="px-3 py-2 rounded-sm bg-light-surface-container-lowest border border-light-outline-variant text-light-on-surface font-body text-body-md"
             >
               <option value="all">All accounts ({staffUsers.length})</option>
@@ -643,6 +681,18 @@ export const UsersAccessView: React.FC = () => {
               <option value="admin">Normal Admins ({kpis.adminCount})</option>
               <option value="restricted">Suspended / Locked ({kpis.restricted})</option>
             </select>
+            {(userSearch.trim() !== '' || userFilter !== 'all') && (
+              <button
+                type="button"
+                onClick={() => {
+                  setUserSearchInput('');
+                  resetRouteFilters('users', qObj.aq ? { aq: qObj.aq } : undefined);
+                }}
+                className="px-3 py-2 rounded-sm border border-light-outline-variant bg-light-surface-container-lowest text-light-primary hover:bg-light-surface-container-low font-label text-label-md cursor-pointer whitespace-nowrap"
+              >
+                Reset filters
+              </button>
+            )}
           </div>
 
           {loadingList && staffUsers.length === 0 ? (
@@ -678,6 +728,7 @@ export const UsersAccessView: React.FC = () => {
                 return (
                   <article
                     key={u.id}
+                    data-nav-row-id={u.id}
                     className={`border rounded p-gutter-md flex flex-col gap-gutter-sm ${
                       u.isActive
                         ? 'border-light-outline-variant bg-light-surface-container-lowest'
@@ -1193,7 +1244,7 @@ export const UsersAccessView: React.FC = () => {
             <div className="flex flex-wrap items-center justify-end gap-gutter-sm pt-gutter-sm border-t border-light-outline-variant">
               <button
                 type="button"
-                onClick={() => setActiveTab('users')}
+                onClick={() => updateUsersQuery({ tab: undefined })}
                 className="px-4 py-2 rounded-sm border border-light-outline-variant bg-light-surface-container-lowest text-light-on-surface hover:bg-light-surface-container font-label text-label-md cursor-pointer"
               >
                 Cancel
@@ -1226,12 +1277,28 @@ export const UsersAccessView: React.FC = () => {
               </span>
               <input
                 type="search"
-                value={auditSearch}
-                onChange={(e) => setAuditSearch(e.target.value)}
+                value={auditSearchInput}
+                onChange={(e) => {
+                  const raw = e.target.value;
+                  setAuditSearchInput(raw);
+                  updateUsersQuery({ aq: raw.trim() || undefined });
+                }}
                 placeholder="Filter audit log by username, action, student Reg.No, or details..."
                 className="w-full pl-9 pr-3 py-2 rounded-sm bg-light-surface-container-lowest border border-light-outline-variant text-light-on-surface placeholder:text-light-on-surface-variant font-body text-body-md focus:border-light-primary focus:outline-none"
               />
             </div>
+            {auditSearch.trim() !== '' && (
+              <button
+                type="button"
+                onClick={() => {
+                  setAuditSearchInput('');
+                  updateUsersQuery({ aq: undefined });
+                }}
+                className="px-3 py-2 rounded-sm border border-light-outline-variant bg-light-surface-container-lowest text-light-primary hover:bg-light-surface-container-low font-label text-label-md cursor-pointer whitespace-nowrap"
+              >
+                Reset filters
+              </button>
+            )}
             <button
               type="button"
               onClick={() => void refreshAuditLogs()}

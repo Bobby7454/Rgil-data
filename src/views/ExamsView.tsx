@@ -1,5 +1,11 @@
-import React, { useMemo, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { ExamAcknowledgementModal } from '../components/ExamAcknowledgementModal';
+import { ExamCandidatesPanel } from '../components/ExamCandidatesPanel';
+import { ExamNotificationsPanel } from '../components/ExamNotificationsPanel';
+import { ExamFeesView } from './ExamFeesView';
 import { useRecords } from '../context/RecordsContext';
+import { useRouteRestoration } from '../hooks/useRouteRestoration';
+import { parseEnumParam } from '../utils/navigationState';
 import {
   defaultBatchForCourse,
   generateBatchOptionsForCourse,
@@ -7,10 +13,26 @@ import {
   totalSemestersForCourse,
 } from '../data/aknuCatalog';
 import type {
+  ExamAcknowledgementRecord,
+  ExamNotificationCandidatesResponse,
   ExamPaperSlot,
   ExamScheduleRecord,
   ParsedTimetableCandidate,
 } from '../types/academic';
+
+export type ExamHubSection =
+  | 'notifications'
+  | 'candidates'
+  | 'fee-ledger'
+  | 'acknowledgements'
+  | 'reports'
+  | 'timetables';
+
+const VALID_ACK_STATUSES = ['ALL', 'Issued', 'Voided', 'Partial'] as const;
+const VALID_TT_TABS = ['tracker', 'turnaround', 'upload'] as const;
+const VALID_TT_COURSES = ['ALL', 'B.A. LL.B. (5-Year)', 'LL.B. (3-Year)'] as const;
+const VALID_TT_STATUSES = ['ALL', 'Scheduled', 'Completed', 'Results Declared'] as const;
+const VALID_TT_SORTS = ['semester', 'slowest', 'fastest', 'recent'] as const;
 
 const ROMAN_SEM = ['', 'I', 'II', 'III', 'IV', 'V', 'VI', 'VII', 'VIII', 'IX', 'X'];
 const SAMPLE_TIMETABLE_URL =
@@ -83,11 +105,17 @@ function arrayBufferToBase64(buf: ArrayBuffer): string {
   return btoa(binary);
 }
 
-export const ExamsView: React.FC = () => {
+export const ExamsView: React.FC<{ initialSection?: ExamHubSection }> = ({
+  initialSection = 'notifications',
+}) => {
   const {
     activeStudents,
     results,
     examSchedules,
+    examNotifications,
+    batchSemesterProgress,
+    examFees,
+    examFeesLastSynced,
     hasPermission,
     parseExamTimetable,
     saveExamSchedules,
@@ -95,6 +123,18 @@ export const ExamsView: React.FC = () => {
     updateExamSchedule,
     deleteExamSchedule,
     fetchExamTimetableFile,
+    fetchNotificationCandidates,
+    reconcileNotificationPayments,
+    issueExamAcknowledgement,
+    voidExamAcknowledgement,
+    currentRoute,
+    historyState,
+    navigationNonce,
+    navigate,
+    updateRouteQuery,
+    consumeRowHighlight,
+    resetRouteFilters,
+    goBack,
     showToast,
   } = useRecords();
 
@@ -105,16 +145,200 @@ export const ExamsView: React.FC = () => {
   const canSyncResults =
     hasPermission('canEdit') || hasPermission('canAknuSync') || hasPermission('canBulkUpload');
 
-  const [activeTab, setActiveTab] = useState<'tracker' | 'turnaround' | 'upload'>('tracker');
-  const [courseFilter, setCourseFilter] = useState<string>('ALL');
-  const [batchFilter, setBatchFilter] = useState<string>('ALL');
-  const [statusFilter, setStatusFilter] = useState<string>('ALL');
-  const [turnaroundSort, setTurnaroundSort] = useState<'semester' | 'slowest' | 'fastest' | 'recent'>('semester');
-  const [expandedExamId, setExpandedExamId] = useState<string | null>(null);
+  const hubSection: ExamHubSection =
+    currentRoute.page === 'exams' ? currentRoute.examSection : initialSection;
+  const qObj = currentRoute.query;
+
+  const preferredNotificationId = useMemo(() => {
+    if (examNotifications.length === 0) return '';
+    return (examNotifications.find((n) => n.status === 'open') || examNotifications[0]).id;
+  }, [examNotifications]);
+
+  const selectedNotificationId = useMemo(() => {
+    if (qObj.notif && examNotifications.some((n) => n.id === qObj.notif)) {
+      return qObj.notif;
+    }
+    return qObj.notif || preferredNotificationId;
+  }, [examNotifications, preferredNotificationId, qObj.notif]);
+
+  const handleSelectNotification = useCallback(
+    (nextId: string) => {
+      updateRouteQuery({
+        ...qObj,
+        notif: nextId || undefined,
+        sp: undefined,
+      });
+    },
+    [qObj, updateRouteQuery],
+  );
+
+  // Acknowledgements sub-tab state (URL-synced)
+  const [ackPayload, setAckPayload] = useState<ExamNotificationCandidatesResponse | null>(null);
+  const [loadingAcks, setLoadingAcks] = useState(false);
+  const ackStatusFilter =
+    hubSection === 'acknowledgements'
+      ? parseEnumParam(qObj.status, VALID_ACK_STATUSES, 'ALL')
+      : 'ALL';
+  const ackSearch = hubSection === 'acknowledgements' ? qObj.q || '' : '';
+  const [ackSearchInput, setAckSearchInput] = useState(ackSearch);
+  const ackModalId = hubSection === 'acknowledgements' ? qObj.ackId || '' : '';
+
+  useEffect(() => {
+    setAckSearchInput((prev) => (prev.trim() === ackSearch ? prev : ackSearch));
+  }, [ackSearch, navigationNonce]);
+
+  const selectedAckModal = useMemo<ExamAcknowledgementRecord | null>(() => {
+    if (!ackModalId || !ackPayload?.acknowledgements) return null;
+    return ackPayload.acknowledgements.find((a) => a.id === ackModalId) || null;
+  }, [ackModalId, ackPayload?.acknowledgements]);
+
+  const commitAckQuery = useCallback(
+    (
+      patch: Record<string, string | number | boolean | null | undefined>,
+      opts?: { push?: boolean; highlightId?: string },
+    ) => {
+      updateRouteQuery(
+        {
+          notif: qObj.notif || (selectedNotificationId || undefined),
+          status: ackStatusFilter !== 'ALL' ? ackStatusFilter : undefined,
+          q: ackSearch || undefined,
+          ackId: ackModalId || undefined,
+          ...patch,
+        },
+        opts,
+      );
+    },
+    [ackModalId, ackSearch, ackStatusFilter, qObj.notif, selectedNotificationId, updateRouteQuery],
+  );
+
+  const loadAcknowledgementsForSelected = useCallback(async () => {
+    if (!selectedNotificationId) {
+      setAckPayload(null);
+      return;
+    }
+    setLoadingAcks(true);
+    try {
+      const resp = await fetchNotificationCandidates(selectedNotificationId);
+      setAckPayload(resp);
+    } catch {
+      // toast handled in context
+    } finally {
+      setLoadingAcks(false);
+    }
+  }, [fetchNotificationCandidates, selectedNotificationId]);
+
+  useEffect(() => {
+    if (hubSection === 'acknowledgements' && selectedNotificationId) {
+      void loadAcknowledgementsForSelected();
+    }
+  }, [hubSection, loadAcknowledgementsForSelected, selectedNotificationId]);
+
+  useRouteRestoration({
+    routeKey: 'exams/acknowledgements',
+    ready: hubSection === 'acknowledgements' && !loadingAcks && ackPayload !== null,
+    historyState,
+    navigationNonce,
+    onConsumeHighlight: consumeRowHighlight,
+  });
+
+  const studentLookupById = useMemo(() => {
+    const map = new Map<string, { fullName: string; course: string; batch: string }>();
+    for (const s of activeStudents) {
+      map.set(s.id, { fullName: s.fullName, course: s.course, batch: s.batch });
+    }
+    return map;
+  }, [activeStudents]);
+
+  const filteredAcknowledgements = useMemo(() => {
+    const list = ackPayload?.acknowledgements || [];
+    const q = ackSearch.trim().toLowerCase();
+    return list.filter((a) => {
+      if (ackStatusFilter === 'Issued' && a.status !== 'Issued') return false;
+      if (ackStatusFilter === 'Voided' && a.status !== 'Voided') return false;
+      if (ackStatusFilter === 'Partial' && !a.isPartial) return false;
+      if (q) {
+        const stu = studentLookupById.get(a.studentId);
+        const hay = `${a.acknowledgementNo} ${a.rollNo} ${stu?.fullName || ''} ${a.transactionIds.join(' ')}`.toLowerCase();
+        if (!hay.includes(q)) return false;
+      }
+      return true;
+    });
+  }, [ackPayload?.acknowledgements, ackSearch, ackStatusFilter, studentLookupById]);
+
+  const readyToIssueCandidates = useMemo(() => {
+    return (ackPayload?.combined || []).filter(
+      (c) => c.overallStatus === 'Paid' && !c.acknowledgement,
+    );
+  }, [ackPayload?.combined]);
+
+  const activeTab =
+    hubSection === 'timetables'
+      ? parseEnumParam(qObj.tab, VALID_TT_TABS, 'tracker')
+      : 'tracker';
+  const courseFilter =
+    hubSection === 'timetables'
+      ? parseEnumParam(qObj.course, VALID_TT_COURSES, 'ALL')
+      : 'ALL';
+  const batchFilter = hubSection === 'timetables' ? qObj.batch || 'ALL' : 'ALL';
+  const statusFilter =
+    hubSection === 'timetables'
+      ? parseEnumParam(qObj.status, VALID_TT_STATUSES, 'ALL')
+      : 'ALL';
+  const turnaroundSort =
+    hubSection === 'timetables'
+      ? parseEnumParam(qObj.tsort, VALID_TT_SORTS, 'semester')
+      : 'semester';
+  const expandedExamId = hubSection === 'timetables' ? qObj.expId || null : null;
+  const docPreviewId = hubSection === 'timetables' ? qObj.docId || '' : '';
+
+  const commitTimetableQuery = useCallback(
+    (
+      patch: Record<string, string | number | boolean | null | undefined>,
+      opts?: { push?: boolean; highlightId?: string },
+    ) => {
+      updateRouteQuery(
+        {
+          tab: activeTab !== 'tracker' ? activeTab : undefined,
+          course: courseFilter !== 'ALL' ? courseFilter : undefined,
+          batch: batchFilter !== 'ALL' ? batchFilter : undefined,
+          status: statusFilter !== 'ALL' ? statusFilter : undefined,
+          tsort: turnaroundSort !== 'semester' ? turnaroundSort : undefined,
+          expId: expandedExamId || undefined,
+          docId: docPreviewId || undefined,
+          ...patch,
+        },
+        opts,
+      );
+    },
+    [
+      activeTab,
+      batchFilter,
+      courseFilter,
+      docPreviewId,
+      expandedExamId,
+      statusFilter,
+      turnaroundSort,
+      updateRouteQuery,
+    ],
+  );
+
+  const setActiveTab = (next: 'tracker' | 'turnaround' | 'upload') => {
+    commitTimetableQuery({ tab: next !== 'tracker' ? next : undefined });
+  };
+
+  useRouteRestoration({
+    routeKey: 'exams/timetables',
+    ready: hubSection === 'timetables',
+    historyState,
+    navigationNonce,
+    onConsumeHighlight: consumeRowHighlight,
+  });
+
   const [resultDateDrafts, setResultDateDrafts] = useState<Record<string, string>>({});
   const [savingExamId, setSavingExamId] = useState<string | null>(null);
   const [syncingResults, setSyncingResults] = useState(false);
   const [previewDoc, setPreviewDoc] = useState<{
+    examId: string;
     url: string;
     mimeType: string;
     fileName: string;
@@ -784,26 +1008,115 @@ export const ExamsView: React.FC = () => {
     }
   };
 
-  const handleViewTimetableFile = async (examId: string) => {
-    try {
-      const { blob, mimeType, fileName } = await fetchExamTimetableFile(examId);
-      const url = URL.createObjectURL(blob);
-      setPreviewDoc({ url, mimeType, fileName });
-    } catch (err) {
-      showToast(err instanceof Error ? err.message : 'Unable to open timetable file.');
+  // Restore or clear timetable attachment preview whenever URL docId changes (Back/Forward/Reload)
+  useEffect(() => {
+    if (!docPreviewId) {
+      setPreviewDoc((prev) => {
+        if (prev?.url) URL.revokeObjectURL(prev.url);
+        return null;
+      });
+      return;
     }
+    if (previewDoc?.examId === docPreviewId) return;
+
+    let cancelled = false;
+    void fetchExamTimetableFile(docPreviewId)
+      .then(({ blob, mimeType, fileName }) => {
+        if (cancelled) return;
+        const url = URL.createObjectURL(blob);
+        setPreviewDoc((prev) => {
+          if (prev?.url) URL.revokeObjectURL(prev.url);
+          return { examId: docPreviewId, url, mimeType, fileName };
+        });
+      })
+      .catch((err) => {
+        if (!cancelled) {
+          showToast(err instanceof Error ? err.message : 'Unable to open timetable file.');
+          commitTimetableQuery({ docId: undefined });
+        }
+      });
+
+    return () => {
+      cancelled = true;
+    };
+  }, [commitTimetableQuery, docPreviewId, fetchExamTimetableFile, previewDoc?.examId, showToast]);
+
+  const handleViewTimetableFile = (examId: string) => {
+    commitTimetableQuery({ docId: examId }, { push: true, highlightId: examId });
   };
 
-  const closePreviewDoc = () => {
+  const closePreviewDoc = useCallback(() => {
     if (previewDoc?.url) URL.revokeObjectURL(previewDoc.url);
     setPreviewDoc(null);
-  };
+    if (docPreviewId) {
+      goBack('exams/timetables');
+    }
+  }, [docPreviewId, goBack, previewDoc?.url]);
+
+  // Esc key closes pushed acknowledgement or timetable preview modal cleanly
+  useEffect(() => {
+    if (!ackModalId && !docPreviewId) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key !== 'Escape') return;
+      const activeEl = document.activeElement as HTMLElement | null;
+      if (activeEl && (activeEl.tagName === 'INPUT' || activeEl.tagName === 'TEXTAREA')) return;
+      if (ackModalId) {
+        e.preventDefault();
+        goBack('exams/acknowledgements');
+      } else if (docPreviewId) {
+        e.preventDefault();
+        closePreviewDoc();
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [ackModalId, closePreviewDoc, docPreviewId, goBack]);
 
   const manualCourseBatches = existingBatchesByCourse[manualForm.course] || [];
   const manualMaxSem = totalSemestersForCourse(manualForm.course);
 
+  const feeSummaryMetrics = useMemo(() => {
+    const totalCollected = examFees.reduce((acc, f) => acc + Number(f.amount || 0), 0);
+    const unmatchedReceipts = examFees.filter((f) => !f.matched).length;
+    const paidStudentsCount = new Set(
+      examFees.map((f) => f.matchedStudentId || f.rollNo.trim().toUpperCase()),
+    ).size;
+    return {
+      totalCollected,
+      unmatchedReceipts,
+      paidStudentsCount,
+    };
+  }, [examFees]);
+
+  const formattedLastSynced = useMemo(() => {
+    if (!examFeesLastSynced) return 'Not synced yet';
+    const d = new Date(examFeesLastSynced);
+    if (Number.isNaN(d.getTime())) return examFeesLastSynced;
+    return d.toLocaleString('en-IN', {
+      day: '2-digit',
+      month: 'short',
+      year: 'numeric',
+      hour: '2-digit',
+      minute: '2-digit',
+    });
+  }, [examFeesLastSynced]);
+
+  const sectionTabs: Array<{
+    id: ExamHubSection;
+    label: string;
+    icon: string;
+    badge?: number;
+  }> = [
+    { id: 'notifications', label: 'Notifications', icon: 'campaign', badge: examNotifications.length },
+    { id: 'candidates', label: 'Candidates', icon: 'groups' },
+    { id: 'fee-ledger', label: 'Fee Ledger', icon: 'receipt_long', badge: examFees.length },
+    { id: 'acknowledgements', label: 'Acknowledgements', icon: 'verified' },
+    { id: 'reports', label: 'Reports', icon: 'summarize' },
+    { id: 'timetables', label: 'Timetables', icon: 'calendar_month', badge: examSchedules.length },
+  ];
+
   return (
-    <div className="space-y-6">
+    <div className="space-y-5">
       {/* Hidden input used by per-row "Revise" button */}
       <input
         ref={reviseInputRef}
@@ -813,66 +1126,539 @@ export const ExamsView: React.FC = () => {
         className="hidden"
       />
 
-      {/* Page Header */}
-      <div className="flex flex-col lg:flex-row lg:items-end justify-between gap-4">
-        <div>
-          <h1 className="text-2xl font-bold text-[#14171c] tracking-tight">
-            Examination Management & Result Timeline
-          </h1>
-          <p className="text-sm text-[#576071] mt-1">
-            Upload or revise timetables in place, auto-recognize fetched semester results, and compare turnaround days across every semester.
-          </p>
+      {/* Unified Examinations Hub Header */}
+      <header className="flex flex-col gap-3 pb-3 border-b border-light-outline-variant">
+        <div className="flex flex-col lg:flex-row lg:items-center lg:justify-between gap-3">
+          <div>
+            <h1 className="font-headline text-headline-lg text-light-primary text-balance">
+              Examinations
+            </h1>
+            <p className="font-body text-body-md text-light-on-surface-variant text-pretty mt-0.5">
+              Notifications, Regular &amp; Arrear candidate lists, fee counter receipts, acknowledgements, and timetables.
+            </p>
+          </div>
+          <div className="flex flex-wrap items-center gap-2">
+            <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-xs bg-light-surface-container-low border border-light-outline-variant font-label text-label-md text-light-primary tabular-nums">
+              <span className="material-symbols-outlined text-[15px]" aria-hidden="true">
+                sync
+              </span>
+              <span>Last synced: {formattedLastSynced}</span>
+            </span>
+          </div>
         </div>
-        <div className="flex flex-wrap items-center gap-2">
-          <div className="inline-flex rounded-lg border border-[#d6dce6] bg-white p-0.5">
-            <button
-              type="button"
-              onClick={() => setActiveTab('tracker')}
-              className={`px-3 py-1.5 text-xs font-semibold rounded-md transition-colors cursor-pointer ${
-                activeTab === 'tracker'
-                  ? 'bg-[#00446a] text-white'
-                  : 'text-[#576071] hover:text-[#14171c]'
-              }`}
-            >
-              Exam Tracker ({examSchedules.length})
-            </button>
-            <button
-              type="button"
-              onClick={() => setActiveTab('turnaround')}
-              className={`px-3 py-1.5 text-xs font-semibold rounded-md transition-colors cursor-pointer ${
-                activeTab === 'turnaround'
-                  ? 'bg-[#00446a] text-white'
-                  : 'text-[#576071] hover:text-[#14171c]'
-              }`}
-            >
-              Semester Turnaround
-            </button>
-            {canManage && (
+
+        {/* Live Summary Strip */}
+        <div className="grid grid-cols-2 sm:grid-cols-4 gap-3">
+          <div className="p-3 rounded-sm bg-light-surface-container-lowest border border-light-outline-variant">
+            <div className="font-label text-label-sm text-light-on-surface-variant uppercase">
+              Notifications
+            </div>
+            <div className="font-title text-title-lg text-light-primary tabular-nums mt-0.5">
+              {examNotifications.length}
+            </div>
+            <div className="font-body text-body-sm text-light-on-surface-variant">
+              {examNotifications.filter((n) => n.status === 'open').length} open ·{' '}
+              {examNotifications.filter((n) => n.status === 'draft').length} draft
+            </div>
+          </div>
+
+          <div className="p-3 rounded-sm bg-light-surface-container-lowest border border-light-outline-variant">
+            <div className="font-label text-label-sm text-light-on-surface-variant uppercase">
+              Fee Receipts Synced
+            </div>
+            <div className="font-title text-title-lg text-light-primary tabular-nums mt-0.5">
+              {examFees.length}
+            </div>
+            <div className="font-body text-body-sm text-light-on-surface-variant tabular-nums">
+              {feeSummaryMetrics.paidStudentsCount} students paid
+            </div>
+          </div>
+
+          <div className="p-3 rounded-sm bg-light-surface-container-lowest border border-light-outline-variant">
+            <div className="font-label text-label-sm text-light-on-surface-variant uppercase">
+              Amount Collected
+            </div>
+            <div className="font-title text-title-lg text-light-primary tabular-nums mt-0.5">
+              ₹{feeSummaryMetrics.totalCollected.toLocaleString('en-IN')}
+            </div>
+            <div className="font-body text-body-sm text-light-on-surface-variant tabular-nums">
+              {feeSummaryMetrics.unmatchedReceipts} unmatched receipt(s)
+            </div>
+          </div>
+
+          <div className="p-3 rounded-sm bg-light-surface-container-lowest border border-light-outline-variant">
+            <div className="font-label text-label-sm text-light-on-surface-variant uppercase">
+              Timetable Schedules
+            </div>
+            <div className="font-title text-title-lg text-light-primary tabular-nums mt-0.5">
+              {examSchedules.length}
+            </div>
+            <div className="font-body text-body-sm text-light-on-surface-variant">
+              {kpis.declaredCount} results declared · {kpis.awaitingCount} awaiting
+            </div>
+          </div>
+        </div>
+
+        {/* Sub-view Switcher */}
+        <nav aria-label="Examinations sub-views" className="flex flex-wrap items-center gap-1.5">
+          {sectionTabs.map((tab) => {
+            const active = hubSection === tab.id;
+            return (
               <button
+                key={tab.id}
                 type="button"
-                onClick={() => setActiveTab('upload')}
-                className={`px-3 py-1.5 text-xs font-semibold rounded-md transition-colors cursor-pointer ${
-                  activeTab === 'upload'
-                    ? 'bg-[#00446a] text-white'
-                    : 'text-[#576071] hover:text-[#14171c]'
+                onClick={() => navigate('exams', { examSection: tab.id })}
+                className={`inline-flex items-center gap-1.5 px-3.5 py-2 rounded-sm font-label text-label-md border cursor-pointer transition-colors ${
+                  active
+                    ? 'bg-light-primary text-light-on-primary border-light-primary'
+                    : 'bg-light-surface-container-lowest text-light-on-surface border-light-outline-variant hover:bg-light-surface-container-low'
                 }`}
               >
-                Upload / Revise
+                <span className="material-symbols-outlined text-[17px]" aria-hidden="true">
+                  {tab.icon}
+                </span>
+                <span>{tab.label}</span>
+                {typeof tab.badge === 'number' && tab.badge > 0 && (
+                  <span
+                    className={`px-1.5 py-0.5 rounded-xs text-label-sm tabular-nums ${
+                      active
+                        ? 'bg-light-tertiary-container text-light-on-tertiary-container'
+                        : 'bg-light-surface-container-low text-light-primary'
+                    }`}
+                  >
+                    {tab.badge}
+                  </span>
+                )}
               </button>
+            );
+          })}
+        </nav>
+      </header>
+
+      {hubSection === 'notifications' && (
+        <ExamNotificationsPanel
+          selectedNotificationId={selectedNotificationId}
+          onSelectNotification={handleSelectNotification}
+          onOpenCandidates={(notifId) => {
+            navigate('exams', {
+              examSection: 'candidates',
+              query: { notif: notifId },
+            });
+          }}
+        />
+      )}
+
+      {hubSection === 'candidates' && (
+        <ExamCandidatesPanel
+          selectedNotificationId={selectedNotificationId}
+          onSelectNotification={handleSelectNotification}
+          onNavigateToNotifications={() =>
+            navigate('exams', { examSection: 'notifications' })
+          }
+        />
+      )}
+
+      {hubSection === 'fee-ledger' && <ExamFeesView embedded />}
+
+      {hubSection === 'acknowledgements' && (
+        <div className="flex flex-col gap-4">
+          <div className="p-4 rounded-sm bg-light-surface-container-lowest border border-light-outline-variant flex flex-col gap-3">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="flex flex-wrap items-center gap-2">
+                <label className="font-label text-label-md text-light-on-surface-variant">
+                  Notification:
+                </label>
+                <select
+                  value={selectedNotificationId}
+                  onChange={(e) => handleSelectNotification(e.target.value)}
+                  className="min-w-[260px] px-3 py-1.5 rounded-sm border border-light-outline-variant bg-white font-body text-body-md"
+                >
+                  {examNotifications.length === 0 ? (
+                    <option value="">No notifications</option>
+                  ) : (
+                    examNotifications.map((n) => (
+                      <option key={n.id} value={n.id}>
+                        [{n.status.toUpperCase()}] {n.title}
+                      </option>
+                    ))
+                  )}
+                </select>
+                <button
+                  type="button"
+                  disabled={loadingAcks || !selectedNotificationId}
+                  onClick={() => void loadAcknowledgementsForSelected()}
+                  className="px-3 py-1.5 rounded-sm border border-light-outline-variant bg-light-surface-container-low font-label text-label-sm text-light-primary cursor-pointer disabled:opacity-50"
+                >
+                  {loadingAcks ? 'Refreshing...' : 'Refresh'}
+                </button>
+                {canManage && selectedNotificationId && (
+                  <button
+                    type="button"
+                    disabled={loadingAcks}
+                    onClick={async () => {
+                      setLoadingAcks(true);
+                      try {
+                        const resp = await reconcileNotificationPayments(selectedNotificationId);
+                        setAckPayload(resp);
+                      } finally {
+                        setLoadingAcks(false);
+                      }
+                    }}
+                    className="px-3 py-1.5 rounded-sm bg-light-tertiary-container text-light-on-tertiary-container font-label text-label-sm cursor-pointer disabled:opacity-50"
+                  >
+                    Reconcile Fee Receipts
+                  </button>
+                )}
+              </div>
+
+              <div className="flex flex-wrap items-center gap-2">
+                <select
+                  value={ackStatusFilter}
+                  onChange={(e) =>
+                    commitAckQuery({
+                      status:
+                        e.target.value !== 'ALL' ? e.target.value : undefined,
+                    })
+                  }
+                  className="px-2.5 py-1.5 rounded-sm border border-light-outline-variant bg-white font-body text-body-sm"
+                >
+                  <option value="ALL">All Acknowledgements</option>
+                  <option value="Issued">Issued Only</option>
+                  <option value="Partial">Partial Acknowledgements</option>
+                  <option value="Voided">Voided Only</option>
+                </select>
+                <input
+                  type="search"
+                  value={ackSearchInput}
+                  onChange={(e) => {
+                    const nextVal = e.target.value;
+                    setAckSearchInput(nextVal);
+                    commitAckQuery({ q: nextVal.trim() || undefined });
+                  }}
+                  placeholder="Search ack no, roll no, name..."
+                  className="px-3 py-1.5 rounded-sm border border-light-outline-variant bg-white font-body text-body-sm w-56"
+                />
+                {(ackStatusFilter !== 'ALL' || Boolean(ackSearch)) && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setAckSearchInput('');
+                      resetRouteFilters(
+                        'exams/acknowledgements',
+                        selectedNotificationId
+                          ? { notif: selectedNotificationId }
+                          : undefined,
+                      );
+                    }}
+                    className="px-2.5 py-1.5 rounded-sm border border-light-outline-variant bg-light-surface-container-low text-light-primary hover:bg-light-surface-container font-label text-label-sm cursor-pointer"
+                  >
+                    Reset filters
+                  </button>
+                )}
+              </div>
+            </div>
+
+            {ackPayload && (
+              <div className="flex flex-wrap items-center gap-2 pt-2 border-t border-light-outline-variant font-label text-label-sm tabular-nums">
+                <span className="px-2.5 py-1 rounded-xs bg-emerald-50 text-emerald-900 border border-emerald-300">
+                  Issued:{' '}
+                  {(ackPayload.acknowledgements || []).filter((a) => a.status === 'Issued').length}
+                </span>
+                <span className="px-2.5 py-1 rounded-xs bg-amber-50 text-amber-900 border border-amber-300">
+                  Partial:{' '}
+                  {
+                    (ackPayload.acknowledgements || []).filter(
+                      (a) => a.status === 'Issued' && a.isPartial,
+                    ).length
+                  }
+                </span>
+                <span className="px-2.5 py-1 rounded-xs bg-red-50 text-red-900 border border-red-300">
+                  Voided:{' '}
+                  {(ackPayload.acknowledgements || []).filter((a) => a.status === 'Voided').length}
+                </span>
+                {readyToIssueCandidates.length > 0 && (
+                  <span className="px-2.5 py-1 rounded-xs bg-light-primary text-light-on-primary">
+                    Ready to Issue (Paid): {readyToIssueCandidates.length}
+                  </span>
+                )}
+              </div>
             )}
           </div>
-          {canManage && (
-            <button
-              type="button"
-              onClick={() => setShowManualForm((v) => !v)}
-              className="px-3.5 py-2 rounded-lg border border-[#d6dce6] bg-white text-xs font-semibold text-[#14171c] hover:bg-[#f4f6f9] flex items-center gap-1.5 cursor-pointer"
-            >
-              <span className="material-symbols-outlined text-[17px]">add</span>
-              Manual Entry
-            </button>
+
+          {readyToIssueCandidates.length > 0 && canManage && (
+            <div className="p-3.5 rounded-sm bg-emerald-50 border border-emerald-300 flex flex-col gap-2">
+              <div className="font-label text-label-md text-emerald-950">
+                Students Fully Paid &amp; Ready for Combined Acknowledgement ({readyToIssueCandidates.length})
+              </div>
+              <div className="flex flex-wrap gap-2">
+                {readyToIssueCandidates.slice(0, 10).map((cand) => (
+                  <button
+                    key={cand.studentId}
+                    type="button"
+                    onClick={async () => {
+                      const resp = await issueExamAcknowledgement(selectedNotificationId, {
+                        studentId: cand.studentId,
+                      });
+                      setAckPayload(resp);
+                      if (resp.acknowledgement) {
+                        commitAckQuery(
+                          { ackId: resp.acknowledgement.id },
+                          { push: true, highlightId: resp.acknowledgement.id },
+                        );
+                      }
+                    }}
+                    className="px-2.5 py-1 rounded-xs bg-emerald-700 text-white font-label text-label-sm cursor-pointer"
+                  >
+                    Issue Ack: {cand.regNo} · {cand.fullName} (₹
+                    {cand.feePaid.toLocaleString('en-IN')})
+                  </button>
+                ))}
+                {readyToIssueCandidates.length > 10 && (
+                  <button
+                    type="button"
+                    onClick={() =>
+                      navigate('exams', {
+                        examSection: 'candidates',
+                        query: selectedNotificationId
+                          ? { notif: selectedNotificationId }
+                          : undefined,
+                      })
+                    }
+                    className="px-2.5 py-1 rounded-xs border border-emerald-700 text-emerald-900 font-label text-label-sm cursor-pointer"
+                  >
+                    View all in Candidates tab →
+                  </button>
+                )}
+              </div>
+            </div>
           )}
+
+          {filteredAcknowledgements.length === 0 ? (
+            <div className="p-8 rounded-sm bg-light-surface-container-lowest border border-light-outline-variant text-center font-body text-body-md text-light-on-surface-variant">
+              {loadingAcks
+                ? 'Loading acknowledgement records...'
+                : 'No acknowledgement receipts found for the selected notification and filter.'}
+            </div>
+          ) : (
+            <div className="rounded-sm bg-light-surface-container-lowest border border-light-outline-variant overflow-x-auto">
+              <table className="w-full text-left border-collapse">
+                <thead className="bg-light-surface-container-low border-b border-light-outline-variant font-label text-label-sm text-light-on-surface-variant uppercase">
+                  <tr>
+                    <th className="px-3 py-2">Ack No</th>
+                    <th className="px-3 py-2">Student</th>
+                    <th className="px-3 py-2">Components &amp; Optionals</th>
+                    <th className="px-3 py-2 text-right">Total Due</th>
+                    <th className="px-3 py-2 text-right">Total Paid</th>
+                    <th className="px-3 py-2">Status</th>
+                    <th className="px-3 py-2 text-right">Actions</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-light-outline-variant font-body text-body-sm">
+                  {filteredAcknowledgements.map((ack) => {
+                    const stu = studentLookupById.get(ack.studentId);
+                    const peerStudentIds = filteredAcknowledgements.map((a) => a.studentId);
+                    return (
+                      <tr
+                        key={ack.id}
+                        data-nav-row-id={ack.id}
+                        className="hover:bg-light-surface-container-low/40"
+                      >
+                        <td className="px-3 py-2.5 font-mono text-label-sm text-light-primary whitespace-nowrap">
+                          <div>{ack.acknowledgementNo}</div>
+                          <div className="text-[11px] text-light-on-surface-variant">
+                            {ack.receiptNos.length > 0 ? ack.receiptNos.join(', ') : '—'}
+                          </div>
+                        </td>
+                        <td className="px-3 py-2.5">
+                          <button
+                            type="button"
+                            onClick={() =>
+                              navigate('student-details', {
+                                studentId: ack.studentId,
+                                rowId: ack.id,
+                                peerStudentIds,
+                              })
+                            }
+                            className="font-label text-label-md text-light-primary hover:underline text-left cursor-pointer"
+                          >
+                            {stu?.fullName || ack.rollNo}
+                          </button>
+                          <div className="font-mono text-label-sm text-light-on-surface-variant">
+                            {ack.rollNo}
+                            {stu?.batch ? ` · ${stu.batch}` : ''}
+                          </div>
+                        </td>
+                        <td className="px-3 py-2.5">
+                          <div className="flex flex-wrap gap-1">
+                            {ack.regularSummary.map((r) => (
+                              <span
+                                key={`r-${r.semester}`}
+                                className="px-1.5 py-0.5 rounded-xs bg-light-primary text-light-on-primary font-label text-[11px]"
+                              >
+                                Reg S{r.semester} ({r.papers.length}p)
+                              </span>
+                            ))}
+                            {ack.supplementarySummary.map((s) => (
+                              <span
+                                key={`s-${s.semester}`}
+                                className="px-1.5 py-0.5 rounded-xs bg-light-tertiary-container text-light-on-tertiary-container font-label text-[11px]"
+                              >
+                                Supp S{s.semester} ({s.papers.length}p)
+                              </span>
+                            ))}
+                            {ack.optionalSummary.map((o) => (
+                              <span
+                                key={`o-${o.semester}-${o.paperCode}`}
+                                className="px-1.5 py-0.5 rounded-xs bg-light-surface-container-low border border-light-outline-variant font-label text-[11px]"
+                              >
+                                Opt: {o.paperCode}
+                              </span>
+                            ))}
+                          </div>
+                        </td>
+                        <td className="px-3 py-2.5 text-right tabular-nums">
+                          ₹{ack.totalFeeDue.toLocaleString('en-IN')}
+                        </td>
+                        <td className="px-3 py-2.5 text-right tabular-nums font-label">
+                          ₹{ack.totalFeePaid.toLocaleString('en-IN')}
+                        </td>
+                        <td className="px-3 py-2.5 whitespace-nowrap">
+                          <span
+                            className={`px-2 py-0.5 rounded-xs border font-label text-label-sm ${
+                              ack.status === 'Voided'
+                                ? 'bg-red-50 text-red-800 border-red-300'
+                                : ack.isPartial
+                                  ? 'bg-amber-50 text-amber-900 border-amber-300'
+                                  : 'bg-emerald-50 text-emerald-800 border-emerald-300'
+                            }`}
+                          >
+                            {ack.status}
+                            {ack.isPartial ? ' (Partial)' : ''}
+                          </span>
+                        </td>
+                        <td className="px-3 py-2.5 text-right whitespace-nowrap">
+                          <button
+                            type="button"
+                            onClick={() =>
+                              commitAckQuery(
+                                { ackId: ack.id },
+                                { push: true, highlightId: ack.id },
+                              )
+                            }
+                            className="px-2.5 py-1 rounded-xs bg-light-primary text-light-on-primary font-label text-label-sm cursor-pointer"
+                          >
+                            View / Print
+                          </button>
+                        </td>
+                      </tr>
+                    );
+                  })}
+                </tbody>
+              </table>
+            </div>
+          )}
+
+          <ExamAcknowledgementModal
+            acknowledgement={selectedAckModal}
+            notification={
+              examNotifications.find((n) => n.id === selectedNotificationId) || null
+            }
+            studentMeta={
+              selectedAckModal ? studentLookupById.get(selectedAckModal.studentId) || null : null
+            }
+            canVoid={canEdit}
+            onClose={() => goBack('exams/acknowledgements')}
+            onVoid={async (ackId, opts) => {
+              if (!selectedNotificationId) return;
+              const resp = await voidExamAcknowledgement(selectedNotificationId, ackId, opts);
+              setAckPayload(resp);
+              const nextAck = resp.reissued || resp.voided;
+              if (nextAck) {
+                commitAckQuery({ ackId: nextAck.id });
+              }
+            }}
+          />
         </div>
-      </div>
+      )}
+
+      {hubSection === 'reports' && (
+        <div className="p-6 rounded-sm bg-light-surface-container-lowest border border-light-outline-variant flex flex-col gap-2">
+          <div className="flex items-center gap-2 text-light-primary">
+            <span className="material-symbols-outlined text-[22px]" aria-hidden="true">
+              summarize
+            </span>
+            <h2 className="font-title text-title-md">
+              Notification Reports &amp; Unpaid Candidate Exports
+            </h2>
+          </div>
+          <p className="font-body text-body-md text-light-on-surface-variant">
+            Scheduled for Stage C: per-notification Excel workbooks grouped by batch, unpaid candidate reports, and Fee Counter live eligibility API.
+          </p>
+        </div>
+      )}
+
+      {hubSection === 'timetables' && (
+        <>
+          {/* Timetable Sub-Header */}
+          <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-4">
+            <div>
+              <h2 className="text-lg font-bold text-[#14171c] tracking-tight">
+                Timetable Schedules &amp; Result Turnaround
+              </h2>
+              <p className="text-sm text-[#576071] mt-0.5">
+                Upload or revise timetables in place, auto-recognize fetched semester results, and compare turnaround days across every semester.
+              </p>
+            </div>
+            <div className="flex flex-wrap items-center gap-2">
+              <div className="inline-flex rounded-lg border border-[#d6dce6] bg-white p-0.5">
+                <button
+                  type="button"
+                  onClick={() => setActiveTab('tracker')}
+                  className={`px-3 py-1.5 text-xs font-semibold rounded-md transition-colors cursor-pointer ${
+                    activeTab === 'tracker'
+                      ? 'bg-[#00446a] text-white'
+                      : 'text-[#576071] hover:text-[#14171c]'
+                  }`}
+                >
+                  Exam Tracker ({examSchedules.length})
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setActiveTab('turnaround')}
+                  className={`px-3 py-1.5 text-xs font-semibold rounded-md transition-colors cursor-pointer ${
+                    activeTab === 'turnaround'
+                      ? 'bg-[#00446a] text-white'
+                      : 'text-[#576071] hover:text-[#14171c]'
+                  }`}
+                >
+                  Semester Turnaround
+                </button>
+                {canManage && (
+                  <button
+                    type="button"
+                    onClick={() => setActiveTab('upload')}
+                    className={`px-3 py-1.5 text-xs font-semibold rounded-md transition-colors cursor-pointer ${
+                      activeTab === 'upload'
+                        ? 'bg-[#00446a] text-white'
+                        : 'text-[#576071] hover:text-[#14171c]'
+                    }`}
+                  >
+                    Upload / Revise
+                  </button>
+                )}
+              </div>
+              {canManage && (
+                <button
+                  type="button"
+                  onClick={() => setShowManualForm((v) => !v)}
+                  className="px-3.5 py-2 rounded-lg border border-[#d6dce6] bg-white text-xs font-semibold text-[#14171c] hover:bg-[#f4f6f9] flex items-center gap-1.5 cursor-pointer"
+                >
+                  <span className="material-symbols-outlined text-[17px]">add</span>
+                  Manual Entry
+                </button>
+              )}
+            </div>
+          </div>
 
       {/* KPI Strip */}
       <div className="grid grid-cols-2 lg:grid-cols-4 gap-4">
@@ -1550,14 +2336,16 @@ export const ExamsView: React.FC = () => {
                 value={courseFilter}
                 onChange={(e) => {
                   const next = e.target.value;
-                  setCourseFilter(next);
-                  if (
+                  const nextBatch =
                     next !== 'ALL' &&
                     batchFilter !== 'ALL' &&
                     !isBatchValidForCourse(batchFilter, next)
-                  ) {
-                    setBatchFilter('ALL');
-                  }
+                      ? 'ALL'
+                      : batchFilter;
+                  commitTimetableQuery({
+                    course: next !== 'ALL' ? next : undefined,
+                    batch: nextBatch !== 'ALL' ? nextBatch : undefined,
+                  });
                 }}
                 className="px-3 py-1.5 text-xs rounded-lg border border-[#d6dce6] bg-white"
               >
@@ -1568,7 +2356,11 @@ export const ExamsView: React.FC = () => {
 
               <select
                 value={batchFilter}
-                onChange={(e) => setBatchFilter(e.target.value)}
+                onChange={(e) =>
+                  commitTimetableQuery({
+                    batch: e.target.value !== 'ALL' ? e.target.value : undefined,
+                  })
+                }
                 className="px-3 py-1.5 text-xs rounded-lg border border-[#d6dce6] bg-white"
               >
                 <option value="ALL">All Batches</option>
@@ -1582,9 +2374,9 @@ export const ExamsView: React.FC = () => {
               <select
                 value={turnaroundSort}
                 onChange={(e) =>
-                  setTurnaroundSort(
-                    e.target.value as 'semester' | 'slowest' | 'fastest' | 'recent',
-                  )
+                  commitTimetableQuery({
+                    tsort: e.target.value !== 'semester' ? e.target.value : undefined,
+                  })
                 }
                 className="px-3 py-1.5 text-xs rounded-lg border border-[#d6dce6] bg-white"
               >
@@ -1593,6 +2385,20 @@ export const ExamsView: React.FC = () => {
                 <option value="fastest">Fastest Turnaround First</option>
                 <option value="recent">Most Recent Exams First</option>
               </select>
+
+              {(courseFilter !== 'ALL' ||
+                batchFilter !== 'ALL' ||
+                turnaroundSort !== 'semester') && (
+                <button
+                  type="button"
+                  onClick={() =>
+                    resetRouteFilters('exams/timetables', { tab: 'turnaround' })
+                  }
+                  className="px-2.5 py-1.5 text-xs font-semibold rounded-lg border border-[#d6dce6] text-[#00446a] hover:bg-[#f4f6f9] cursor-pointer"
+                >
+                  Reset filters
+                </button>
+              )}
             </div>
           </div>
 
@@ -1779,14 +2585,16 @@ export const ExamsView: React.FC = () => {
                 value={courseFilter}
                 onChange={(e) => {
                   const next = e.target.value;
-                  setCourseFilter(next);
-                  if (
+                  const nextBatch =
                     next !== 'ALL' &&
                     batchFilter !== 'ALL' &&
                     !isBatchValidForCourse(batchFilter, next)
-                  ) {
-                    setBatchFilter('ALL');
-                  }
+                      ? 'ALL'
+                      : batchFilter;
+                  commitTimetableQuery({
+                    course: next !== 'ALL' ? next : undefined,
+                    batch: nextBatch !== 'ALL' ? nextBatch : undefined,
+                  });
                 }}
                 className="px-3 py-1.5 text-xs rounded-lg border border-[#d6dce6] bg-white"
               >
@@ -1797,7 +2605,11 @@ export const ExamsView: React.FC = () => {
 
               <select
                 value={batchFilter}
-                onChange={(e) => setBatchFilter(e.target.value)}
+                onChange={(e) =>
+                  commitTimetableQuery({
+                    batch: e.target.value !== 'ALL' ? e.target.value : undefined,
+                  })
+                }
                 className="px-3 py-1.5 text-xs rounded-lg border border-[#d6dce6] bg-white"
               >
                 <option value="ALL">All Batches</option>
@@ -1810,7 +2622,11 @@ export const ExamsView: React.FC = () => {
 
               <select
                 value={statusFilter}
-                onChange={(e) => setStatusFilter(e.target.value)}
+                onChange={(e) =>
+                  commitTimetableQuery({
+                    status: e.target.value !== 'ALL' ? e.target.value : undefined,
+                  })
+                }
                 className="px-3 py-1.5 text-xs rounded-lg border border-[#d6dce6] bg-white"
               >
                 <option value="ALL">All Statuses</option>
@@ -1818,6 +2634,16 @@ export const ExamsView: React.FC = () => {
                 <option value="Completed">Awaiting Results</option>
                 <option value="Results Declared">Results Declared</option>
               </select>
+
+              {(courseFilter !== 'ALL' || batchFilter !== 'ALL' || statusFilter !== 'ALL') && (
+                <button
+                  type="button"
+                  onClick={() => resetRouteFilters('exams/timetables')}
+                  className="px-2.5 py-1.5 text-xs font-semibold rounded-lg border border-[#d6dce6] text-[#00446a] hover:bg-[#f4f6f9] cursor-pointer"
+                >
+                  Reset filters
+                </button>
+              )}
             </div>
           </div>
 
@@ -1877,7 +2703,7 @@ export const ExamsView: React.FC = () => {
 
                     return (
                       <React.Fragment key={exam.id}>
-                        <tr className="hover:bg-[#f9fbfd]">
+                        <tr data-nav-row-id={exam.id} className="hover:bg-[#f9fbfd]">
                           <td className="py-3 px-4">
                             <p className="font-semibold text-[#14171c]">{exam.course}</p>
                             <p className="text-[11px] text-[#576071] tabular-nums">
@@ -2013,7 +2839,9 @@ export const ExamsView: React.FC = () => {
                                 <button
                                   type="button"
                                   onClick={() =>
-                                    setExpandedExamId(isExpanded ? null : exam.id)
+                                    commitTimetableQuery({
+                                      expId: isExpanded ? undefined : exam.id,
+                                    })
                                   }
                                   className="text-[#00446a] hover:underline font-semibold cursor-pointer"
                                 >
@@ -2149,6 +2977,8 @@ export const ExamsView: React.FC = () => {
             </div>
           )}
         </div>
+      )}
+        </>
       )}
 
       {/* Original Timetable Document Viewer Modal */}
