@@ -415,6 +415,44 @@ export interface ParsedTimetableResponse {
 
 export type ExamFeeHead = 'Exam Fee' | 'UG Exam Fee' | 'UG Supply Fee';
 export type ExamFeeType = 'Regular' | 'Supplementary';
+export type ExamFeeCaptureMode = 'live' | 'resync';
+export type ExamFeeTimingClassification = 'Live' | 'Backfilled' | 'Historical' | 'Ignored';
+export type ExamFeeClassification =
+  | 'Live'
+  | 'Backfilled'
+  | 'Historical'
+  | 'Allocated'
+  | 'Unallocated'
+  | 'Ignored';
+
+export interface ExamFeeAllocationSummary {
+  id: string;
+  examFeeId: string;
+  registrationId: string;
+  notificationId: string;
+  notificationTitle?: string;
+  studentId: string;
+  kind: 'Regular' | 'Supplementary';
+  semester: number;
+  allocatedAmount: number;
+  matchMode: 'auto' | 'manual';
+  allocatedBy: string;
+  notes: string;
+  status: 'active' | 'unlinked';
+  createdAt: string;
+}
+
+export interface CandidateAllocatedReceiptItem {
+  allocationId: string;
+  examFeeId: string;
+  receiptNo: string;
+  receiptDate: string;
+  paymentRef: string;
+  feeHead: ExamFeeHead;
+  amount: number;
+  allocatedAmount: number;
+  matchMode: 'auto' | 'manual';
+}
 
 export interface ExamFeeRecord {
   id: string;
@@ -437,6 +475,17 @@ export interface ExamFeeRecord {
   matchedStudentId: string;
   matched: boolean;
   source: string;
+  capture?: ExamFeeCaptureMode;
+  receivedAt?: string;
+  classification?: ExamFeeClassification;
+  timingClassification?: ExamFeeTimingClassification;
+  classificationReason?: string;
+  historicalOverride?: boolean;
+  cleanupBatchId?: string;
+  allocatedAmount?: number;
+  unallocatedAmount?: number;
+  isOverpaid?: boolean;
+  allocations?: ExamFeeAllocationSummary[];
   syncedAt: string;
   createdAt: string;
   updatedAt: string;
@@ -707,10 +756,16 @@ export interface ExamNotificationRecord {
   optionalPapersByTarget?: Record<string, string>;
   maxArrearYears: number;
   maxArrearAttempts: number;
+  applyFrom?: string;
   startDate: string;
   lastDateNoFine: string;
   lastDateWithFine: string;
   examStartDate: string;
+  paymentWindow?: {
+    applyFrom: string;
+    endDate: string;
+    isConfigured: boolean;
+  };
   status: ExamNotificationStatus;
   batchesAdvancedAt: string;
   sourceFileName: string;
@@ -876,6 +931,7 @@ export interface CandidateRegularComponent {
   registrationStatus: ExamRegistrationStatus;
   transactionIds: string[];
   receiptNos: string[];
+  allocatedReceipts?: CandidateAllocatedReceiptItem[];
   isLastChance?: boolean;
   lastChanceNote?: string;
   semesterOverridden: boolean;
@@ -895,6 +951,7 @@ export interface CandidateSupplementarySemesterComponent {
   registrationStatus: ExamRegistrationStatus;
   transactionIds: string[];
   receiptNos: string[];
+  allocatedReceipts?: CandidateAllocatedReceiptItem[];
   needsVerification: boolean;
 }
 
@@ -1006,6 +1063,8 @@ export interface EligibilityApiResponse {
     reference: string;
     title: string;
     sessionLabel: string;
+    applyFrom?: string;
+    status?: ExamNotificationStatus;
     lastDateNoFine: string;
     lastDateWithFine: string;
     examStartDate: string;

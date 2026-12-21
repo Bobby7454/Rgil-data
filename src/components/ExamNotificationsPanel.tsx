@@ -143,6 +143,7 @@ export const ExamNotificationsPanel: React.FC<ExamNotificationsPanelProps> = ({
   const [maxArrearAttempts, setMaxArrearAttempts] = useState(0);
 
   // CRITICAL DATES RULE: Dates are NEVER auto-filled from PDF — users confirm manually!
+  const [applyFrom, setApplyFrom] = useState('');
   const [startDate, setStartDate] = useState('');
   const [lastDateNoFine, setLastDateNoFine] = useState('');
   const [lastDateWithFine, setLastDateWithFine] = useState('');
@@ -341,6 +342,7 @@ export const ExamNotificationsPanel: React.FC<ExamNotificationsPanelProps> = ({
     setExtraBballbSems([]);
     setMaxArrearYears(0);
     setMaxArrearAttempts(0);
+    setApplyFrom('');
     setStartDate('');
     setLastDateNoFine('');
     setLastDateWithFine('');
@@ -383,6 +385,7 @@ export const ExamNotificationsPanel: React.FC<ExamNotificationsPanelProps> = ({
     setExtraBballbSems(n.extraSupplementaryByProgramme.BBALLB || []);
     setMaxArrearYears(n.maxArrearYears);
     setMaxArrearAttempts(n.maxArrearAttempts);
+    setApplyFrom(n.applyFrom || '');
     setStartDate(n.startDate);
     setLastDateNoFine(n.lastDateNoFine);
     setLastDateWithFine(n.lastDateWithFine);
@@ -663,6 +666,7 @@ export const ExamNotificationsPanel: React.FC<ExamNotificationsPanelProps> = ({
           confirmOptionalPapers: true,
           maxArrearYears,
           maxArrearAttempts,
+          applyFrom,
           startDate,
           lastDateNoFine,
           lastDateWithFine,
@@ -688,6 +692,7 @@ export const ExamNotificationsPanel: React.FC<ExamNotificationsPanelProps> = ({
           confirmOptionalPapers: true,
           maxArrearYears,
           maxArrearAttempts,
+          applyFrom,
           startDate,
           lastDateNoFine,
           lastDateWithFine,
@@ -1350,6 +1355,18 @@ export const ExamNotificationsPanel: React.FC<ExamNotificationsPanelProps> = ({
                     )}
 
                     <div className="flex flex-wrap gap-x-5 gap-y-1 font-body text-body-sm text-light-on-surface-variant tabular-nums">
+                      <span
+                        className={
+                          n.paymentWindow?.isConfigured
+                            ? 'text-emerald-800 font-medium'
+                            : 'text-amber-800 font-medium'
+                        }
+                      >
+                        Payment Window:{' '}
+                        {n.paymentWindow?.isConfigured
+                          ? `${n.paymentWindow.applyFrom} → ${n.paymentWindow.endDate}`
+                          : 'Not configured (set Apply From)'}
+                      </span>
                       <span>Start: {n.startDate || '—'}</span>
                       <span>No Fine Until: {n.lastDateNoFine || '—'}</span>
                       <span>With Fine Until: {n.lastDateWithFine || '—'}</span>
@@ -1799,7 +1816,21 @@ export const ExamNotificationsPanel: React.FC<ExamNotificationsPanelProps> = ({
                       </div>
                     )}
 
-                  <div className="grid grid-cols-2 md:grid-cols-4 gap-3">
+                  <div className="grid grid-cols-2 md:grid-cols-5 gap-3">
+                    <label className="flex flex-col gap-1">
+                      <span className="font-label text-label-sm text-light-on-surface-variant">
+                        Apply From (Payment Window)
+                      </span>
+                      <input
+                        type="date"
+                        value={applyFrom}
+                        onChange={(e) => setApplyFrom(e.target.value)}
+                        className="px-2.5 py-1.5 rounded-sm border border-light-outline-variant bg-white font-body text-body-sm"
+                      />
+                      <span className="text-[11px] font-body text-light-on-surface-variant">
+                        Receipts earlier than this stay Historical
+                      </span>
+                    </label>
                     <label className="flex flex-col gap-1">
                       <span className="font-label text-label-sm text-light-on-surface-variant">
                         Start Date

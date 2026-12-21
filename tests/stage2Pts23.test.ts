@@ -373,6 +373,9 @@ test('Scenario 1 & 2: Dual candidate cross-references and per-semester Supplemen
         optionalPapersByTarget: { 'LLB:5': 'LLB-S5-05A' },
         confirmOptionalPapers: true,
         status: 'open',
+        applyFrom: '2026-10-01',
+        lastDateNoFine: '2026-10-25',
+        lastDateWithFine: '2026-10-31',
         feeSchedule: {
           regularFeePerSemester: 1000,
           supplementaryTier1Fee: 500,

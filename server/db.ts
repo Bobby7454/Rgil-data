@@ -928,6 +928,165 @@ db.exec(`
       PRAGMA foreign_keys = ON;
     `);
   }
+
+  // Stage 1 Payment Accounting idempotent migration (with automatic pre-migration DB backup)
+  const feeTableCols = db
+    .prepare('PRAGMA table_info(exam_fees)')
+    .all() as unknown as Array<{ name: string }>;
+  const examFeeColNames = new Set(feeTableCols.map((c) => c.name));
+  const hasAllocationsTable = Boolean(
+    db
+      .prepare("SELECT name FROM sqlite_master WHERE type='table' AND name='exam_fee_allocations'")
+      .get(),
+  );
+
+  if (
+    DB_EXISTED_BEFORE_OPEN &&
+    (!hasAllocationsTable || !examFeeColNames.has('classification') || !notifColNames.has('apply_from'))
+  ) {
+    try {
+      const backupDir = path.join(path.dirname(DB_FILE), 'backups');
+      fs.mkdirSync(backupDir, { recursive: true });
+      const stamp = new Date().toISOString().replace(/[:.]/g, '-');
+      const backupPath = path
+        .join(backupDir, `rgil-pre-payment-accounting-${stamp}.sqlite`)
+        .replace(/'/g, "''");
+      db.exec(`VACUUM INTO '${backupPath}'`);
+    } catch (err) {
+      console.warn('Pre-payment-accounting DB backup skipped:', err instanceof Error ? err.message : err);
+    }
+  }
+
+  if (!notifColNames.has('apply_from')) {
+    db.exec("ALTER TABLE exam_notifications ADD COLUMN apply_from TEXT NOT NULL DEFAULT ''");
+  }
+
+  if (!examFeeColNames.has('capture')) {
+    db.exec("ALTER TABLE exam_fees ADD COLUMN capture TEXT NOT NULL DEFAULT 'live'");
+  }
+  if (!examFeeColNames.has('received_at')) {
+    db.exec("ALTER TABLE exam_fees ADD COLUMN received_at TEXT NOT NULL DEFAULT ''");
+  }
+  if (!examFeeColNames.has('timing_classification')) {
+    db.exec("ALTER TABLE exam_fees ADD COLUMN timing_classification TEXT NOT NULL DEFAULT 'Historical'");
+  }
+  if (!examFeeColNames.has('classification')) {
+    db.exec("ALTER TABLE exam_fees ADD COLUMN classification TEXT NOT NULL DEFAULT 'Unallocated'");
+  }
+  if (!examFeeColNames.has('classification_reason')) {
+    db.exec("ALTER TABLE exam_fees ADD COLUMN classification_reason TEXT NOT NULL DEFAULT ''");
+  }
+  if (!examFeeColNames.has('historical_override')) {
+    db.exec('ALTER TABLE exam_fees ADD COLUMN historical_override INTEGER NOT NULL DEFAULT 0');
+  }
+  if (!examFeeColNames.has('cleanup_batch_id')) {
+    db.exec("ALTER TABLE exam_fees ADD COLUMN cleanup_batch_id TEXT NOT NULL DEFAULT ''");
+  }
+
+  db.exec(`
+    UPDATE exam_fees
+    SET received_at = CASE
+      WHEN synced_at != '' THEN synced_at
+      ELSE created_at
+    END
+    WHERE received_at = ''
+  `);
+
+  db.exec(`
+    CREATE TABLE IF NOT EXISTS exam_fee_allocations (
+      id TEXT PRIMARY KEY,
+      exam_fee_id TEXT NOT NULL,
+      registration_id TEXT NOT NULL,
+      notification_id TEXT NOT NULL,
+      student_id TEXT NOT NULL,
+      kind TEXT NOT NULL CHECK(kind IN ('Regular', 'Supplementary')),
+      semester INTEGER NOT NULL DEFAULT 0,
+      allocated_amount REAL NOT NULL DEFAULT 0,
+      match_mode TEXT NOT NULL DEFAULT 'auto' CHECK(match_mode IN ('auto', 'manual')),
+      allocated_by TEXT NOT NULL DEFAULT 'system',
+      notes TEXT NOT NULL DEFAULT '',
+      status TEXT NOT NULL DEFAULT 'active' CHECK(status IN ('active', 'unlinked')),
+      unlink_reason TEXT NOT NULL DEFAULT '',
+      unlinked_by TEXT NOT NULL DEFAULT '',
+      unlinked_at TEXT NOT NULL DEFAULT '',
+      cleanup_batch_id TEXT NOT NULL DEFAULT '',
+      created_at TEXT NOT NULL,
+      updated_at TEXT NOT NULL,
+      FOREIGN KEY (exam_fee_id) REFERENCES exam_fees(id) ON DELETE CASCADE,
+      FOREIGN KEY (registration_id) REFERENCES exam_registrations(id) ON DELETE CASCADE,
+      FOREIGN KEY (notification_id) REFERENCES exam_notifications(id) ON DELETE CASCADE
+    );
+
+    CREATE INDEX IF NOT EXISTS idx_exam_fee_alloc_fee ON exam_fee_allocations(exam_fee_id, status);
+    CREATE INDEX IF NOT EXISTS idx_exam_fee_alloc_reg ON exam_fee_allocations(registration_id, status);
+    CREATE INDEX IF NOT EXISTS idx_exam_fee_alloc_notif_stu ON exam_fee_allocations(notification_id, student_id, status);
+    CREATE UNIQUE INDEX IF NOT EXISTS idx_exam_fee_alloc_active_uniq
+      ON exam_fee_allocations(exam_fee_id, registration_id)
+      WHERE status = 'active';
+
+    CREATE TABLE IF NOT EXISTS legacy_cleanup_batches (
+      id TEXT PRIMARY KEY,
+      mode TEXT NOT NULL DEFAULT 'dry_run',
+      summary_json TEXT NOT NULL DEFAULT '{}',
+      affected_allocation_ids_json TEXT NOT NULL DEFAULT '[]',
+      affected_fee_ids_json TEXT NOT NULL DEFAULT '[]',
+      reason TEXT NOT NULL DEFAULT '',
+      created_by TEXT NOT NULL DEFAULT '',
+      created_at TEXT NOT NULL,
+      undone_at TEXT NOT NULL DEFAULT '',
+      undone_by TEXT NOT NULL DEFAULT '',
+      undo_reason TEXT NOT NULL DEFAULT ''
+    );
+  `);
+
+  const erpCols = db
+    .prepare('PRAGMA table_info(exam_registration_payments)')
+    .all() as unknown as Array<{ name: string }>;
+  const erpColNames = new Set(erpCols.map((c) => c.name));
+  if (!erpColNames.has('notes')) {
+    db.exec("ALTER TABLE exam_registration_payments ADD COLUMN notes TEXT NOT NULL DEFAULT ''");
+  }
+  if (!erpColNames.has('match_mode')) {
+    db.exec("ALTER TABLE exam_registration_payments ADD COLUMN match_mode TEXT NOT NULL DEFAULT 'auto'");
+  }
+
+  // One-time non-destructive backfill from exam_registration_payments -> exam_fee_allocations
+  // (Rule 9: existing registrations and acknowledgements are never altered silently)
+  const allocCountRow = db
+    .prepare('SELECT COUNT(*) AS cnt FROM exam_fee_allocations')
+    .get() as unknown as { cnt: number };
+  if (Number(allocCountRow?.cnt || 0) === 0) {
+    db.exec(`
+      INSERT OR IGNORE INTO exam_fee_allocations (
+        id, exam_fee_id, registration_id, notification_id, student_id, kind, semester,
+        allocated_amount, match_mode, allocated_by, notes, status,
+        unlink_reason, unlinked_by, unlinked_at, cleanup_batch_id,
+        created_at, updated_at
+      )
+      SELECT
+        'alloc_mig_' || erp.id,
+        erp.exam_fee_id,
+        erp.registration_id,
+        er.notification_id,
+        er.student_id,
+        er.kind,
+        er.semester,
+        erp.allocated_amount,
+        erp.match_mode,
+        erp.matched_by,
+        erp.notes,
+        'active',
+        '',
+        '',
+        '',
+        '',
+        erp.created_at,
+        erp.created_at
+      FROM exam_registration_payments erp
+      INNER JOIN exam_registrations er ON er.id = erp.registration_id
+      INNER JOIN exam_fees ef ON ef.id = erp.exam_fee_id
+    `);
+  }
 }
 
 // Idempotent paper_catalog seed (preserves existing staff configuration such as counts_for_fee)

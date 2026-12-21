@@ -430,6 +430,7 @@ interface RecordsContextValue {
     confirmOptionalPapers?: boolean;
     maxArrearYears?: number;
     maxArrearAttempts?: number;
+    applyFrom?: string;
     startDate?: string;
     lastDateNoFine?: string;
     lastDateWithFine?: string;
@@ -466,6 +467,7 @@ interface RecordsContextValue {
       reason: string;
       maxArrearYears: number;
       maxArrearAttempts: number;
+      applyFrom: string;
       startDate: string;
       lastDateNoFine: string;
       lastDateWithFine: string;
@@ -4073,6 +4075,7 @@ export const RecordsProvider: React.FC<{ children: React.ReactNode }> = ({ child
       confirmOptionalPapers?: boolean;
       maxArrearYears?: number;
       maxArrearAttempts?: number;
+      applyFrom?: string;
       startDate?: string;
       lastDateNoFine?: string;
       lastDateWithFine?: string;
@@ -4129,6 +4132,7 @@ export const RecordsProvider: React.FC<{ children: React.ReactNode }> = ({ child
         reason: string;
         maxArrearYears: number;
         maxArrearAttempts: number;
+        applyFrom: string;
         startDate: string;
         lastDateNoFine: string;
         lastDateWithFine: string;

@@ -13,6 +13,7 @@ import type {
   CandidateComponentAttentionFilter,
   CandidateRegularComponent,
   CandidateStatusFilterOption,
+  CandidateAllocatedReceiptItem,
   CandidateSupplementarySemesterComponent,
   CombinedExamCandidate,
   ComponentPendingBadge,
@@ -21,7 +22,10 @@ import type {
   ExamAcknowledgementRecord,
   ExamCandidateItem,
   ExamCandidatePaperItem,
+  ExamFeeCaptureMode,
+  ExamFeeClassification,
   ExamFeeScheduleRecord,
+  ExamFeeTimingClassification,
   ExamNotificationPreviewResponse,
   ExamNotificationPreviewTarget,
   ExamNotificationRecord,
@@ -1701,10 +1705,140 @@ export function isComponentPaidStatus(status: ExamRegistrationStatus): boolean {
   return status === 'Paid' || status === 'Acknowledged' || status === 'Exempt';
 }
 
+const ISO_DATE_ONLY_REGEX = /^\d{4}-\d{2}-\d{2}$/;
+
+export interface NotificationPaymentWindow {
+  applyFrom: string;
+  endDate: string;
+  isConfigured: boolean;
+}
+
+export function computeNotificationPaymentWindow(
+  notification: Pick<
+    ExamNotificationRecord,
+    'applyFrom' | 'lastDateNoFine' | 'lastDateWithFine' | 'feeSchedule'
+  >,
+): NotificationPaymentWindow {
+  const applyFromRaw = String(notification.applyFrom || '').trim();
+  const applyFrom = ISO_DATE_ONLY_REGEX.test(applyFromRaw) ? applyFromRaw : '';
+
+  const endCandidates: string[] = [];
+  const pushDate = (raw: unknown) => {
+    const s = String(raw || '').trim();
+    if (ISO_DATE_ONLY_REGEX.test(s)) endCandidates.push(s);
+  };
+  pushDate(notification.lastDateNoFine);
+  pushDate(notification.lastDateWithFine);
+  for (const tier of notification.feeSchedule?.lateFeeTiers || []) {
+    pushDate(tier.toDate);
+  }
+  endCandidates.sort();
+  const endDate = endCandidates.length > 0 ? endCandidates[endCandidates.length - 1] : '';
+  const isConfigured = Boolean(applyFrom && endDate && applyFrom <= endDate);
+  return { applyFrom, endDate, isConfigured };
+}
+
+export function isDateInPaymentWindow(
+  receiptDate: string,
+  window: NotificationPaymentWindow,
+): boolean {
+  if (!window.isConfigured) return false;
+  const d = String(receiptDate || '').trim();
+  if (!ISO_DATE_ONLY_REGEX.test(d)) return false;
+  return d >= window.applyFrom && d <= window.endDate;
+}
+
+export function classifyExamFeeReceipt(params: {
+  receiptDate: string;
+  capture?: ExamFeeCaptureMode | string;
+  receivedAt?: string;
+  allocatedAmount: number;
+  totalAmount: number;
+  explicitClassification?: string;
+  openWindows: NotificationPaymentWindow[];
+}): {
+  timingClassification: ExamFeeTimingClassification;
+  classification: ExamFeeClassification;
+  reason: string;
+  inAnyOpenWindow: boolean;
+  isOverpaid: boolean;
+  unallocatedAmount: number;
+} {
+  const totalAmount = Math.max(0, Number((Number(params.totalAmount) || 0).toFixed(2)));
+  const allocatedAmount = Math.max(0, Number((Number(params.allocatedAmount) || 0).toFixed(2)));
+  const unallocatedAmount = Math.max(0, Number((totalAmount - allocatedAmount).toFixed(2)));
+  const isOverpaid = allocatedAmount > 0.009 && unallocatedAmount > 0.009;
+  const explicit = String(params.explicitClassification || '').trim();
+
+  if (explicit === 'Ignored') {
+    return {
+      timingClassification: 'Ignored',
+      classification: 'Ignored',
+      reason: 'Marked Ignored',
+      inAnyOpenWindow: false,
+      isOverpaid: false,
+      unallocatedAmount,
+    };
+  }
+
+  const receiptDate = String(params.receiptDate || '').trim();
+  const inAnyOpenWindow = Boolean(
+    ISO_DATE_ONLY_REGEX.test(receiptDate) &&
+      params.openWindows.some((w) => isDateInPaymentWindow(receiptDate, w)),
+  );
+
+  const capture: ExamFeeCaptureMode =
+    String(params.capture || '').toLowerCase() === 'resync' ? 'resync' : 'live';
+
+  let lagDays = 0;
+  const receivedDatePart = String(params.receivedAt || '').trim().slice(0, 10);
+  if (ISO_DATE_ONLY_REGEX.test(receiptDate) && ISO_DATE_ONLY_REGEX.test(receivedDatePart)) {
+    const recMs = Date.parse(`${receiptDate}T00:00:00Z`);
+    const recvMs = Date.parse(`${receivedDatePart}T00:00:00Z`);
+    if (Number.isFinite(recMs) && Number.isFinite(recvMs)) {
+      lagDays = Math.round((recvMs - recMs) / 86400000);
+    }
+  }
+  const isBackfilledTiming = capture === 'resync' || lagDays > 2;
+
+  const timingClassification: ExamFeeTimingClassification = !inAnyOpenWindow
+    ? 'Historical'
+    : isBackfilledTiming
+      ? 'Backfilled'
+      : 'Live';
+
+  let classification: ExamFeeClassification;
+  let reason: string;
+  if (allocatedAmount > 0.009) {
+    classification = 'Allocated';
+    reason = isOverpaid
+      ? `${timingClassification} receipt: ₹${allocatedAmount.toFixed(2)} allocated, ₹${unallocatedAmount.toFixed(2)} overpaid/unallocated`
+      : `${timingClassification} receipt allocated`;
+  } else if (!inAnyOpenWindow) {
+    classification = 'Historical';
+    reason = ISO_DATE_ONLY_REGEX.test(receiptDate)
+      ? 'Receipt date is outside every open notification payment window'
+      : 'Receipt has no valid date inside any open notification payment window';
+  } else {
+    classification = 'Unallocated';
+    reason = `${timingClassification} receipt inside payment window (not yet allocated)`;
+  }
+
+  return {
+    timingClassification,
+    classification,
+    reason,
+    inAnyOpenWindow,
+    isOverpaid,
+    unallocatedAmount,
+  };
+}
+
 export function assembleCombinedCandidates(params: {
   notification: ExamNotificationRecord;
   regular: ExamCandidateItem[];
   arrears: ExamCandidateItem[];
+  regAllocatedReceiptsByStudentSem?: Map<string, CandidateAllocatedReceiptItem[]>;
   suppRegHydrationByStudentSem?: Map<
     string,
     {
@@ -1713,6 +1847,7 @@ export function assembleCombinedCandidates(params: {
       status: ExamRegistrationStatus;
       transactionIds: string[];
       receiptNos: string[];
+      allocatedReceipts?: CandidateAllocatedReceiptItem[];
     }
   >;
   acknowledgementsByStudent?: Map<string, ExamAcknowledgementRecord>;
@@ -1725,6 +1860,7 @@ export function assembleCombinedCandidates(params: {
     notification,
     regular,
     arrears,
+    regAllocatedReceiptsByStudentSem = new Map(),
     suppRegHydrationByStudentSem = new Map(),
     acknowledgementsByStudent = new Map(),
   } = params;
@@ -1771,8 +1907,9 @@ export function assembleCombinedCandidates(params: {
                 ? 'Partially Paid'
                 : 'Eligible';
         }
+        const compSem = r.regularSemester || r.effectiveSemester || 0;
         return {
-          semester: r.regularSemester || r.effectiveSemester || 0,
+          semester: compSem,
           papers: r.papers,
           missingOptionalGroups: r.missingOptionalGroups,
           registrationId: r.registrationId,
@@ -1782,6 +1919,8 @@ export function assembleCombinedCandidates(params: {
           registrationStatus: compStatus,
           transactionIds: r.transactionIds || [],
           receiptNos: r.receiptNos || [],
+          allocatedReceipts:
+            regAllocatedReceiptsByStudentSem.get(`${studentId}|${compSem}`) || [],
           isLastChance: r.isLastChance,
           lastChanceNote: r.lastChanceNote,
           semesterOverridden: r.semesterOverridden,
@@ -1831,6 +1970,7 @@ export function assembleCombinedCandidates(params: {
           registrationStatus: compStatus,
           transactionIds: hyd?.transactionIds || [],
           receiptNos: hyd?.receiptNos || [],
+          allocatedReceipts: hyd?.allocatedReceipts || [],
           needsVerification: semPapers.some((p) => p.needsVerification),
         });
       }
