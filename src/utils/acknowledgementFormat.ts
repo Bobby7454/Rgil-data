@@ -203,6 +203,105 @@ export function formatAckDateTime(iso: string | null | undefined): string {
   });
 }
 
+export function formatAckDate(iso: string | null | undefined): string {
+  const raw = String(iso || '').trim();
+  if (!raw) return '—';
+  const d = new Date(raw);
+  if (Number.isNaN(d.getTime())) return raw;
+  const dd = String(d.getDate()).padStart(2, '0');
+  const mm = String(d.getMonth() + 1).padStart(2, '0');
+  const yyyy = String(d.getFullYear());
+  return `${dd}-${mm}-${yyyy}`;
+}
+
+export function formatAckCourseOnly(rawCourse: string | null | undefined): string {
+  const stripped = stripBbaFromText(rawCourse);
+  if (!stripped) return '—';
+  const upper = stripped.toUpperCase();
+  if (upper.includes('B.A') || upper.includes('BA.LL') || upper.includes('BALLB') || upper.includes('5-Y')) {
+    return 'BA.LL.B';
+  }
+  if (upper.includes('LL.B') || upper.includes('LLB') || upper.includes('3-Y')) {
+    return 'LL.B';
+  }
+  return stripped;
+}
+
+const MONTH_INDEX_MAP: Record<string, number> = {
+  jan: 0,
+  january: 0,
+  feb: 1,
+  february: 1,
+  mar: 2,
+  march: 2,
+  apr: 3,
+  april: 3,
+  may: 4,
+  jun: 5,
+  june: 5,
+  jul: 6,
+  july: 6,
+  aug: 7,
+  august: 7,
+  sep: 8,
+  sept: 8,
+  september: 8,
+  oct: 9,
+  october: 9,
+  nov: 10,
+  november: 10,
+  dec: 11,
+  december: 11,
+};
+
+function academicYearFromYearMonth(year: number, monthIndex0: number): string {
+  const startYear = monthIndex0 >= 5 ? year : year - 1;
+  const endShort = String((startYear + 1) % 100).padStart(2, '0');
+  return `${startYear}-${endShort}`;
+}
+
+export function deriveAckAcademicYear(
+  sessionLabel?: string | null,
+  examStartDate?: string | null,
+  issuedAt?: string | null,
+): string {
+  const session = String(sessionLabel || '').trim();
+  const explicitRange = session.match(/\b(20\d{2})\s*[-–/]\s*(\d{2}|\d{4})\b/);
+  if (explicitRange) {
+    const startYear = Number(explicitRange[1]);
+    const rawEnd = explicitRange[2];
+    const endShort = rawEnd.length === 4 ? rawEnd.slice(2) : rawEnd.padStart(2, '0');
+    return `${startYear}-${endShort}`;
+  }
+
+  const monthYear = session.match(
+    /\b(jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|june?|july?|aug(?:ust)?|sep(?:t|tember)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?)\b[^0-9]*(20\d{2})/i,
+  );
+  if (monthYear) {
+    const mIdx = MONTH_INDEX_MAP[monthYear[1].toLowerCase()];
+    const yr = Number(monthYear[2]);
+    if (Number.isInteger(mIdx) && Number.isFinite(yr)) {
+      return academicYearFromYearMonth(yr, mIdx);
+    }
+  }
+
+  for (const candidate of [examStartDate, issuedAt]) {
+    const raw = String(candidate || '').trim();
+    if (!raw) continue;
+    const isoDate = raw.match(/^(\d{4})-(\d{2})-(\d{2})/);
+    if (isoDate) {
+      return academicYearFromYearMonth(Number(isoDate[1]), Number(isoDate[2]) - 1);
+    }
+    const parsed = new Date(raw);
+    if (!Number.isNaN(parsed.getTime())) {
+      return academicYearFromYearMonth(parsed.getFullYear(), parsed.getMonth());
+    }
+  }
+
+  const now = new Date();
+  return academicYearFromYearMonth(now.getFullYear(), now.getMonth());
+}
+
 export function loadPrintedAckIds(): Set<string> {
   if (typeof window === 'undefined') return new Set();
   try {

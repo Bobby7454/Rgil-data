@@ -418,9 +418,12 @@ test('Candidates endpoint caches unchanged state, serves known_version fast-path
   }
 });
 
-test('Acknowledgement formatting helpers format Indian words, dynamic non-Combined titles, and strip BBA', async () => {
+test('Acknowledgement formatting helpers format Indian words, dynamic non-Combined titles, course/date/AY, and strip BBA', async () => {
   const {
     amountToIndianWords,
+    deriveAckAcademicYear,
+    formatAckCourseOnly,
+    formatAckDate,
     getAcknowledgementReceiptTitle,
     stripBbaFromText,
   } = await import('../src/utils/acknowledgementFormat.ts');
@@ -441,6 +444,15 @@ test('Acknowledgement formatting helpers format Indian words, dynamic non-Combin
     getAcknowledgementReceiptTitle([{ semester: 5 }], [{ semester: 3 }]),
     'Regular & Supplementary Examination Fee Receipt',
   );
+
+  assert.equal(formatAckCourseOnly('B.A. LL.B. (5-Year)'), 'BA.LL.B');
+  assert.equal(formatAckCourseOnly('LL.B. (3-Year)'), 'LL.B');
+  assert.equal(formatAckCourseOnly('BBA.LL.B. (5-Year)'), '—');
+
+  assert.equal(deriveAckAcademicYear('Dec 2026', '', '2026-12-23T10:00:00.000Z'), '2026-27');
+  assert.equal(deriveAckAcademicYear('May 2027', '', '2027-04-15T10:00:00.000Z'), '2026-27');
+  assert.equal(deriveAckAcademicYear('', '', '2026-12-23T10:00:00.000Z'), '2026-27');
+  assert.equal(formatAckDate('2026-12-23T10:00:00.000Z'), '23-12-2026');
 
   const cleaned = stripBbaFromText(
     'AKNU UG Professional Courses — 3 Years of L.L.B/ 5 Years of B.A.L.L.B and BBA/LLB III & V Semester End Examinations',

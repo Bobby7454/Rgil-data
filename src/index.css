@@ -274,6 +274,13 @@ body {
     margin: 0 !important;
   }
 
+  body.ack-print-active #ack-print-portal .ack-scroll-stage {
+    overflow: visible !important;
+    background: #ffffff !important;
+    padding: 0 !important;
+    margin: 0 !important;
+  }
+
   body.ack-print-active #ack-print-portal .ack-dialog-frame {
     width: 100% !important;
     max-width: none !important;
@@ -282,17 +289,24 @@ body {
     border: none !important;
     border-radius: 0 !important;
     box-shadow: none !important;
+    background: #ffffff !important;
     margin: 0 !important;
   }
 
   body.ack-print-active #ack-print-sheet {
     width: 100% !important;
-    max-width: none !important;
-    margin: 0 !important;
-    padding: 0 !important;
-    border: none !important;
+    max-width: 196mm !important;
+    max-height: 138mm !important;
+    overflow: hidden !important;
+    margin: 0 auto !important;
+    padding: 3mm 4mm !important;
+    border: 1px solid #000000 !important;
     box-shadow: none !important;
+    background: #ffffff !important;
+    color: #000000 !important;
     break-inside: avoid;
     page-break-inside: avoid;
+    break-after: avoid;
+    page-break-after: avoid;
   }
 }
