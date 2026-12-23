@@ -80,6 +80,7 @@ export const ExamNotificationsPanel: React.FC<ExamNotificationsPanelProps> = ({
     examNotifications,
     deletedExamNotifications,
     paperCatalog,
+    batchSemesterProgress,
     hasPermission,
     refreshDeletedExamNotifications,
     parseNotificationPdf,
@@ -92,6 +93,8 @@ export const ExamNotificationsPanel: React.FC<ExamNotificationsPanelProps> = ({
     updateExamNotificationStatus,
     updateNotificationOptionalPapers,
     saveNotificationFeeSchedule,
+    updateBatchSemesterProgress,
+    confirmAllBatchSemesters,
     fetchNotificationFile,
     currentRoute,
     historyState,
@@ -211,6 +214,15 @@ export const ExamNotificationsPanel: React.FC<ExamNotificationsPanelProps> = ({
   // Paper catalog drawer
   const [showCatalogManager, setShowCatalogManager] = useState(false);
   const [catalogCourseFilter, setCatalogCourseFilter] = useState<'ALL' | 'LLB' | 'BALLB'>('ALL');
+
+  // Batch Semesters management modal & Step 4 inline editing
+  const [showBatchSemestersModal, setShowBatchSemestersModal] = useState(false);
+  const [modalBatchSemDrafts, setModalBatchSemDrafts] = useState<Record<string, number>>({});
+  const [modalBatchReason, setModalBatchReason] = useState('');
+  const [savingModalBatchId, setSavingModalBatchId] = useState<string | null>(null);
+  const [confirmingAllBatches, setConfirmingAllBatches] = useState(false);
+  const [step4BatchDrafts, setStep4BatchDrafts] = useState<Record<string, number>>({});
+  const [savingStep4BatchId, setSavingStep4BatchId] = useState<string | null>(null);
 
   // Expanded batch details in Step 4 confirmation
   const [expandedBatchIds, setExpandedBatchIds] = useState<Set<string>>(new Set());
@@ -951,6 +963,78 @@ export const ExamNotificationsPanel: React.FC<ExamNotificationsPanelProps> = ({
     updateNotifQuery({ docId: notifId }, { push: true, highlightId: notifId });
   };
 
+  const openBatchSemestersModal = () => {
+    const drafts: Record<string, number> = {};
+    for (const bp of batchSemesterProgress) {
+      drafts[bp.id] = bp.currentSemester;
+    }
+    setModalBatchSemDrafts(drafts);
+    setModalBatchReason('');
+    setShowBatchSemestersModal(true);
+  };
+
+  const handleSaveModalBatchSemester = async (bpId: string) => {
+    const existing = batchSemesterProgress.find((b) => b.id === bpId);
+    if (!existing) return;
+    const nextSem = modalBatchSemDrafts[bpId] ?? existing.currentSemester;
+    setSavingModalBatchId(bpId);
+    try {
+      await updateBatchSemesterProgress(bpId, {
+        currentSemester: nextSem,
+        additionalSemesters: existing.additionalSemesters || [],
+        confirmed: true,
+        reason:
+          modalBatchReason.trim() ||
+          `Updated active semester for ${existing.batch} to ${nextSem === 0 ? 'Completed' : `Sem ${nextSem}`}`,
+      });
+    } finally {
+      setSavingModalBatchId(null);
+    }
+  };
+
+  const handleConfirmAllBatchesFromModal = async () => {
+    setConfirmingAllBatches(true);
+    try {
+      await confirmAllBatchSemesters(
+        modalBatchReason.trim() || 'Confirmed batch semesters from Notifications panel',
+      );
+    } finally {
+      setConfirmingAllBatches(false);
+    }
+  };
+
+  const handleStep4SaveBatchSemester = async (
+    bpId: string,
+    batchLabel: string,
+    existingSem: number,
+    additionalSemesters: number[] = [],
+  ) => {
+    const nextSem = step4BatchDrafts[bpId] ?? existingSem;
+    setSavingStep4BatchId(bpId);
+    try {
+      await updateBatchSemesterProgress(bpId, {
+        currentSemester: nextSem,
+        additionalSemesters,
+        confirmed: true,
+        reason: `Adjusted during notification Step 4 review (${title.trim() || batchLabel})`,
+      });
+      const updatedPreview = await previewExamNotification({
+        semestersByProgramme: { LLB: llbSems, BALLB: ballbSems, BBALLB: bballbSems },
+        extraSupplementaryByProgramme: {
+          LLB: extraLlbSems,
+          BALLB: extraBallbSems,
+          BBALLB: extraBballbSems,
+        },
+        lastChanceRules,
+      });
+      setPreviewData(updatedPreview);
+    } catch {
+      // toast handled in context
+    } finally {
+      setSavingStep4BatchId(null);
+    }
+  };
+
   const filteredCatalog = useMemo(() => {
     return paperCatalog.filter(
       (p) => catalogCourseFilter === 'ALL' || p.courseKey === catalogCourseFilter,
@@ -1007,6 +1091,22 @@ export const ExamNotificationsPanel: React.FC<ExamNotificationsPanelProps> = ({
               Reset filters
             </button>
           )}
+
+          <button
+            type="button"
+            onClick={openBatchSemestersModal}
+            className="inline-flex items-center gap-1.5 px-3 py-2 rounded-sm bg-light-surface-container-lowest border border-light-outline-variant text-light-primary font-label text-label-md hover:bg-light-surface-container-low cursor-pointer"
+          >
+            <span className="material-symbols-outlined text-[17px]" aria-hidden="true">
+              event_upcoming
+            </span>
+            <span>Batch Semesters ({batchSemesterProgress.length})</span>
+            {batchSemesterProgress.some((b) => !b.confirmed) && (
+              <span className="px-1.5 py-0.5 rounded-xs bg-amber-100 text-amber-900 border border-amber-300 text-[11px] tabular-nums">
+                {batchSemesterProgress.filter((b) => !b.confirmed).length} unconfirmed
+              </span>
+            )}
+          </button>
 
           <button
             type="button"
@@ -2690,17 +2790,51 @@ export const ExamNotificationsPanel: React.FC<ExamNotificationsPanelProps> = ({
                               b.outliers.length > 0 ||
                               b.noResultsStudents.length > 0 ||
                               b.warnings.length > 0;
+                            const bp = batchSemesterProgress.find(
+                              (row) => row.courseKey === b.courseKey && row.batch === b.batch,
+                            );
+                            const currentSem = bp
+                              ? bp.currentSemester
+                              : (b.configuredSemester ?? b.majoritySemester);
+                            const maxSem = b.courseKey === 'BALLB' ? 10 : 6;
+                            const draftSem = bp ? (step4BatchDrafts[bp.id] ?? currentSem) : currentSem;
+                            const coveredRegSems =
+                              b.notificationProgrammeKey === 'BBALLB'
+                                ? bballbSems
+                                : b.courseKey === 'BALLB'
+                                  ? ballbSems
+                                  : llbSems;
+                            const isOutsideNotif =
+                              currentSem > 0 &&
+                              coveredRegSems.length > 0 &&
+                              !coveredRegSems.includes(currentSem);
                             return (
-                              <div key={b.id} className="px-3 py-2">
+                              <div key={b.id} className="px-3 py-2.5">
                                 <div className="flex flex-wrap items-center justify-between gap-2">
                                   <div className="flex flex-wrap items-center gap-2">
                                     <span className="font-label text-label-md text-light-primary">
                                       {b.programme} · Batch {b.batch}
                                     </span>
-                                    <span className="px-2 py-0.5 rounded-xs bg-light-surface-container-low border border-light-outline-variant font-label text-label-sm tabular-nums">
-                                      {b.majoritySemester === 0
-                                        ? 'Completed'
-                                        : `Majority: Sem ${b.majoritySemester}`}
+                                    <span
+                                      className={`px-2 py-0.5 rounded-xs border font-label text-label-sm tabular-nums ${
+                                        isOutsideNotif
+                                          ? 'bg-amber-50 text-amber-950 border-amber-300'
+                                          : 'bg-light-surface-container-low border-light-outline-variant text-light-primary'
+                                      }`}
+                                    >
+                                      {currentSem === 0
+                                        ? 'Current: Completed'
+                                        : `Current: Sem ${currentSem}`}
+                                    </span>
+                                    {currentSem !== b.majoritySemester && (
+                                      <span className="px-2 py-0.5 rounded-xs bg-slate-100 text-slate-700 border border-slate-300 font-label text-label-sm tabular-nums">
+                                        {b.majoritySemester === 0
+                                          ? 'Results suggest: Completed'
+                                          : `Results suggest: Sem ${b.majoritySemester}`}
+                                      </span>
+                                    )}
+                                    <span className="px-2 py-0.5 rounded-xs bg-white text-light-on-surface-variant border border-light-outline-variant font-label text-label-sm tabular-nums">
+                                      Reg: {b.regularCandidateCount} · Supp: {b.arrearCandidateCount}
                                     </span>
                                     {b.isLastChance && (
                                       <span className="px-2 py-0.5 rounded-xs bg-amber-100 text-amber-900 border border-amber-300 font-label text-label-sm">
@@ -2718,23 +2852,78 @@ export const ExamNotificationsPanel: React.FC<ExamNotificationsPanelProps> = ({
                                       </span>
                                     )}
                                   </div>
-                                  {hasDetails && (
-                                    <button
-                                      type="button"
-                                      onClick={() =>
-                                        setExpandedBatchIds((prev) => {
-                                          const next = new Set(prev);
-                                          if (next.has(b.id)) next.delete(b.id);
-                                          else next.add(b.id);
-                                          return next;
-                                        })
-                                      }
-                                      className="font-label text-label-sm text-light-primary underline cursor-pointer"
-                                    >
-                                      {isOpen ? 'Hide details' : 'Show details'}
-                                    </button>
-                                  )}
+                                  <div className="flex flex-wrap items-center gap-2">
+                                    {canEdit && bp && (
+                                      <div className="inline-flex items-center gap-1.5">
+                                        <select
+                                          aria-label={`Active semester for ${b.programme} ${b.batch}`}
+                                          value={draftSem}
+                                          onChange={(e) => {
+                                            const val = Number(e.target.value);
+                                            setStep4BatchDrafts((prev) => ({
+                                              ...prev,
+                                              [bp.id]: val,
+                                            }));
+                                          }}
+                                          disabled={savingStep4BatchId === bp.id}
+                                          className="px-2 py-1 rounded-xs border border-light-outline-variant bg-white font-body text-body-sm text-light-on-surface"
+                                        >
+                                          <option value={0}>Completed (0)</option>
+                                          {Array.from({ length: maxSem }, (_, idx) => idx + 1).map(
+                                            (semNum) => (
+                                              <option key={semNum} value={semNum}>
+                                                Sem {semNum}
+                                              </option>
+                                            ),
+                                          )}
+                                        </select>
+                                        <button
+                                          type="button"
+                                          disabled={
+                                            savingStep4BatchId === bp.id ||
+                                            (draftSem === currentSem && bp.confirmed)
+                                          }
+                                          onClick={() =>
+                                            void handleStep4SaveBatchSemester(
+                                              bp.id,
+                                              b.batch,
+                                              currentSem,
+                                              bp.additionalSemesters || [],
+                                            )
+                                          }
+                                          className="px-2.5 py-1 rounded-xs bg-light-primary text-light-on-primary font-label text-label-sm cursor-pointer disabled:opacity-50"
+                                        >
+                                          {savingStep4BatchId === bp.id
+                                            ? 'Saving...'
+                                            : draftSem === currentSem && !bp.confirmed
+                                              ? 'Confirm'
+                                              : 'Update Sem'}
+                                        </button>
+                                      </div>
+                                    )}
+                                    {hasDetails && (
+                                      <button
+                                        type="button"
+                                        onClick={() =>
+                                          setExpandedBatchIds((prev) => {
+                                            const next = new Set(prev);
+                                            if (next.has(b.id)) next.delete(b.id);
+                                            else next.add(b.id);
+                                            return next;
+                                          })
+                                        }
+                                        className="font-label text-label-sm text-light-primary underline cursor-pointer"
+                                      >
+                                        {isOpen ? 'Hide details' : 'Show details'}
+                                      </button>
+                                    )}
+                                  </div>
                                 </div>
+                                {isOutsideNotif && (
+                                  <div className="mt-1.5 px-2.5 py-1.5 rounded-xs bg-amber-50 border border-amber-200 font-body text-body-sm text-amber-950">
+                                    Currently set to Sem {currentSem} (not in notification Regular semesters [{coveredRegSems.join(', ')}]). If prior semester results are pending, change this batch to its current running semester above.
+                                  </div>
+                                )}
                                 {isOpen && (
                                   <div className="mt-2 pl-2 border-l-2 border-light-outline-variant flex flex-col gap-1 font-body text-body-sm text-light-on-surface-variant">
                                     {b.lastChanceNote && (
@@ -3477,6 +3666,163 @@ export const ExamNotificationsPanel: React.FC<ExamNotificationsPanelProps> = ({
               </button>
             </div>
           </form>
+        </div>
+      )}
+
+      {/* Batch Semesters Editor Modal */}
+      {showBatchSemestersModal && (
+        <div
+          className="fixed inset-0 z-50 bg-black/50 flex items-center justify-center p-4"
+          role="dialog"
+          aria-modal="true"
+          aria-label="Manage Batch Active Semesters"
+        >
+          <div className="w-full max-w-4xl max-h-[88vh] overflow-y-auto rounded-sm bg-white border border-light-outline-variant p-5 flex flex-col gap-4">
+            <div className="flex items-start justify-between gap-3 pb-3 border-b border-light-outline-variant">
+              <div>
+                <h3 className="font-title text-title-md text-light-primary">
+                  Active Batch Semesters
+                </h3>
+                <p className="font-body text-body-sm text-light-on-surface-variant">
+                  Regular candidates are matched to a notification using each batch&apos;s active semester below. Update a batch here when students are appearing for the next semester while earlier results are still pending.
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setShowBatchSemestersModal(false)}
+                className="p-1 text-light-on-surface-variant hover:text-light-on-surface cursor-pointer"
+                aria-label="Close"
+              >
+                <span className="material-symbols-outlined">close</span>
+              </button>
+            </div>
+
+            {canEdit && (
+              <div className="flex flex-wrap items-center justify-between gap-2 p-3 rounded-sm bg-light-surface-container-low border border-light-outline-variant">
+                <input
+                  type="text"
+                  value={modalBatchReason}
+                  onChange={(e) => setModalBatchReason(e.target.value)}
+                  placeholder="Optional reason for audit log (e.g. Sem 2 results pending; Sem 3 running)"
+                  className="flex-1 min-w-[260px] px-3 py-1.5 rounded-sm border border-light-outline-variant bg-white font-body text-body-sm"
+                />
+                {batchSemesterProgress.some((b) => !b.confirmed) && (
+                  <button
+                    type="button"
+                    disabled={confirmingAllBatches}
+                    onClick={() => void handleConfirmAllBatchesFromModal()}
+                    className="px-3 py-1.5 rounded-sm bg-light-tertiary-container text-light-on-tertiary-container font-label text-label-sm cursor-pointer disabled:opacity-60"
+                  >
+                    {confirmingAllBatches ? 'Confirming...' : 'Confirm All Unconfirmed'}
+                  </button>
+                )}
+              </div>
+            )}
+
+            <div className="border border-light-outline-variant rounded-sm overflow-x-auto">
+              <table className="w-full text-left border-collapse">
+                <thead className="bg-light-surface-container-low border-b border-light-outline-variant font-label text-label-sm text-light-on-surface-variant uppercase">
+                  <tr>
+                    <th className="px-3 py-2">Programme</th>
+                    <th className="px-3 py-2">Batch</th>
+                    <th className="px-3 py-2 text-right">Students</th>
+                    <th className="px-3 py-2">Highest Stored Result</th>
+                    <th className="px-3 py-2">Current Active Semester</th>
+                    <th className="px-3 py-2">Status</th>
+                    {canEdit && <th className="px-3 py-2 text-right">Action</th>}
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-light-outline-variant font-body text-body-sm">
+                  {batchSemesterProgress.map((bp) => {
+                    const maxSem = bp.courseKey === 'BALLB' ? 10 : 6;
+                    const draftSem = modalBatchSemDrafts[bp.id] ?? bp.currentSemester;
+                    const hasChange = draftSem !== bp.currentSemester;
+                    return (
+                      <tr key={bp.id}>
+                        <td className="px-3 py-2 font-label text-label-sm text-light-primary">
+                          {bp.programme}
+                        </td>
+                        <td className="px-3 py-2 tabular-nums">{bp.batch}</td>
+                        <td className="px-3 py-2 text-right tabular-nums">{bp.studentCount}</td>
+                        <td className="px-3 py-2 tabular-nums text-light-on-surface-variant">
+                          {bp.highestResultSemester > 0
+                            ? `Sem ${bp.highestResultSemester}`
+                            : 'No results yet'}
+                        </td>
+                        <td className="px-3 py-2">
+                          {canEdit ? (
+                            <select
+                              aria-label={`Semester for ${bp.programme} ${bp.batch}`}
+                              value={draftSem}
+                              onChange={(e) => {
+                                const val = Number(e.target.value);
+                                setModalBatchSemDrafts((prev) => ({
+                                  ...prev,
+                                  [bp.id]: val,
+                                }));
+                              }}
+                              disabled={savingModalBatchId === bp.id}
+                              className="px-2.5 py-1 rounded-sm border border-light-outline-variant bg-white font-body text-body-sm"
+                            >
+                              <option value={0}>Completed (0)</option>
+                              {Array.from({ length: maxSem }, (_, idx) => idx + 1).map((semNum) => (
+                                <option key={semNum} value={semNum}>
+                                  Sem {semNum}
+                                </option>
+                              ))}
+                            </select>
+                          ) : (
+                            <span className="font-label text-label-sm tabular-nums">
+                              {bp.currentSemester === 0 ? 'Completed' : `Sem ${bp.currentSemester}`}
+                            </span>
+                          )}
+                        </td>
+                        <td className="px-3 py-2">
+                          {bp.confirmed ? (
+                            <span className="px-2 py-0.5 rounded-xs bg-emerald-50 text-emerald-800 border border-emerald-200 font-label text-label-sm">
+                              Confirmed
+                            </span>
+                          ) : (
+                            <span className="px-2 py-0.5 rounded-xs bg-amber-50 text-amber-900 border border-amber-300 font-label text-label-sm">
+                              Auto-detected
+                            </span>
+                          )}
+                        </td>
+                        {canEdit && (
+                          <td className="px-3 py-2 text-right">
+                            <button
+                              type="button"
+                              disabled={savingModalBatchId === bp.id || (!hasChange && bp.confirmed)}
+                              onClick={() => void handleSaveModalBatchSemester(bp.id)}
+                              className="px-3 py-1 rounded-sm bg-light-primary text-light-on-primary font-label text-label-sm cursor-pointer disabled:opacity-50"
+                            >
+                              {savingModalBatchId === bp.id
+                                ? 'Saving...'
+                                : hasChange
+                                  ? 'Save Sem'
+                                  : bp.confirmed
+                                    ? 'Saved'
+                                    : 'Confirm'}
+                            </button>
+                          </td>
+                        )}
+                      </tr>
+                    );
+                  })}
+                </tbody>
+              </table>
+            </div>
+
+            <div className="flex justify-end pt-2 border-t border-light-outline-variant">
+              <button
+                type="button"
+                onClick={() => setShowBatchSemestersModal(false)}
+                className="px-4 py-2 rounded-sm border border-light-outline-variant font-label text-label-md cursor-pointer"
+              >
+                Close
+              </button>
+            </div>
+          </div>
         </div>
       )}
     </div>

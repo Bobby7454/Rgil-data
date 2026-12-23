@@ -2308,7 +2308,12 @@ export function buildNotificationPreview(params: {
     batchProgress,
     lastChanceRules,
   });
+  const bpByCourseBatch = new Map<string, BatchSemesterProgressRecord>();
+  for (const bp of batchProgress) {
+    bpByCourseBatch.set(`${bp.courseKey}|${bp.batch}`, bp);
+  }
   const detectedBatches = detected.batches.map((b) => {
+    const bp = bpByCourseBatch.get(`${b.courseKey}|${b.batch}`);
     const regCount = regular.filter(
       (c) => (c.notificationProgrammeKey || c.courseKey) === b.notificationProgrammeKey && c.batch === b.batch,
     ).length;
@@ -2317,6 +2322,9 @@ export function buildNotificationPreview(params: {
     ).length;
     return {
       ...b,
+      configuredSemester: bp ? bp.currentSemester : b.majoritySemester,
+      additionalSemesters: bp?.additionalSemesters || [],
+      confirmed: bp ? bp.confirmed : b.confirmed,
       regularCandidateCount: regCount,
       arrearCandidateCount: arrCount,
     };

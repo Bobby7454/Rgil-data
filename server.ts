@@ -950,9 +950,9 @@ async function startServer(): Promise<void> {
       req.path === '/api/readmissions/parse' ||
       req.path === '/api/readmissions/apply' ||
       req.path === '/api/students/photos/bulk' ||
-      req.path === '/api/exam-notifications/parse-pdf' ||
-      ((req.path === '/api/exam-notifications' || req.path.startsWith('/api/exam-notifications/')) &&
-        (req.method === 'POST' || req.method === 'PUT')) ||
+      (req.path === '/api/exam-notifications/parse-pdf' && req.method === 'POST') ||
+      (req.path === '/api/exam-notifications' && req.method === 'POST') ||
+      (/^\/api\/exam-notifications\/[^/]+$/.test(req.path) && req.method === 'PUT') ||
       /^\/api\/students\/[^/]+\/photo$/.test(req.path)
     ) {
       next();

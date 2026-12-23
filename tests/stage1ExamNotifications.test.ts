@@ -4,11 +4,13 @@ import os from 'node:os';
 import path from 'node:path';
 import test, { after } from 'node:test';
 import type {
+  BatchSemesterProgressRecord,
   ExamCandidateItem,
   PaperResultRecord,
   StudentRecord,
 } from '../src/types/academic.ts';
 import {
+  buildNotificationPreview,
   detectStudentAndBatchSemesters,
   filterCandidatesByStatus,
   isRegularAttemptResult,
@@ -501,3 +503,185 @@ test('Soft delete previews linked counts, enforces typed confirmation + reason, 
   assert.ok(auditActions.includes('EXAM_NOTIFICATION_SOFT_DELETED'));
   assert.ok(auditActions.includes('EXAM_NOTIFICATION_RESTORED'));
 });
+
+test('buildNotificationPreview reflects configured batchProgress semester and unlocks Sem 3 Regular candidates when Sem 2 results are pending', () => {
+  const s2025 = makeStudent({
+    id: 's_2025_1',
+    regNo: '259029600001',
+    fullName: 'Junior Sem 3 Student',
+    course: 'B.A. LL.B. (5-Year)',
+    batch: '2025–30',
+    semestersEntered: 1,
+  });
+  const s2024 = makeStudent({
+    id: 's_2024_1',
+    regNo: '249029600001',
+    fullName: 'Senior Sem 5 Student',
+    course: 'B.A. LL.B. (5-Year)',
+    batch: '2024–29',
+    semestersEntered: 4,
+  });
+
+  const results: PaperResultRecord[] = [
+    makeResult({
+      id: 'r_2025_s1',
+      studentId: 's_2025_1',
+      regNo: '259029600001',
+      semester: 1,
+      paperCode: 'BA101',
+      subject: 'English I',
+      clearedThrough: 'Regular',
+    }),
+    makeResult({
+      id: 'r_2024_s4',
+      studentId: 's_2024_1',
+      regNo: '249029600001',
+      semester: 4,
+      paperCode: 'BA401',
+      subject: 'Pol Sci IV',
+      clearedThrough: 'Regular',
+    }),
+  ];
+
+  const baseProgress: BatchSemesterProgressRecord[] = [
+    {
+      id: 'bsp_ballb_2025_30',
+      programme: 'B.A. LL.B. (5-Year)',
+      courseKey: 'BALLB',
+      batch: '2025–30',
+      currentSemester: 2,
+      additionalSemesters: [],
+      highestResultSemester: 1,
+      studentCount: 1,
+      confirmed: false,
+      updatedBy: 'system',
+      updatedAt: '2026-10-01T00:00:00.000Z',
+      history: [],
+    },
+    {
+      id: 'bsp_ballb_2024_29',
+      programme: 'B.A. LL.B. (5-Year)',
+      courseKey: 'BALLB',
+      batch: '2024–29',
+      currentSemester: 5,
+      additionalSemesters: [],
+      highestResultSemester: 4,
+      studentCount: 1,
+      confirmed: true,
+      updatedBy: 'system',
+      updatedAt: '2026-10-01T00:00:00.000Z',
+      history: [],
+    },
+  ];
+
+  const previewAuto = buildNotificationPreview({
+    semestersByProgramme: { LLB: [], BALLB: [3, 5], BBALLB: [] },
+    extraSupplementaryByProgramme: { LLB: [], BALLB: [], BBALLB: [] },
+    lastChanceRules: [],
+    students: [s2025, s2024],
+    results,
+    catalog: [],
+    batchProgress: baseProgress,
+    optionalChoices: [],
+    semesterOverrides: [],
+    arrearAdjustments: [],
+  });
+
+  // With batch 2025-30 still at Sem 2 (only Sem 1 results entered), Sem 3 has 0 regular candidates and Sem 5 has 1
+  const sem3Before = previewAuto.targets.find((t) => t.courseKey === 'BALLB' && t.semester === 3);
+  const sem5Before = previewAuto.targets.find((t) => t.courseKey === 'BALLB' && t.semester === 5);
+  assert.equal(sem3Before?.regularCount, 0);
+  assert.equal(sem5Before?.regularCount, 1);
+  assert.equal(
+    previewAuto.detectedBatches?.find((b) => b.batch === '2025–30')?.configuredSemester,
+    2,
+  );
+
+  // Once staff confirm 2025-30 at Sem 3, Sem 3 Regular candidates populate immediately
+  const updatedProgress = baseProgress.map((bp) =>
+    bp.batch === '2025–30' ? { ...bp, currentSemester: 3, confirmed: true } : bp,
+  );
+  const previewConfirmed = buildNotificationPreview({
+    semestersByProgramme: { LLB: [], BALLB: [3, 5], BBALLB: [] },
+    extraSupplementaryByProgramme: { LLB: [], BALLB: [], BBALLB: [] },
+    lastChanceRules: [],
+    students: [s2025, s2024],
+    results,
+    catalog: [],
+    batchProgress: updatedProgress,
+    optionalChoices: [],
+    semesterOverrides: [],
+    arrearAdjustments: [],
+  });
+
+  const sem3After = previewConfirmed.targets.find((t) => t.courseKey === 'BALLB' && t.semester === 3);
+  const sem5After = previewConfirmed.targets.find((t) => t.courseKey === 'BALLB' && t.semester === 5);
+  assert.equal(sem3After?.regularCount, 1);
+  assert.equal(sem5After?.regularCount, 1);
+  assert.equal(
+    previewConfirmed.detectedBatches?.find((b) => b.batch === '2025–30')?.configuredSemester,
+    3,
+  );
+});
+
+test('recomputeBatchSemesterProgress does not downgrade a confirmed batch semester when prior results are pending', async () => {
+  const { db } = await import('../server/db.ts');
+  const { recomputeBatchSemesterProgress } = await import('../server/examNotifications.ts');
+
+  const now = new Date().toISOString();
+  const s2025 = makeStudent({
+    id: 'stu_recompute_2025',
+    regNo: '259029700001',
+    fullName: 'LLB 2025 Batch Student',
+    course: 'LL.B. (3-Year)',
+    batch: '2025–28',
+    semestersEntered: 1,
+    totalSemesters: 6,
+  });
+  const r2025 = makeResult({
+    id: 'res_recompute_2025_s1',
+    studentId: s2025.id,
+    regNo: s2025.regNo,
+    course: 'LL.B. (3-Year)',
+    semester: 1,
+    paperCode: 'LB101',
+    subject: 'Contracts I',
+    clearedThrough: 'Regular',
+  });
+
+  db.prepare(
+    `INSERT OR REPLACE INTO students (id, reg_no, course, batch, status, deleted, data_json, created_at, updated_at)
+     VALUES (?, ?, ?, ?, ?, 0, ?, ?, ?)`,
+  ).run(s2025.id, s2025.regNo, s2025.course, s2025.batch, s2025.status, JSON.stringify(s2025), now, now);
+
+  db.prepare(
+    `INSERT OR REPLACE INTO results (id, student_id, reg_no, semester, paper_code, status, data_json, created_at, updated_at)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+  ).run(
+    r2025.id,
+    r2025.studentId,
+    r2025.regNo,
+    r2025.semester,
+    r2025.paperCode,
+    r2025.status,
+    JSON.stringify(r2025),
+    now,
+    now,
+  );
+
+  // Confirm LLB 2025-28 manually at Sem 3 while stored results only reach Sem 1
+  db.prepare(
+    `INSERT OR REPLACE INTO batch_semester_progress (
+      id, programme, course_key, batch, current_semester,
+      additional_semesters_json, highest_result_semester, confirmed,
+      history_json, updated_by, updated_at
+    ) VALUES (?, ?, ?, ?, 3, '[]', 1, 1, '[]', 'admin', ?)`,
+  ).run('bsp_llb_2025_28', 'LL.B. (3-Year)', 'LLB', '2025–28', now);
+
+  const refreshed = recomputeBatchSemesterProgress('admin');
+  const llb25 = refreshed.find((b) => b.courseKey === 'LLB' && b.batch === '2025–28');
+  assert.ok(llb25);
+  assert.equal(llb25.currentSemester, 3, 'Confirmed Sem 3 must not be downgraded to Sem 2');
+  assert.equal(llb25.confirmed, true);
+});
+

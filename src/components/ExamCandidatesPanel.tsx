@@ -128,6 +128,7 @@ export const ExamCandidatesPanel: React.FC<ExamCandidatesPanelProps> = ({
     examNotifications,
     paperCatalog,
     activeStudents,
+    batchSemesterProgress,
     hasPermission,
     fetchNotificationCandidates,
     fetchCandidatePaymentWhy,
@@ -598,6 +599,43 @@ export const ExamCandidatesPanel: React.FC<ExamCandidatesPanelProps> = ({
     }
     return out;
   }, [groupedHierarchy]);
+
+  const missingRegularSemestersHint = useMemo(() => {
+    if (!payload) return null;
+    const semMap = payload.notification.semestersByProgramme || {};
+    const missingItems: Array<{
+      programmeLabel: string;
+      semester: number;
+      behindBatches: Array<{ batch: string; currentSemester: number }>;
+    }> = [];
+    for (const courseKey of ['BALLB', 'LLB'] as const) {
+      const covered = semMap[courseKey] || [];
+      for (const sem of covered) {
+        const matched = payload.regular.some(
+          (c) => c.courseKey === courseKey && c.regularSemester === sem,
+        );
+        if (matched) continue;
+        const behindBatches = batchSemesterProgress
+          .filter(
+            (bp) =>
+              bp.courseKey === courseKey &&
+              bp.studentCount > 0 &&
+              bp.currentSemester > 0 &&
+              bp.currentSemester < sem &&
+              bp.currentSemester === sem - 1,
+          )
+          .map((bp) => ({ batch: bp.batch, currentSemester: bp.currentSemester }));
+        if (behindBatches.length > 0) {
+          missingItems.push({
+            programmeLabel: programmeDisplayLabel(courseKey),
+            semester: sem,
+            behindBatches,
+          });
+        }
+      }
+    }
+    return missingItems.length > 0 ? missingItems : null;
+  }, [batchSemesterProgress, payload]);
 
   const activeCandIndex = useMemo(() => {
     if (!activeCandId) return -1;
@@ -1528,6 +1566,46 @@ export const ExamCandidatesPanel: React.FC<ExamCandidatesPanelProps> = ({
             </button>
           </div>
         )}
+
+      {/* Missing Regular Semesters Hint (when batches are still at previous semester due to pending results) */}
+      {missingRegularSemestersHint && (
+        <div
+          role="status"
+          className="px-4 py-3 rounded-sm bg-light-surface-container-low border border-light-outline-variant text-light-on-surface flex flex-wrap items-center justify-between gap-3"
+        >
+          <div className="flex items-start gap-2.5">
+            <span
+              className="material-symbols-outlined text-[20px] text-light-primary shrink-0 mt-0.5"
+              aria-hidden="true"
+            >
+              info
+            </span>
+            <div className="font-body text-body-sm">
+              <strong className="font-label text-light-primary">
+                Some notification semesters currently have 0 Regular candidates:
+              </strong>{' '}
+              {missingRegularSemestersHint
+                .map(
+                  (m) =>
+                    `${m.programmeLabel} Sem ${m.semester} (${m.behindBatches
+                      .map((b) => `Batch ${b.batch} is at Sem ${b.currentSemester}`)
+                      .join(', ')})`,
+                )
+                .join(' · ')}
+              . Update those batch semesters in{' '}
+              <strong className="font-label">Notifications → Batch Semesters</strong> if prior
+              semester results are still pending.
+            </div>
+          </div>
+          <button
+            type="button"
+            onClick={onNavigateToNotifications}
+            className="px-3 py-1.5 rounded-sm bg-light-primary text-light-on-primary font-label text-label-sm cursor-pointer shrink-0"
+          >
+            Manage Batch Semesters
+          </button>
+        </div>
+      )}
 
       {/* Permanent Needs Attention: Issued Ack conflicts & Payment cleanup report */}
       {(cleanupReport?.hasImpact || ackConflictCandidates.length > 0) && (

@@ -767,6 +767,8 @@ export interface DetectedBatchSemesterSummary {
   notificationProgrammeKey: NotificationProgrammeKey;
   batch: string;
   majoritySemester: number;
+  configuredSemester?: number;
+  additionalSemesters?: number[];
   highestRegularResultSemester: number;
   activeStudentCount: number;
   regularCandidateCount: number;

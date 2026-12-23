@@ -557,7 +557,12 @@ export function recomputeBatchSemesterProgress(actorUsername = 'system'): BatchS
         const nextHigh = Math.max(prevHigh, s.highestResultSemester);
         const shouldAdvanceSem =
           s.highestResultSemester > prevHigh || Number(existing.confirmed) === 0;
-        const nextSem = shouldAdvanceSem ? s.seededSemester : prevSem;
+        const isDowngradeOnConfirmed =
+          Number(existing.confirmed) === 1 &&
+          prevSem > 0 &&
+          s.seededSemester > 0 &&
+          s.seededSemester < prevSem;
+        const nextSem = shouldAdvanceSem && !isDowngradeOnConfirmed ? s.seededSemester : prevSem;
         if (nextSem !== prevSem || nextHigh !== prevHigh) {
           const history = safeJsonParse<BatchSemesterHistoryEntry[]>(existing.history_json, []);
           if (nextSem !== prevSem) {
