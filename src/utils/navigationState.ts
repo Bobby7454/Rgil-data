@@ -140,7 +140,16 @@ const ROUTE_LABELS: Record<RouteKey, string> = {
 };
 
 // Keys per route considered persistent list filters vs ephemeral/modal flags
-const MODAL_OR_EPHEMERAL_KEYS = new Set(['ackId', 'docId', 'orderId', 'editStu', 'editSem']);
+const MODAL_OR_EPHEMERAL_KEYS = new Set([
+  'ackId',
+  'docId',
+  'orderId',
+  'editStu',
+  'editSem',
+  'candId',
+  'candTab',
+  'cleanupReport',
+]);
 
 export function getRouteDisplayLabel(routeKey: RouteKey): string {
   return ROUTE_LABELS[routeKey] || 'List';

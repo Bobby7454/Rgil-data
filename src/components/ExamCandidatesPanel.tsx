@@ -16,6 +16,8 @@ import type {
   ExamCandidateItem,
   ExamNotificationCandidatesResponse,
   NotificationProgrammeKey,
+  PaymentCleanupReport,
+  ReconcilePreviewResult,
 } from '../types/academic';
 import {
   computeSupplementaryFeeDue,
@@ -23,6 +25,7 @@ import {
   filterCandidatesByStatus,
 } from '../utils/examLogic';
 import { ExamAcknowledgementModal } from './ExamAcknowledgementModal';
+import { ExamCandidateDrawer } from './ExamCandidateDrawer';
 
 interface ExamCandidatesPanelProps {
   selectedNotificationId: string;
@@ -37,6 +40,9 @@ const VALID_STATUS_FILTERS = ['ALL', 'PAID', 'NOT_PAID', 'ACKNOWLEDGED'] as cons
 const VALID_ATTENTION_FILTERS = [
   'ALL',
   'NEEDS_ATTENTION',
+  'UNALLOCATED_OVERPAID',
+  'ACK_CONFLICT',
+  'ACK_VOIDED_PAYMENT_MISSING',
   'REGULAR_PAID_SUPP_PENDING',
   'SUPP_PAID_REGULAR_PENDING',
   'NEEDS_VERIFICATION',
@@ -124,13 +130,18 @@ export const ExamCandidatesPanel: React.FC<ExamCandidatesPanelProps> = ({
     activeStudents,
     hasPermission,
     fetchNotificationCandidates,
+    fetchCandidatePaymentWhy,
+    fetchPaymentCleanupReport,
+    downloadPaymentCleanupCsv,
     saveStudentSupplementarySelection,
     setStudentSemesterOverride,
     clearStudentSemesterOverride,
     setStudentOptionalChoice,
     addStudentArrearAdjustment,
     deleteStudentArrearAdjustment,
+    previewReconcileNotification,
     reconcileNotificationPayments,
+    undoReconcileBatch,
     issueExamAcknowledgement,
     voidExamAcknowledgement,
     currentRoute,
@@ -180,9 +191,22 @@ export const ExamCandidatesPanel: React.FC<ExamCandidatesPanelProps> = ({
 
   const semesterPages = useMemo(() => parseSemPagesParam(qObj.sp), [qObj.sp]);
   const activeAckId = qObj.ackId || '';
+  const activeCandId = qObj.candId || '';
+  const activeCandTab: 'details' | 'why' = qObj.candTab === 'why' ? 'why' : 'details';
+
+  const [cleanupReport, setCleanupReport] = useState<PaymentCleanupReport | null>(null);
+  const [localCleanupModalOpen, setLocalCleanupModalOpen] = useState(false);
+  const [exportingCleanupCsv, setExportingCleanupCsv] = useState(false);
+  const cleanupReportOpen = qObj.cleanupReport === '1' || localCleanupModalOpen;
 
   const [loading, setLoading] = useState(false);
+  const [loadingPreview, setLoadingPreview] = useState(false);
   const [reconciling, setReconciling] = useState(false);
+  const [reconcilePreview, setReconcilePreview] = useState<ReconcilePreviewResult | null>(null);
+  const [reconcileReason, setReconcileReason] = useState('');
+  const [undoModalOpen, setUndoModalOpen] = useState(false);
+  const [undoReason, setUndoReason] = useState('');
+  const [undoingBatch, setUndoingBatch] = useState(false);
   const [loadError, setLoadError] = useState<string | null>(null);
   const [payload, setPayload] = useState<ExamNotificationCandidatesResponse | null>(null);
   const [savingSelStuId, setSavingSelStuId] = useState<string | null>(null);
@@ -330,6 +354,38 @@ export const ExamCandidatesPanel: React.FC<ExamCandidatesPanelProps> = ({
     void loadCandidates();
   }, [loadCandidates]);
 
+  useEffect(() => {
+    let cancelled = false;
+    void fetchPaymentCleanupReport()
+      .then((rep) => {
+        if (!cancelled) setCleanupReport(rep);
+      })
+      .catch(() => {
+        // ignore quietly
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [fetchPaymentCleanupReport]);
+
+  const closeCleanupReport = useCallback(() => {
+    setLocalCleanupModalOpen(false);
+    if (qObj.cleanupReport === '1') {
+      updateCandidateQuery({ cleanupReport: undefined });
+    }
+  }, [qObj.cleanupReport, updateCandidateQuery]);
+
+  const handleExportCleanupCsv = async () => {
+    setExportingCleanupCsv(true);
+    try {
+      await downloadPaymentCleanupCsv();
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : 'Unable to export cleanup report CSV.');
+    } finally {
+      setExportingCleanupCsv(false);
+    }
+  };
+
   const combinedByStudentId = useMemo(() => {
     const map = new Map<string, CombinedExamCandidate>();
     for (const c of payload?.combined || []) {
@@ -374,33 +430,44 @@ export const ExamCandidatesPanel: React.FC<ExamCandidatesPanelProps> = ({
   });
 
   useEffect(() => {
-    if (!activeAckModal) return;
+    if (!activeAckModal && !activeCandId && !cleanupReportOpen) return;
     if (
       overrideModal ||
       addArrearModal ||
       removeArrearModal ||
       untickModal ||
       exceptionModal ||
-      partialAckModal
+      partialAckModal ||
+      reconcilePreview ||
+      undoModalOpen
     ) {
       return;
     }
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key === 'Escape') {
         e.preventDefault();
-        goBack('exams/candidates');
+        if (cleanupReportOpen) {
+          closeCleanupReport();
+        } else {
+          goBack('exams/candidates');
+        }
       }
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
   }, [
     activeAckModal,
+    activeCandId,
     addArrearModal,
+    cleanupReportOpen,
+    closeCleanupReport,
     exceptionModal,
     goBack,
     overrideModal,
     partialAckModal,
+    reconcilePreview,
     removeArrearModal,
+    undoModalOpen,
     untickModal,
   ]);
 
@@ -514,6 +581,81 @@ export const ExamCandidatesPanel: React.FC<ExamCandidatesPanelProps> = ({
     });
   }, [filteredList]);
 
+  const orderedCandidateEntries = useMemo(() => {
+    const out: Array<{ studentId: string; item: ExamCandidateItem }> = [];
+    const seen = new Set<string>();
+    for (const pg of groupedHierarchy) {
+      for (const bg of pg.batches) {
+        for (const sg of bg.semesters) {
+          for (const item of sg.items) {
+            if (!seen.has(item.studentId)) {
+              seen.add(item.studentId);
+              out.push({ studentId: item.studentId, item });
+            }
+          }
+        }
+      }
+    }
+    return out;
+  }, [groupedHierarchy]);
+
+  const activeCandIndex = useMemo(() => {
+    if (!activeCandId) return -1;
+    return orderedCandidateEntries.findIndex((entry) => entry.studentId === activeCandId);
+  }, [activeCandId, orderedCandidateEntries]);
+
+  const activeDrawerCandidate = useMemo(() => {
+    if (!activeCandId) return null;
+    return combinedByStudentId.get(activeCandId) || null;
+  }, [activeCandId, combinedByStudentId]);
+
+  const activeDrawerItem = useMemo(() => {
+    if (!activeCandId) return null;
+    if (activeCandIndex >= 0) return orderedCandidateEntries[activeCandIndex].item;
+    return activeList.find((item) => item.studentId === activeCandId) || null;
+  }, [activeCandId, activeCandIndex, activeList, orderedCandidateEntries]);
+
+  const handleOpenDrawer = useCallback(
+    (studentId: string, tab: 'details' | 'why') => {
+      updateCandidateQuery(
+        {
+          candId: studentId,
+          candTab: tab === 'why' ? 'why' : undefined,
+        },
+        {
+          push: true,
+          highlightId: studentId,
+          openGroups: Array.from(openKeys),
+        },
+      );
+    },
+    [openKeys, updateCandidateQuery],
+  );
+
+  const handleStepDrawerCandidate = useCallback(
+    (direction: -1 | 1) => {
+      if (activeCandIndex < 0) return;
+      const nextIdx = activeCandIndex + direction;
+      if (nextIdx < 0 || nextIdx >= orderedCandidateEntries.length) return;
+      const nextStuId = orderedCandidateEntries[nextIdx].studentId;
+      updateCandidateQuery(
+        {
+          candId: nextStuId,
+          candTab: activeCandTab === 'why' ? 'why' : undefined,
+        },
+        {
+          openGroups: Array.from(openKeys),
+        },
+      );
+    },
+    [activeCandIndex, activeCandTab, openKeys, orderedCandidateEntries, updateCandidateQuery],
+  );
+
+  const ackConflictCandidates = useMemo(
+    () => (payload?.combined || []).filter((c) => c.hasAckConflict),
+    [payload?.combined],
+  );
+
   const allHierarchyKeys = useMemo(() => {
     const keys: string[] = [];
     for (const p of groupedHierarchy) {
@@ -553,16 +695,56 @@ export const ExamCandidatesPanel: React.FC<ExamCandidatesPanelProps> = ({
     persistOpenKeys(new Set());
   };
 
-  const handleReconcilePayments = async () => {
+  const handleOpenReconcilePreview = async () => {
+    if (!activeNotifId) return;
+    setLoadingPreview(true);
+    try {
+      const preview = await previewReconcileNotification(activeNotifId);
+      setReconcileReason('');
+      setReconcilePreview(preview);
+    } catch {
+      // toast handled in context
+    } finally {
+      setLoadingPreview(false);
+    }
+  };
+
+  const handleApplyReconcile = async (e: React.FormEvent) => {
+    e.preventDefault();
     if (!activeNotifId) return;
     setReconciling(true);
     try {
-      const resp = await reconcileNotificationPayments(activeNotifId);
+      const resp = await reconcileNotificationPayments(
+        activeNotifId,
+        reconcileReason.trim() || undefined,
+      );
       setPayload(resp);
+      setReconcilePreview(null);
+      setReconcileReason('');
     } catch {
       // toast handled in context
     } finally {
       setReconciling(false);
+    }
+  };
+
+  const handleConfirmUndoReconcile = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const batch = payload?.latestReconcileBatch;
+    if (!batch || batch.undoneAt) return;
+    setUndoingBatch(true);
+    try {
+      await undoReconcileBatch(
+        batch.id,
+        undoReason.trim() || 'Undone from Candidates reconciliation bar',
+      );
+      setUndoModalOpen(false);
+      setUndoReason('');
+      await loadCandidates();
+    } catch {
+      // toast handled in context
+    } finally {
+      setUndoingBatch(false);
     }
   };
 
@@ -735,6 +917,27 @@ export const ExamCandidatesPanel: React.FC<ExamCandidatesPanelProps> = ({
     try {
       const resp = await issueExamAcknowledgement(activeNotifId, {
         studentId: comb.studentId,
+      });
+      setPayload(resp);
+      setIssuedAckOverride(resp.acknowledgement);
+      updateCandidateQuery(
+        { ackId: resp.acknowledgement.id },
+        { push: true, highlightId: comb.studentId, openGroups: Array.from(openKeys) },
+      );
+    } catch {
+      // toast handled in context
+    } finally {
+      setIssuingAckStuId(null);
+    }
+  };
+
+  const handleReissueAck = async (comb: CombinedExamCandidate, voidedAckId: string) => {
+    if (!activeNotifId) return;
+    setIssuingAckStuId(comb.studentId);
+    try {
+      const resp = await issueExamAcknowledgement(activeNotifId, {
+        studentId: comb.studentId,
+        replacesAckId: voidedAckId,
       });
       setPayload(resp);
       setIssuedAckOverride(resp.acknowledgement);
@@ -990,17 +1193,42 @@ export const ExamCandidatesPanel: React.FC<ExamCandidatesPanelProps> = ({
               {loading ? 'Refreshing...' : 'Refresh List'}
             </button>
             {canAddOrEdit && (
-              <button
-                type="button"
-                onClick={() => void handleReconcilePayments()}
-                disabled={reconciling || !activeNotifId}
-                className="inline-flex items-center gap-1 px-3 py-2 rounded-sm bg-light-tertiary-container text-light-on-tertiary-container font-label text-label-md cursor-pointer disabled:opacity-60"
-              >
-                <span className="material-symbols-outlined text-[16px]" aria-hidden="true">
-                  sync
-                </span>
-                <span>{reconciling ? 'Reconciling...' : 'Reconcile Fee Receipts'}</span>
-              </button>
+              <>
+                <button
+                  type="button"
+                  onClick={() => void handleOpenReconcilePreview()}
+                  disabled={loadingPreview || reconciling || !activeNotifId}
+                  className="inline-flex items-center gap-1 px-3 py-2 rounded-sm bg-light-tertiary-container text-light-on-tertiary-container font-label text-label-md cursor-pointer disabled:opacity-60"
+                >
+                  <span className="material-symbols-outlined text-[16px]" aria-hidden="true">
+                    sync
+                  </span>
+                  <span>
+                    {loadingPreview
+                      ? 'Checking...'
+                      : reconciling
+                        ? 'Applying...'
+                        : 'Reconcile Fee Receipts'}
+                  </span>
+                </button>
+                {payload?.latestReconcileBatch && !payload.latestReconcileBatch.undoneAt && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setUndoReason('');
+                      setUndoModalOpen(true);
+                    }}
+                    disabled={undoingBatch || loadingPreview || reconciling}
+                    title={`Undo reconcile batch applied at ${payload.latestReconcileBatch.createdAt}`}
+                    className="inline-flex items-center gap-1 px-3 py-2 rounded-sm border border-light-outline-variant bg-white text-light-primary hover:bg-light-surface-container-low font-label text-label-md cursor-pointer disabled:opacity-60"
+                  >
+                    <span className="material-symbols-outlined text-[16px]" aria-hidden="true">
+                      undo
+                    </span>
+                    <span>Undo Last Reconcile</span>
+                  </button>
+                )}
+              </>
             )}
           </div>
 
@@ -1015,6 +1243,26 @@ export const ExamCandidatesPanel: React.FC<ExamCandidatesPanelProps> = ({
               {(payload.summary.needsAttentionCount ?? 0) > 0 && (
                 <span className="px-2.5 py-1 rounded-xs bg-amber-100 text-amber-950 border border-amber-300 tabular-nums">
                   Needs Attention: {payload.summary.needsAttentionCount}
+                </span>
+              )}
+              {(payload.summary.overpaidCount ?? 0) > 0 && (
+                <span className="px-2.5 py-1 rounded-xs bg-amber-100 text-amber-950 border border-amber-400 tabular-nums">
+                  Unallocated / Overpaid: {payload.summary.overpaidCount}
+                </span>
+              )}
+              {(payload.summary.ackConflictCount ?? 0) > 0 && (
+                <span className="px-2.5 py-1 rounded-xs bg-red-100 text-red-950 border border-red-300 tabular-nums">
+                  Issued Ack Conflicts: {payload.summary.ackConflictCount}
+                </span>
+              )}
+              {(payload.summary.voidedAckMissingPaymentCount ?? 0) > 0 && (
+                <span className="px-2.5 py-1 rounded-xs bg-red-100 text-red-950 border border-red-400 tabular-nums">
+                  Voided Ack - Payment Missing: {payload.summary.voidedAckMissingPaymentCount}
+                </span>
+              )}
+              {(payload.summary.outOfWindowMatchCount ?? 0) > 0 && (
+                <span className="px-2.5 py-1 rounded-xs bg-amber-50 text-amber-950 border border-amber-400 tabular-nums">
+                  Out-of-Window Matches: {payload.summary.outOfWindowMatchCount}
                 </span>
               )}
               {(payload.summary.acknowledgementCount ?? 0) > 0 && (
@@ -1144,6 +1392,11 @@ export const ExamCandidatesPanel: React.FC<ExamCandidatesPanelProps> = ({
             >
               <option value="ALL">Show: All Candidates</option>
               <option value="NEEDS_ATTENTION">Show: Needs Attention</option>
+              <option value="UNALLOCATED_OVERPAID">Unallocated / Overpaid</option>
+              <option value="ACK_CONFLICT">Issued Ack Conflict</option>
+              <option value="ACK_VOIDED_PAYMENT_MISSING">
+                Acknowledgement voided - payment missing
+              </option>
               <option value="REGULAR_PAID_SUPP_PENDING">
                 Regular Paid / Supplementary Pending
               </option>
@@ -1247,6 +1500,108 @@ export const ExamCandidatesPanel: React.FC<ExamCandidatesPanelProps> = ({
           </div>
         )}
       </div>
+
+      {/* Missing Apply From Warning Banner */}
+      {payload &&
+        (payload.missingApplyFromWarning ||
+          !payload.notification.applyFrom ||
+          !payload.notification.paymentWindow?.isConfigured) && (
+          <div
+            role="alert"
+            className="px-4 py-3 rounded-sm bg-amber-50 border border-amber-400 text-amber-950 flex flex-wrap items-center justify-between gap-3"
+          >
+            <div className="flex items-center gap-2.5">
+              <span className="material-symbols-outlined text-[20px] text-amber-800 shrink-0" aria-hidden="true">
+                warning
+              </span>
+              <div className="font-body text-body-sm">
+                <strong className="font-label">Set Apply From to enable payment matching.</strong>{' '}
+                Without an Apply From date on this notification, incoming and synced receipts are not matched automatically.
+              </div>
+            </div>
+            <button
+              type="button"
+              onClick={onNavigateToNotifications}
+              className="px-3 py-1.5 rounded-sm bg-amber-200 hover:bg-amber-300 text-amber-950 border border-amber-400 font-label text-label-sm cursor-pointer shrink-0"
+            >
+              Configure Apply From
+            </button>
+          </div>
+        )}
+
+      {/* Permanent Needs Attention: Issued Ack conflicts & Payment cleanup report */}
+      {(cleanupReport?.hasImpact || ackConflictCandidates.length > 0) && (
+        <div className="flex flex-col gap-2">
+          {ackConflictCandidates.length > 0 && (
+            <div
+              role="alert"
+              className="px-4 py-3 rounded-sm bg-red-50 border border-red-300 text-red-950 flex flex-col gap-2"
+            >
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="flex items-center gap-2 font-label text-label-md text-red-950">
+                  <span className="material-symbols-outlined text-[19px] text-red-800" aria-hidden="true">
+                    gpp_maybe
+                  </span>
+                  <span>
+                    Needs Attention: Issued acknowledgement affected by payment cleanup ({ackConflictCandidates.length})
+                  </span>
+                </div>
+              </div>
+              <div className="flex flex-wrap gap-1.5">
+                {ackConflictCandidates.map((c) => (
+                  <button
+                    key={c.studentId}
+                    type="button"
+                    onClick={() => handleOpenDrawer(c.studentId, 'details')}
+                    className="px-2.5 py-1 rounded-xs bg-white border border-red-300 text-red-950 hover:bg-red-100 font-label text-label-sm cursor-pointer"
+                  >
+                    {c.regNo} · {c.fullName}
+                    {c.acknowledgement ? ` (${c.acknowledgement.acknowledgementNo})` : ''}
+                  </button>
+                ))}
+              </div>
+            </div>
+          )}
+
+          {cleanupReport?.hasImpact && (
+            <div className="px-4 py-3 rounded-sm bg-light-surface-container-lowest border border-light-outline-variant flex flex-wrap items-center justify-between gap-3">
+              <div className="flex items-center gap-2.5">
+                <span className="material-symbols-outlined text-[20px] text-light-primary shrink-0" aria-hidden="true">
+                  summarize
+                </span>
+                <div className="font-body text-body-sm text-light-on-surface">
+                  <strong className="font-label text-light-primary">Payment cleanup report</strong>{' '}
+                  ·{' '}
+                  <span className="tabular-nums">
+                    {cleanupReport.receiptsHistoricalCount} receipt(s) set Historical,{' '}
+                    {cleanupReport.studentsChangedCount} student(s) changed status
+                    {cleanupReport.issuedAckConflicts.length > 0
+                      ? `, ${cleanupReport.issuedAckConflicts.length} Issued Ack conflict(s)`
+                      : ''}
+                  </span>
+                </div>
+              </div>
+              <div className="flex items-center gap-2 shrink-0">
+                <button
+                  type="button"
+                  onClick={() => setLocalCleanupModalOpen(true)}
+                  className="px-3 py-1.5 rounded-sm bg-light-primary text-light-on-primary font-label text-label-sm cursor-pointer"
+                >
+                  View report
+                </button>
+                <button
+                  type="button"
+                  disabled={exportingCleanupCsv}
+                  onClick={() => void handleExportCleanupCsv()}
+                  className="px-3 py-1.5 rounded-sm border border-light-outline-variant bg-light-surface-container-low text-light-primary font-label text-label-sm cursor-pointer disabled:opacity-60"
+                >
+                  {exportingCleanupCsv ? 'Exporting...' : 'Export CSV'}
+                </button>
+              </div>
+            </div>
+          )}
+        </div>
+      )}
 
       {loadError && (
         <div
@@ -1410,13 +1765,21 @@ export const ExamCandidatesPanel: React.FC<ExamCandidatesPanelProps> = ({
                                                 <tr
                                                   key={`${c.studentId}-${c.kind}-${c.regularSemester ?? 0}`}
                                                   data-nav-row-id={c.studentId}
-                                                  className="align-top hover:bg-light-surface-container-low/40"
+                                                  onClick={(e) => {
+                                                    const target = e.target as HTMLElement | null;
+                                                    if (target?.closest('button, a, input, select, label')) {
+                                                      return;
+                                                    }
+                                                    handleOpenDrawer(c.studentId, 'details');
+                                                  }}
+                                                  className="align-top hover:bg-light-surface-container-low/40 cursor-pointer"
                                                 >
                                                   <td className="px-3 py-2.5 min-w-[215px]">
                                                     <div className="flex flex-wrap items-center gap-1.5">
                                                       <button
                                                         type="button"
-                                                        onClick={() =>
+                                                        onClick={(e) => {
+                                                          e.stopPropagation();
                                                           navigate('student-details', {
                                                             studentId: c.studentId,
                                                             rowId: c.studentId,
@@ -1424,8 +1787,8 @@ export const ExamCandidatesPanel: React.FC<ExamCandidatesPanelProps> = ({
                                                             peerStudentIds: filteredList.map(
                                                               (item) => item.studentId,
                                                             ),
-                                                          })
-                                                        }
+                                                          });
+                                                        }}
                                                         className="font-label text-label-md text-light-primary hover:underline text-left cursor-pointer"
                                                       >
                                                         {c.fullName}
@@ -1472,7 +1835,10 @@ export const ExamCandidatesPanel: React.FC<ExamCandidatesPanelProps> = ({
                                                           <div className="flex items-center gap-1">
                                                             <button
                                                               type="button"
-                                                              onClick={() => openOverride(c)}
+                                                              onClick={(e) => {
+                                                                e.stopPropagation();
+                                                                openOverride(c);
+                                                              }}
                                                               className="text-label-sm font-label text-light-primary underline cursor-pointer"
                                                             >
                                                               Override
@@ -1480,9 +1846,10 @@ export const ExamCandidatesPanel: React.FC<ExamCandidatesPanelProps> = ({
                                                             {c.semesterOverridden && (
                                                               <button
                                                                 type="button"
-                                                                onClick={() =>
-                                                                  void handleClearOverride(c)
-                                                                }
+                                                                onClick={(e) => {
+                                                                  e.stopPropagation();
+                                                                  void handleClearOverride(c);
+                                                                }}
                                                                 className="text-label-sm font-label text-red-700 underline cursor-pointer"
                                                               >
                                                                 Reset
@@ -1522,6 +1889,7 @@ export const ExamCandidatesPanel: React.FC<ExamCandidatesPanelProps> = ({
                                                                       savingSelStuId === c.studentId
                                                                     }
                                                                     aria-label={`Select ${p.paperCode} for supplementary fee`}
+                                                                    onClick={(e) => e.stopPropagation()}
                                                                     onChange={() =>
                                                                       void handleToggleSupplementaryPaper(
                                                                         c,
@@ -1593,14 +1961,15 @@ export const ExamCandidatesPanel: React.FC<ExamCandidatesPanelProps> = ({
                                                                 p.paperType === 'optional' && (
                                                                   <button
                                                                     type="button"
-                                                                    onClick={() =>
+                                                                    onClick={(e) => {
+                                                                      e.stopPropagation();
                                                                       openExceptionModalForPaper(
                                                                         c,
                                                                         p.semester,
                                                                         p.optionalGroup,
                                                                         p.paperCode,
-                                                                      )
-                                                                    }
+                                                                      );
+                                                                    }}
                                                                     className="text-label-sm font-label text-light-primary hover:underline cursor-pointer"
                                                                   >
                                                                     Change (Exception)
@@ -1610,15 +1979,16 @@ export const ExamCandidatesPanel: React.FC<ExamCandidatesPanelProps> = ({
                                                                 canEdit && (
                                                                   <button
                                                                     type="button"
-                                                                    onClick={() =>
+                                                                    onClick={(e) => {
+                                                                      e.stopPropagation();
                                                                       void handleRemoveOrRevertPaper(
                                                                         c,
                                                                         p.semester,
                                                                         p.paperCode,
                                                                         p.paperName,
                                                                         p.manualAdjustmentId,
-                                                                      )
-                                                                    }
+                                                                      );
+                                                                    }}
                                                                     className="text-label-sm font-label text-red-700 hover:underline cursor-pointer"
                                                                   >
                                                                     {p.manualAdjustmentId
@@ -1643,6 +2013,7 @@ export const ExamCandidatesPanel: React.FC<ExamCandidatesPanelProps> = ({
                                                           <select
                                                             defaultValue=""
                                                             disabled={!canAddOrEdit}
+                                                            onClick={(e) => e.stopPropagation()}
                                                             onChange={(e) =>
                                                               void handleSelectOptional(
                                                                 c,
@@ -1671,14 +2042,15 @@ export const ExamCandidatesPanel: React.FC<ExamCandidatesPanelProps> = ({
                                                         <div>
                                                           <button
                                                             type="button"
-                                                            onClick={() =>
+                                                            onClick={(e) => {
+                                                              e.stopPropagation();
                                                               openAddArrearForStudent({
                                                                 studentId: c.studentId,
                                                                 studentName: c.fullName,
                                                                 regNo: c.regNo,
                                                                 courseKey: c.courseKey,
-                                                              })
-                                                            }
+                                                              });
+                                                            }}
                                                             className="text-label-sm font-label text-light-primary hover:underline cursor-pointer"
                                                           >
                                                             + Add Arrear Paper
@@ -1734,8 +2106,14 @@ export const ExamCandidatesPanel: React.FC<ExamCandidatesPanelProps> = ({
 
                                                   <td className="px-3 py-2.5 whitespace-nowrap">
                                                     <div className="flex flex-col items-start gap-1">
-                                                      <span
-                                                        className={`px-2 py-0.5 rounded-xs border font-label text-label-sm ${
+                                                      <button
+                                                        type="button"
+                                                        onClick={(e) => {
+                                                          e.stopPropagation();
+                                                          handleOpenDrawer(c.studentId, 'why');
+                                                        }}
+                                                        title="Click to inspect why this payment status applies"
+                                                        className={`px-2 py-0.5 rounded-xs border font-label text-label-sm cursor-pointer hover:underline ${
                                                           c.combinedDisplayStatus === 'Paid' ||
                                                           c.combinedDisplayStatus ===
                                                             'Acknowledged' ||
@@ -1751,7 +2129,7 @@ export const ExamCandidatesPanel: React.FC<ExamCandidatesPanelProps> = ({
                                                       >
                                                         {c.combinedDisplayStatus ||
                                                           c.registrationStatus}
-                                                      </span>
+                                                      </button>
                                                       {c.pendingBadge && (
                                                         <span className="px-1.5 py-0.5 rounded-xs bg-amber-100 text-amber-950 border border-amber-300 font-label text-[11px]">
                                                           {c.pendingBadge}
@@ -1760,6 +2138,55 @@ export const ExamCandidatesPanel: React.FC<ExamCandidatesPanelProps> = ({
                                                       {!c.pendingBadge && isPartial && (
                                                         <span className="px-1.5 py-0.5 rounded-xs bg-amber-100 text-amber-900 border border-amber-300 font-label text-[11px]">
                                                           Partial
+                                                        </span>
+                                                      )}
+                                                      {(c.hasOverpaymentWarning ||
+                                                        (comb?.unallocatedSurplusAmount ?? 0) >
+                                                          0) && (
+                                                        <span
+                                                          title="In-window receipt balance exceeds allocated fee due; check Fee Counter Ledger."
+                                                          className="px-1.5 py-0.5 rounded-xs bg-amber-100 text-amber-950 border border-amber-400 font-label text-[11px]"
+                                                        >
+                                                          Unallocated / Overpaid (
+                                                          {formatInr(
+                                                            c.unallocatedSurplusAmount ??
+                                                              comb?.unallocatedSurplusAmount ??
+                                                              0,
+                                                          )}
+                                                          )
+                                                        </span>
+                                                      )}
+                                                      {(c.hasAckConflict || comb?.hasAckConflict) && (
+                                                        <span
+                                                          title={
+                                                            c.ackConflictReason ||
+                                                            comb?.ackConflictReason ||
+                                                            'Issued acknowledgement blocks automatic payment or fee adjustment.'
+                                                          }
+                                                          className="px-1.5 py-0.5 rounded-xs bg-red-100 text-red-950 border border-red-300 font-label text-[11px]"
+                                                        >
+                                                          Issued Ack Conflict
+                                                        </span>
+                                                      )}
+                                                      {(c.hasOutOfWindowMatch ||
+                                                        comb?.hasOutOfWindowMatch) && (
+                                                        <span
+                                                          title="Receipt allocation is outside the notification payment window. Run Reconcile Fee Receipts to review."
+                                                          className="px-1.5 py-0.5 rounded-xs bg-amber-50 text-amber-950 border border-amber-400 font-label text-[11px]"
+                                                        >
+                                                          Out-of-Window Match
+                                                        </span>
+                                                      )}
+                                                      {(c.hasVoidedAckMissingPayment ||
+                                                        comb?.hasVoidedAckMissingPayment) && (
+                                                        <span
+                                                          title={
+                                                            comb?.voidedAcknowledgement?.voidReason ||
+                                                            'Previous Issued acknowledgement was voided due to deleted/missing payment.'
+                                                          }
+                                                          className="px-1.5 py-0.5 rounded-xs bg-red-100 text-red-950 border border-red-400 font-label text-[11px]"
+                                                        >
+                                                          Acknowledgement voided - payment missing
                                                         </span>
                                                       )}
                                                     </div>
@@ -1771,7 +2198,8 @@ export const ExamCandidatesPanel: React.FC<ExamCandidatesPanelProps> = ({
                                                         {comb?.acknowledgement ? (
                                                           <button
                                                             type="button"
-                                                            onClick={() =>
+                                                            onClick={(e) => {
+                                                              e.stopPropagation();
                                                               updateCandidateQuery(
                                                                 { ackId: comb.acknowledgement!.id },
                                                                 {
@@ -1779,8 +2207,8 @@ export const ExamCandidatesPanel: React.FC<ExamCandidatesPanelProps> = ({
                                                                   highlightId: c.studentId,
                                                                   openGroups: Array.from(openKeys),
                                                                 },
-                                                              )
-                                                            }
+                                                              );
+                                                            }}
                                                             className="px-2 py-1 rounded-xs bg-light-primary text-light-on-primary font-label text-label-sm cursor-pointer"
                                                           >
                                                             Ack{' '}
@@ -1792,24 +2220,47 @@ export const ExamCandidatesPanel: React.FC<ExamCandidatesPanelProps> = ({
                                                           canAddOrEdit &&
                                                           comb &&
                                                           (comb.overallStatus === 'Paid' ? (
-                                                            <button
-                                                              type="button"
-                                                              disabled={
-                                                                issuingAckStuId === c.studentId
-                                                              }
-                                                              onClick={() =>
-                                                                void handleIssueAckDirect(comb)
-                                                              }
-                                                              className="px-2 py-1 rounded-xs bg-emerald-700 text-white font-label text-label-sm cursor-pointer disabled:opacity-50"
-                                                            >
-                                                              {issuingAckStuId === c.studentId
-                                                                ? 'Issuing...'
-                                                                : 'Issue Ack'}
-                                                            </button>
+                                                            comb.voidedAcknowledgement ? (
+                                                              <button
+                                                                type="button"
+                                                                disabled={
+                                                                  issuingAckStuId === c.studentId
+                                                                }
+                                                                onClick={(e) => {
+                                                                  e.stopPropagation();
+                                                                  void handleReissueAck(
+                                                                    comb,
+                                                                    comb.voidedAcknowledgement!.id,
+                                                                  );
+                                                                }}
+                                                                className="px-2 py-1 rounded-xs bg-[#002147] text-[#c9a227] border border-[#c9a227] font-label text-label-sm cursor-pointer disabled:opacity-50"
+                                                              >
+                                                                {issuingAckStuId === c.studentId
+                                                                  ? 'Reissuing...'
+                                                                  : 'Reissue Ack'}
+                                                              </button>
+                                                            ) : (
+                                                              <button
+                                                                type="button"
+                                                                disabled={
+                                                                  issuingAckStuId === c.studentId
+                                                                }
+                                                                onClick={(e) => {
+                                                                  e.stopPropagation();
+                                                                  void handleIssueAckDirect(comb);
+                                                                }}
+                                                                className="px-2 py-1 rounded-xs bg-emerald-700 text-white font-label text-label-sm cursor-pointer disabled:opacity-50"
+                                                              >
+                                                                {issuingAckStuId === c.studentId
+                                                                  ? 'Issuing...'
+                                                                  : 'Issue Ack'}
+                                                              </button>
+                                                            )
                                                           ) : (
                                                             <button
                                                               type="button"
-                                                              onClick={() => {
+                                                              onClick={(e) => {
+                                                                e.stopPropagation();
                                                                 setPartialAckReason('');
                                                                 setPartialAckModal(comb);
                                                               }}
@@ -1821,7 +2272,8 @@ export const ExamCandidatesPanel: React.FC<ExamCandidatesPanelProps> = ({
                                                         )}
                                                         <button
                                                           type="button"
-                                                          onClick={() =>
+                                                          onClick={(e) => {
+                                                            e.stopPropagation();
                                                             navigate('student-details', {
                                                               studentId: c.studentId,
                                                               rowId: c.studentId,
@@ -1829,8 +2281,8 @@ export const ExamCandidatesPanel: React.FC<ExamCandidatesPanelProps> = ({
                                                               peerStudentIds: filteredList.map(
                                                                 (item) => item.studentId,
                                                               ),
-                                                            })
-                                                          }
+                                                            });
+                                                          }}
                                                           className="px-2.5 py-1 rounded-xs border border-light-outline-variant font-label text-label-sm text-light-primary hover:bg-light-surface-container-low cursor-pointer"
                                                         >
                                                           Profile
@@ -1841,6 +2293,16 @@ export const ExamCandidatesPanel: React.FC<ExamCandidatesPanelProps> = ({
                                                           {comb.acknowledgement.acknowledgementNo}
                                                         </span>
                                                       )}
+                                                      {!comb?.acknowledgement &&
+                                                        comb?.voidedAcknowledgement && (
+                                                          <span className="font-mono text-[10px] text-red-800">
+                                                            Voided:{' '}
+                                                            {
+                                                              comb.voidedAcknowledgement
+                                                                .acknowledgementNo
+                                                            }
+                                                          </span>
+                                                        )}
                                                     </div>
                                                   </td>
                                                 </tr>
@@ -2306,6 +2768,332 @@ export const ExamCandidatesPanel: React.FC<ExamCandidatesPanelProps> = ({
         </div>
       )}
 
+      {/* Reconcile Fee Receipts Preview & Confirm Modal */}
+      {reconcilePreview && (
+        <div
+          role="dialog"
+          aria-modal="true"
+          className="fixed inset-0 z-50 bg-black/50 flex items-center justify-center p-4"
+        >
+          <form
+            onSubmit={handleApplyReconcile}
+            className="w-full max-w-4xl max-h-[90vh] overflow-y-auto rounded-sm bg-light-surface-container-lowest border border-light-outline-variant p-5 flex flex-col gap-4"
+          >
+            <div className="flex items-start justify-between border-b border-light-outline-variant pb-3">
+              <div>
+                <h3 className="font-title text-title-md text-light-primary">
+                  Reconcile Fee Receipts Preview
+                </h3>
+                <p className="font-body text-body-sm text-light-on-surface-variant">
+                  {reconcilePreview.notificationTitle} · Payment Window:{' '}
+                  {reconcilePreview.isWindowConfigured
+                    ? `${reconcilePreview.applyFrom} → ${reconcilePreview.windowEndDate}`
+                    : 'Not configured (Set Apply From — all auto allocations would unlink)'}
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setReconcilePreview(null)}
+                className="text-light-on-surface-variant hover:text-light-on-surface cursor-pointer"
+              >
+                <span className="material-symbols-outlined">close</span>
+              </button>
+            </div>
+
+            {!reconcilePreview.isWindowConfigured && (
+              <div
+                role="alert"
+                className="px-3 py-2 rounded-xs bg-amber-50 border border-amber-400 font-body text-body-sm text-amber-950"
+              >
+                <strong>Set Apply From to enable payment matching.</strong> Because Apply From is empty, running reconcile will unlink auto allocations and will not count new receipts automatically.
+              </div>
+            )}
+
+            {/* Summary KPIs */}
+            <div className="grid grid-cols-2 sm:grid-cols-4 gap-2.5">
+              <div className="p-3 rounded-xs bg-light-surface-container-low border border-light-outline-variant">
+                <div className="font-label text-label-sm text-light-on-surface-variant">
+                  Becoming Historical
+                </div>
+                <div className="font-title text-title-md text-amber-900 tabular-nums">
+                  {reconcilePreview.receiptsBecomingHistorical}
+                </div>
+              </div>
+              <div className="p-3 rounded-xs bg-light-surface-container-low border border-light-outline-variant">
+                <div className="font-label text-label-sm text-light-on-surface-variant">
+                  Auto Receipts Allocated
+                </div>
+                <div className="font-title text-title-md text-emerald-800 tabular-nums">
+                  {reconcilePreview.receiptsAllocatedCount}
+                </div>
+              </div>
+              <div className="p-3 rounded-xs bg-light-surface-container-low border border-light-outline-variant">
+                <div className="font-label text-label-sm text-light-on-surface-variant">
+                  Paid → Not Paid
+                </div>
+                <div className="font-title text-title-md text-red-800 tabular-nums">
+                  {reconcilePreview.studentsPaidToNotPaid}
+                </div>
+              </div>
+              <div className="p-3 rounded-xs bg-light-surface-container-low border border-light-outline-variant">
+                <div className="font-label text-label-sm text-light-on-surface-variant">
+                  Not Paid → Paid
+                </div>
+                <div className="font-title text-title-md text-emerald-800 tabular-nums">
+                  {reconcilePreview.studentsNotPaidToPaid}
+                </div>
+              </div>
+            </div>
+
+            {/* Summary Lines */}
+            <div className="p-3 rounded-xs bg-light-surface-container-low border border-light-outline-variant">
+              <div className="font-label text-label-sm text-light-primary mb-1">
+                Impact Summary
+              </div>
+              {reconcilePreview.summaryLines.length === 0 ? (
+                <div className="font-body text-body-sm text-light-on-surface-variant">
+                  0 changes required. All fee counter receipts and student registrations are already up to date.
+                </div>
+              ) : (
+                <ul className="list-disc pl-5 flex flex-col gap-0.5 font-body text-body-sm text-light-on-surface">
+                  {reconcilePreview.summaryLines.map((line, idx) => (
+                    <li key={idx}>{line}</li>
+                  ))}
+                </ul>
+              )}
+            </div>
+
+            {/* Protected Issued Acknowledgements Conflicts */}
+            {reconcilePreview.issuedAckConflicts.length > 0 && (
+              <div className="p-3 rounded-xs bg-red-50 border border-red-300 flex flex-col gap-2">
+                <div className="font-label text-label-md text-red-950">
+                  Protected Issued Acknowledgements ({reconcilePreview.issuedAckConflicts.length}) — Left Untouched
+                </div>
+                <div className="overflow-x-auto">
+                  <table className="w-full text-left border-collapse font-body text-body-sm">
+                    <thead>
+                      <tr className="border-b border-red-200 text-red-900 font-label text-label-sm">
+                        <th className="py-1 pr-3">Roll No</th>
+                        <th className="py-1 pr-3">Student</th>
+                        <th className="py-1 pr-3">Ack No</th>
+                        <th className="py-1">Conflict</th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-red-200/70">
+                      {reconcilePreview.issuedAckConflicts.map((conflict) => (
+                        <tr key={conflict.studentId}>
+                          <td className="py-1.5 pr-3 font-mono">{conflict.rollNo}</td>
+                          <td className="py-1.5 pr-3">{conflict.fullName}</td>
+                          <td className="py-1.5 pr-3 font-mono">{conflict.acknowledgementNo}</td>
+                          <td className="py-1.5 text-red-900">{conflict.reason}</td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+              </div>
+            )}
+
+            {/* Affected Receipts Table */}
+            {reconcilePreview.affectedReceipts.length > 0 && (
+              <div className="flex flex-col gap-1.5">
+                <div className="font-label text-label-md text-light-primary">
+                  Affected Receipts ({reconcilePreview.affectedReceipts.length})
+                </div>
+                <div className="max-h-48 overflow-y-auto border border-light-outline-variant rounded-xs">
+                  <table className="w-full text-left border-collapse font-body text-body-sm">
+                    <thead className="bg-light-surface-container-low border-b border-light-outline-variant font-label text-label-sm text-light-on-surface-variant sticky top-0">
+                      <tr>
+                        <th className="px-2.5 py-1.5">Receipt</th>
+                        <th className="px-2.5 py-1.5">Date</th>
+                        <th className="px-2.5 py-1.5">Roll No</th>
+                        <th className="px-2.5 py-1.5 text-right">Allocation</th>
+                        <th className="px-2.5 py-1.5">Action</th>
+                        <th className="px-2.5 py-1.5">Reason</th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-light-outline-variant">
+                      {reconcilePreview.affectedReceipts.map((r, i) => (
+                        <tr key={`${r.examFeeId}-${r.action}-${i}`}>
+                          <td className="px-2.5 py-1.5 font-mono">
+                            {r.receiptNo || r.receiptId}
+                          </td>
+                          <td className="px-2.5 py-1.5 font-mono tabular-nums">
+                            {r.receiptDate || '—'}
+                          </td>
+                          <td className="px-2.5 py-1.5 font-mono">{r.rollNo}</td>
+                          <td className="px-2.5 py-1.5 text-right font-mono tabular-nums">
+                            {formatInr(r.currentAllocatedAmount)} → {formatInr(r.nextAllocatedAmount)}
+                          </td>
+                          <td className="px-2.5 py-1.5">
+                            <span
+                              className={`px-1.5 py-0.5 rounded-xs font-label text-[11px] ${
+                                r.action === 'unlink'
+                                  ? 'bg-red-100 text-red-900'
+                                  : r.action === 'trim'
+                                    ? 'bg-amber-100 text-amber-900'
+                                    : 'bg-emerald-100 text-emerald-900'
+                              }`}
+                            >
+                              {r.action}
+                              {r.nextClassification === 'Historical' ? ' → Historical' : ''}
+                            </span>
+                          </td>
+                          <td className="px-2.5 py-1.5 text-light-on-surface-variant">
+                            {r.reason}
+                          </td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+              </div>
+            )}
+
+            {/* Affected Students Table */}
+            {reconcilePreview.affectedStudents.length > 0 && (
+              <div className="flex flex-col gap-1.5">
+                <div className="font-label text-label-md text-light-primary">
+                  Affected Students ({reconcilePreview.affectedStudents.length})
+                </div>
+                <div className="max-h-48 overflow-y-auto border border-light-outline-variant rounded-xs">
+                  <table className="w-full text-left border-collapse font-body text-body-sm">
+                    <thead className="bg-light-surface-container-low border-b border-light-outline-variant font-label text-label-sm text-light-on-surface-variant sticky top-0">
+                      <tr>
+                        <th className="px-2.5 py-1.5">Roll No</th>
+                        <th className="px-2.5 py-1.5">Student</th>
+                        <th className="px-2.5 py-1.5 text-right">Due</th>
+                        <th className="px-2.5 py-1.5 text-right">Fee Paid</th>
+                        <th className="px-2.5 py-1.5">Status Transition</th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-light-outline-variant">
+                      {reconcilePreview.affectedStudents.map((s) => (
+                        <tr key={s.studentId}>
+                          <td className="px-2.5 py-1.5 font-mono">{s.rollNo}</td>
+                          <td className="px-2.5 py-1.5">{s.fullName}</td>
+                          <td className="px-2.5 py-1.5 text-right font-mono tabular-nums">
+                            {formatInr(s.feeDue)}
+                          </td>
+                          <td className="px-2.5 py-1.5 text-right font-mono tabular-nums">
+                            {formatInr(s.previousFeePaid)} → {formatInr(s.nextFeePaid)}
+                          </td>
+                          <td className="px-2.5 py-1.5 font-label text-label-sm">
+                            {s.previousStatus} → {s.nextStatus}
+                          </td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+              </div>
+            )}
+
+            {reconcilePreview.hasChanges && (
+              <label className="flex flex-col gap-1">
+                <span className="font-label text-label-sm text-light-on-surface-variant">
+                  Note / Reason (optional, saved in Undo history &amp; audit log)
+                </span>
+                <input
+                  type="text"
+                  value={reconcileReason}
+                  onChange={(e) => setReconcileReason(e.target.value)}
+                  placeholder="e.g. Applying Apply From payment window cutoff for Nov/Dec 2026 session"
+                  className="px-3 py-1.5 rounded-sm border border-light-outline-variant bg-white font-body text-body-sm"
+                />
+              </label>
+            )}
+
+            <div className="flex items-center justify-end gap-2 pt-2 border-t border-light-outline-variant">
+              <button
+                type="button"
+                onClick={() => setReconcilePreview(null)}
+                className="px-3.5 py-1.5 rounded-sm border border-light-outline-variant font-label text-label-md cursor-pointer"
+              >
+                Close
+              </button>
+              <button
+                type="submit"
+                disabled={
+                  reconciling ||
+                  !reconcilePreview.hasChanges ||
+                  payload?.notification.status === 'closed'
+                }
+                title={
+                  payload?.notification.status === 'closed'
+                    ? 'Closed notifications have frozen allocations'
+                    : !reconcilePreview.hasChanges
+                      ? 'No changes to apply'
+                      : 'Apply reconciliation changes (can be undone)'
+                }
+                className="px-4 py-1.5 rounded-sm bg-light-primary text-light-on-primary font-label text-label-md cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed"
+              >
+                {reconciling ? 'Applying Reconcile...' : 'Apply Reconcile'}
+              </button>
+            </div>
+          </form>
+        </div>
+      )}
+
+      {/* Undo Last Reconcile Confirmation Modal */}
+      {undoModalOpen && payload?.latestReconcileBatch && (
+        <div
+          role="dialog"
+          aria-modal="true"
+          className="fixed inset-0 z-50 bg-black/50 flex items-center justify-center p-4"
+        >
+          <form
+            onSubmit={handleConfirmUndoReconcile}
+            className="w-full max-w-md rounded-sm bg-light-surface-container-lowest border border-light-outline-variant p-5 flex flex-col gap-3"
+          >
+            <h3 className="font-title text-title-md text-light-primary">
+              Undo Last Reconcile
+            </h3>
+            <p className="font-body text-body-sm text-light-on-surface-variant">
+              Restore all allocations and registration fee totals modified in batch{' '}
+              <span className="font-mono">{payload.latestReconcileBatch.id}</span> (applied{' '}
+              {new Date(payload.latestReconcileBatch.createdAt).toLocaleString('en-IN')})?
+            </p>
+            {payload.latestReconcileBatch.summaryLines.length > 0 && (
+              <div className="px-2.5 py-1.5 rounded-xs bg-light-surface-container-low border border-light-outline-variant font-body text-body-sm">
+                {payload.latestReconcileBatch.summaryLines.join(' · ')}
+              </div>
+            )}
+            {payload.latestReconcileBatch.reason && (
+              <div className="px-2.5 py-1.5 rounded-xs bg-light-surface-container-low border border-light-outline-variant font-body text-body-sm">
+                Batch note: {payload.latestReconcileBatch.reason}
+              </div>
+            )}
+            <label className="flex flex-col gap-1">
+              <span className="font-label text-label-md">Reason (optional)</span>
+              <input
+                type="text"
+                value={undoReason}
+                onChange={(e) => setUndoReason(e.target.value)}
+                placeholder="e.g. Need to adjust Apply From date first"
+                className="px-3 py-2 rounded-sm border border-light-outline-variant bg-white font-body text-body-sm"
+              />
+            </label>
+            <div className="flex justify-end gap-2 pt-2">
+              <button
+                type="button"
+                onClick={() => setUndoModalOpen(false)}
+                className="px-3.5 py-1.5 rounded-sm border border-light-outline-variant font-label text-label-md cursor-pointer"
+              >
+                Cancel
+              </button>
+              <button
+                type="submit"
+                disabled={undoingBatch}
+                className="px-3.5 py-1.5 rounded-sm bg-light-primary text-light-on-primary font-label text-label-md cursor-pointer disabled:opacity-60"
+              >
+                {undoingBatch ? 'Restoring...' : 'Confirm Undo'}
+              </button>
+            </div>
+          </form>
+        </div>
+      )}
+
       {/* Combined Printable & Voidable Acknowledgement Modal */}
       <ExamAcknowledgementModal
         acknowledgement={activeAckModal}
@@ -2314,6 +3102,224 @@ export const ExamCandidatesPanel: React.FC<ExamCandidatesPanelProps> = ({
         canVoid={canEdit}
         onClose={() => goBack('exams/candidates')}
         onVoid={handleVoidOrReissueAck}
+      />
+
+      {/* Payment Cleanup Report Modal */}
+      {cleanupReportOpen && cleanupReport && (
+        <div
+          role="dialog"
+          aria-modal="true"
+          aria-label="Payment Cleanup Report"
+          className="fixed inset-0 z-50 bg-black/50 flex items-center justify-center p-4"
+          onClick={(e) => {
+            if (e.target === e.currentTarget) closeCleanupReport();
+          }}
+        >
+          <div className="w-full max-w-4xl max-h-[90vh] overflow-y-auto rounded-sm bg-light-surface-container-lowest border border-light-outline-variant p-5 flex flex-col gap-4">
+            <div className="flex items-start justify-between border-b border-light-outline-variant pb-3 gap-3">
+              <div>
+                <h3 className="font-title text-title-md text-light-primary">
+                  Payment Cleanup Report
+                </h3>
+                <p className="font-body text-body-sm text-light-on-surface-variant">
+                  Run {cleanupReport.runId} · Completed{' '}
+                  {new Date(cleanupReport.ranAt).toLocaleString('en-IN')}
+                </p>
+              </div>
+              <div className="flex items-center gap-2 shrink-0">
+                <button
+                  type="button"
+                  disabled={exportingCleanupCsv}
+                  onClick={() => void handleExportCleanupCsv()}
+                  className="px-3 py-1.5 rounded-sm bg-light-primary text-light-on-primary font-label text-label-sm cursor-pointer disabled:opacity-60"
+                >
+                  {exportingCleanupCsv ? 'Exporting...' : 'Export CSV'}
+                </button>
+                <button
+                  type="button"
+                  onClick={closeCleanupReport}
+                  aria-label="Close cleanup report"
+                  className="text-light-on-surface-variant hover:text-light-on-surface cursor-pointer"
+                >
+                  <span className="material-symbols-outlined">close</span>
+                </button>
+              </div>
+            </div>
+
+            <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
+              <div className="p-3 rounded-xs bg-light-surface-container-low border border-light-outline-variant">
+                <div className="font-label text-label-sm text-light-on-surface-variant">
+                  Receipts Set Historical
+                </div>
+                <div className="font-title text-title-md text-light-primary tabular-nums">
+                  {cleanupReport.receiptsHistoricalCount}
+                </div>
+              </div>
+              <div className="p-3 rounded-xs bg-light-surface-container-low border border-light-outline-variant">
+                <div className="font-label text-label-sm text-light-on-surface-variant">
+                  Students Changed Status
+                </div>
+                <div className="font-title text-title-md text-amber-900 tabular-nums">
+                  {cleanupReport.studentsChangedCount}
+                </div>
+              </div>
+              <div className="p-3 rounded-xs bg-light-surface-container-low border border-light-outline-variant">
+                <div className="font-label text-label-sm text-light-on-surface-variant">
+                  Issued Ack Conflicts
+                </div>
+                <div className="font-title text-title-md text-red-800 tabular-nums">
+                  {cleanupReport.issuedAckConflicts.length}
+                </div>
+              </div>
+            </div>
+
+            {cleanupReport.issuedAckConflicts.length > 0 && (
+              <div className="p-3 rounded-xs bg-red-50 border border-red-300 flex flex-col gap-2">
+                <div className="font-label text-label-md text-red-950">
+                  Issued acknowledgement affected by payment cleanup ({cleanupReport.issuedAckConflicts.length})
+                </div>
+                <div className="overflow-x-auto">
+                  <table className="w-full text-left border-collapse font-body text-body-sm">
+                    <thead>
+                      <tr className="border-b border-red-200 text-red-900 font-label text-label-sm">
+                        <th className="py-1 pr-3">Roll No</th>
+                        <th className="py-1 pr-3">Full Name</th>
+                        <th className="py-1 pr-3">Notification</th>
+                        <th className="py-1 pr-3">Ack No</th>
+                        <th className="py-1">Conflict</th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-red-200/70">
+                      {cleanupReport.issuedAckConflicts.map((c) => (
+                        <tr key={`${c.notificationId}-${c.studentId}-${c.allocationId}`}>
+                          <td className="py-1.5 pr-3 font-mono">{c.rollNo}</td>
+                          <td className="py-1.5 pr-3">{c.fullName}</td>
+                          <td className="py-1.5 pr-3">{c.notificationTitle}</td>
+                          <td className="py-1.5 pr-3 font-mono">{c.acknowledgementNo}</td>
+                          <td className="py-1.5 text-red-900">{c.reason}</td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+              </div>
+            )}
+
+            <div className="flex flex-col gap-1.5">
+              <div className="font-label text-label-md text-light-primary">
+                Affected Students ({cleanupReport.affectedStudents.length})
+              </div>
+              {cleanupReport.affectedStudents.length === 0 ? (
+                <div className="p-4 rounded-xs border border-light-outline-variant font-body text-body-sm text-light-on-surface-variant">
+                  No student totals changed during startup cleanup.
+                </div>
+              ) : (
+                <div className="max-h-72 overflow-y-auto border border-light-outline-variant rounded-xs">
+                  <table className="w-full text-left border-collapse font-body text-body-sm">
+                    <thead className="bg-light-surface-container-low border-b border-light-outline-variant font-label text-label-sm text-light-on-surface-variant sticky top-0">
+                      <tr>
+                        <th className="px-2.5 py-1.5">Roll No</th>
+                        <th className="px-2.5 py-1.5">Full Name</th>
+                        <th className="px-2.5 py-1.5">Notification</th>
+                        <th className="px-2.5 py-1.5">Before Status</th>
+                        <th className="px-2.5 py-1.5">After Status</th>
+                        <th className="px-2.5 py-1.5 text-right">Before → After Paid</th>
+                        <th className="px-2.5 py-1.5">Reason</th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-light-outline-variant">
+                      {cleanupReport.affectedStudents.map((s) => (
+                        <tr key={`${s.notificationId}-${s.studentId}`}>
+                          <td className="px-2.5 py-1.5 font-mono">{s.rollNo}</td>
+                          <td className="px-2.5 py-1.5">{s.fullName}</td>
+                          <td className="px-2.5 py-1.5">{s.notificationTitle}</td>
+                          <td className="px-2.5 py-1.5 font-label text-label-sm">
+                            {s.beforeStatus}
+                          </td>
+                          <td className="px-2.5 py-1.5 font-label text-label-sm">
+                            {s.afterStatus}
+                          </td>
+                          <td className="px-2.5 py-1.5 text-right font-mono tabular-nums whitespace-nowrap">
+                            {formatInr(s.beforeFeePaid)} → {formatInr(s.afterFeePaid)}
+                          </td>
+                          <td className="px-2.5 py-1.5 text-light-on-surface-variant">
+                            {s.reason}
+                          </td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+              )}
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Right-Side Candidate Details & Why This Status Drawer */}
+      <ExamCandidateDrawer
+        open={Boolean(activeCandId && (activeDrawerCandidate || activeDrawerItem))}
+        notification={payload?.notification || null}
+        candidate={activeDrawerCandidate}
+        activeItem={activeDrawerItem}
+        activeTab={activeCandTab}
+        onChangeTab={(tab) =>
+          updateCandidateQuery(
+            {
+              candId: activeCandId,
+              candTab: tab === 'why' ? 'why' : undefined,
+            },
+            { openGroups: Array.from(openKeys) },
+          )
+        }
+        onClose={() => goBack('exams/candidates')}
+        onStepCandidate={handleStepDrawerCandidate}
+        canPrev={activeCandIndex > 0}
+        canNext={activeCandIndex >= 0 && activeCandIndex < orderedCandidateEntries.length - 1}
+        positionLabel={
+          activeCandIndex >= 0
+            ? `${activeCandIndex + 1} / ${orderedCandidateEntries.length}`
+            : ''
+        }
+        canAddOrEdit={canAddOrEdit}
+        issuingAck={Boolean(activeCandId && issuingAckStuId === activeCandId)}
+        suppressKeyboard={Boolean(
+          activeAckModal ||
+            overrideModal ||
+            addArrearModal ||
+            removeArrearModal ||
+            untickModal ||
+            exceptionModal ||
+            partialAckModal ||
+            reconcilePreview ||
+            undoModalOpen ||
+            cleanupReportOpen,
+        )}
+        onIssueAck={(cand) => void handleIssueAckDirect(cand)}
+        onIssuePartialAck={(cand) => {
+          setPartialAckReason('');
+          setPartialAckModal(cand);
+        }}
+        onReissueAck={(cand, voidedAckId) => void handleReissueAck(cand, voidedAckId)}
+        onOpenAckModal={(ackId) =>
+          updateCandidateQuery(
+            { ackId },
+            {
+              push: true,
+              highlightId: activeCandId,
+              openGroups: Array.from(openKeys),
+            },
+          )
+        }
+        onOpenProfile={(stuId) =>
+          navigate('student-details', {
+            studentId: stuId,
+            rowId: stuId,
+            openGroups: Array.from(openKeys),
+            peerStudentIds: filteredList.map((item) => item.studentId),
+          })
+        }
+        fetchWhy={fetchCandidatePaymentWhy}
       />
     </div>
   );

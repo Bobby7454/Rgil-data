@@ -929,7 +929,7 @@ db.exec(`
     `);
   }
 
-  // Stage 1 Payment Accounting idempotent migration (with automatic pre-migration DB backup)
+  // Stage 1 & 2 Payment Accounting idempotent migration (with automatic pre-migration DB backup)
   const feeTableCols = db
     .prepare('PRAGMA table_info(exam_fees)')
     .all() as unknown as Array<{ name: string }>;
@@ -939,10 +939,28 @@ db.exec(`
       .prepare("SELECT name FROM sqlite_master WHERE type='table' AND name='exam_fee_allocations'")
       .get(),
   );
+  const hasCleanupBatchesTable = Boolean(
+    db
+      .prepare("SELECT name FROM sqlite_master WHERE type='table' AND name='legacy_cleanup_batches'")
+      .get(),
+  );
+  const cleanupBatchColNames = hasCleanupBatchesTable
+    ? new Set(
+        (
+          db.prepare('PRAGMA table_info(legacy_cleanup_batches)').all() as unknown as Array<{
+            name: string;
+          }>
+        ).map((c) => c.name),
+      )
+    : new Set<string>();
 
   if (
     DB_EXISTED_BEFORE_OPEN &&
-    (!hasAllocationsTable || !examFeeColNames.has('classification') || !notifColNames.has('apply_from'))
+    (!hasAllocationsTable ||
+      !examFeeColNames.has('classification') ||
+      !notifColNames.has('apply_from') ||
+      !hasCleanupBatchesTable ||
+      !cleanupBatchColNames.has('undo_payload_json'))
   ) {
     try {
       const backupDir = path.join(path.dirname(DB_FILE), 'backups');
@@ -1026,10 +1044,12 @@ db.exec(`
 
     CREATE TABLE IF NOT EXISTS legacy_cleanup_batches (
       id TEXT PRIMARY KEY,
+      notification_id TEXT NOT NULL DEFAULT '',
       mode TEXT NOT NULL DEFAULT 'dry_run',
       summary_json TEXT NOT NULL DEFAULT '{}',
       affected_allocation_ids_json TEXT NOT NULL DEFAULT '[]',
       affected_fee_ids_json TEXT NOT NULL DEFAULT '[]',
+      undo_payload_json TEXT NOT NULL DEFAULT '{}',
       reason TEXT NOT NULL DEFAULT '',
       created_by TEXT NOT NULL DEFAULT '',
       created_at TEXT NOT NULL,
@@ -1038,6 +1058,20 @@ db.exec(`
       undo_reason TEXT NOT NULL DEFAULT ''
     );
   `);
+
+  const batchColsNow = new Set(
+    (
+      db.prepare('PRAGMA table_info(legacy_cleanup_batches)').all() as unknown as Array<{
+        name: string;
+      }>
+    ).map((c) => c.name),
+  );
+  if (!batchColsNow.has('notification_id')) {
+    db.exec("ALTER TABLE legacy_cleanup_batches ADD COLUMN notification_id TEXT NOT NULL DEFAULT ''");
+  }
+  if (!batchColsNow.has('undo_payload_json')) {
+    db.exec("ALTER TABLE legacy_cleanup_batches ADD COLUMN undo_payload_json TEXT NOT NULL DEFAULT '{}'");
+  }
 
   const erpCols = db
     .prepare('PRAGMA table_info(exam_registration_payments)')
@@ -1087,6 +1121,151 @@ db.exec(`
       INNER JOIN exam_fees ef ON ef.id = erp.exam_fee_id
     `);
   }
+
+  // Stage 1 payment cleanup reports table (with pre-cleanup SQLite backup on first run)
+  const hasCleanupReportsTable = Boolean(
+    db
+      .prepare("SELECT name FROM sqlite_master WHERE type='table' AND name='payment_cleanup_reports'")
+      .get(),
+  );
+  if (!hasCleanupReportsTable) {
+    if (DB_EXISTED_BEFORE_OPEN && DB_FILE !== ':memory:') {
+      try {
+        const backupDir = path.join(path.dirname(DB_FILE), 'backups');
+        fs.mkdirSync(backupDir, { recursive: true });
+        const stamp = new Date().toISOString().replace(/[:.]/g, '-');
+        const backupPath = path
+          .join(backupDir, `rgil-pre-payment-cleanup-${stamp}.sqlite`)
+          .replace(/'/g, "''");
+        db.exec(`VACUUM INTO '${backupPath}'`);
+      } catch (err) {
+        console.warn('Pre-payment-cleanup DB backup skipped:', err instanceof Error ? err.message : err);
+      }
+    }
+    db.exec(`
+      CREATE TABLE IF NOT EXISTS payment_cleanup_reports (
+        id TEXT PRIMARY KEY,
+        run_id TEXT NOT NULL UNIQUE,
+        ran_at TEXT NOT NULL,
+        receipts_historical_count INTEGER NOT NULL DEFAULT 0,
+        students_changed_count INTEGER NOT NULL DEFAULT 0,
+        affected_students_json TEXT NOT NULL DEFAULT '[]',
+        issued_ack_conflicts_json TEXT NOT NULL DEFAULT '[]',
+        banner_dismissed_at TEXT NOT NULL DEFAULT '',
+        banner_dismissed_by TEXT NOT NULL DEFAULT '',
+        created_at TEXT NOT NULL
+      );
+    `);
+  }
+
+  // Stage 2: Receipt soft-delete, tombstones, and acknowledgement hide/reissue migrations
+  const ackCols = db
+    .prepare('PRAGMA table_info(exam_acknowledgements)')
+    .all() as unknown as Array<{ name: string }>;
+  const ackColNames = new Set(ackCols.map((c) => c.name));
+  const hasTombstonesTable = Boolean(
+    db
+      .prepare("SELECT name FROM sqlite_master WHERE type='table' AND name='exam_fee_tombstones'")
+      .get(),
+  );
+  const feeColsStage2 = new Set(
+    (
+      db.prepare('PRAGMA table_info(exam_fees)').all() as unknown as Array<{ name: string }>
+    ).map((c) => c.name),
+  );
+
+  if (
+    DB_EXISTED_BEFORE_OPEN &&
+    DB_FILE !== ':memory:' &&
+    (!feeColsStage2.has('deleted_at') ||
+      !hasTombstonesTable ||
+      !ackColNames.has('hidden_at') ||
+      !ackColNames.has('replaces_ack_id'))
+  ) {
+    try {
+      const backupDir = path.join(path.dirname(DB_FILE), 'backups');
+      fs.mkdirSync(backupDir, { recursive: true });
+      const stamp = new Date().toISOString().replace(/[:.]/g, '-');
+      const backupPath = path
+        .join(backupDir, `rgil-pre-stage2-receipt-delete-${stamp}.sqlite`)
+        .replace(/'/g, "''");
+      db.exec(`VACUUM INTO '${backupPath}'`);
+    } catch (err) {
+      console.warn('Pre-Stage-2 receipt-delete DB backup skipped:', err instanceof Error ? err.message : err);
+    }
+  }
+
+  if (!feeColsStage2.has('deleted_at')) {
+    db.exec('ALTER TABLE exam_fees ADD COLUMN deleted_at TEXT DEFAULT NULL');
+  }
+  if (!feeColsStage2.has('deleted_by')) {
+    db.exec("ALTER TABLE exam_fees ADD COLUMN deleted_by TEXT NOT NULL DEFAULT ''");
+  }
+  if (!feeColsStage2.has('delete_reason')) {
+    db.exec("ALTER TABLE exam_fees ADD COLUMN delete_reason TEXT NOT NULL DEFAULT ''");
+  }
+  if (!feeColsStage2.has('restored_at')) {
+    db.exec("ALTER TABLE exam_fees ADD COLUMN restored_at TEXT NOT NULL DEFAULT ''");
+  }
+  if (!feeColsStage2.has('restored_by')) {
+    db.exec("ALTER TABLE exam_fees ADD COLUMN restored_by TEXT NOT NULL DEFAULT ''");
+  }
+  db.exec('CREATE INDEX IF NOT EXISTS idx_exam_fees_deleted ON exam_fees(deleted_at)');
+
+  db.exec(`
+    CREATE TABLE IF NOT EXISTS exam_fee_tombstones (
+      id TEXT PRIMARY KEY,
+      exam_fee_id TEXT NOT NULL,
+      receipt_id TEXT NOT NULL DEFAULT '',
+      fee_head TEXT NOT NULL DEFAULT '',
+      receipt_no TEXT NOT NULL DEFAULT '',
+      payment_ref TEXT NOT NULL DEFAULT '',
+      roll_no TEXT NOT NULL DEFAULT '',
+      amount REAL NOT NULL DEFAULT 0,
+      delete_reason TEXT NOT NULL DEFAULT '',
+      deleted_by TEXT NOT NULL DEFAULT '',
+      deleted_at TEXT NOT NULL,
+      active INTEGER NOT NULL DEFAULT 1,
+      restored_at TEXT NOT NULL DEFAULT '',
+      restored_by TEXT NOT NULL DEFAULT '',
+      restore_reason TEXT NOT NULL DEFAULT ''
+    );
+
+    CREATE INDEX IF NOT EXISTS idx_exam_fee_tombstones_receipt_head
+      ON exam_fee_tombstones(receipt_id, fee_head, active);
+    CREATE INDEX IF NOT EXISTS idx_exam_fee_tombstones_receipt_no
+      ON exam_fee_tombstones(receipt_no, active);
+    CREATE INDEX IF NOT EXISTS idx_exam_fee_tombstones_payment_ref
+      ON exam_fee_tombstones(payment_ref, active);
+    CREATE INDEX IF NOT EXISTS idx_exam_fee_tombstones_fee_id
+      ON exam_fee_tombstones(exam_fee_id, active);
+  `);
+
+  if (!ackColNames.has('voided_by')) {
+    db.exec("ALTER TABLE exam_acknowledgements ADD COLUMN voided_by TEXT NOT NULL DEFAULT ''");
+  }
+  if (!ackColNames.has('voided_at')) {
+    db.exec("ALTER TABLE exam_acknowledgements ADD COLUMN voided_at TEXT NOT NULL DEFAULT ''");
+  }
+  if (!ackColNames.has('void_reason')) {
+    db.exec("ALTER TABLE exam_acknowledgements ADD COLUMN void_reason TEXT NOT NULL DEFAULT ''");
+  }
+  if (!ackColNames.has('hidden_at')) {
+    db.exec('ALTER TABLE exam_acknowledgements ADD COLUMN hidden_at TEXT DEFAULT NULL');
+  }
+  if (!ackColNames.has('hidden_by')) {
+    db.exec("ALTER TABLE exam_acknowledgements ADD COLUMN hidden_by TEXT NOT NULL DEFAULT ''");
+  }
+  if (!ackColNames.has('hide_reason')) {
+    db.exec("ALTER TABLE exam_acknowledgements ADD COLUMN hide_reason TEXT NOT NULL DEFAULT ''");
+  }
+  if (!ackColNames.has('replaces_ack_id')) {
+    db.exec("ALTER TABLE exam_acknowledgements ADD COLUMN replaces_ack_id TEXT NOT NULL DEFAULT ''");
+  }
+  if (!ackColNames.has('replaces_ack_no')) {
+    db.exec("ALTER TABLE exam_acknowledgements ADD COLUMN replaces_ack_no TEXT NOT NULL DEFAULT ''");
+  }
+  db.exec('CREATE INDEX IF NOT EXISTS idx_exam_ack_hidden ON exam_acknowledgements(notification_id, status, hidden_at)');
 }
 
 // Idempotent paper_catalog seed (preserves existing staff configuration such as counts_for_fee)

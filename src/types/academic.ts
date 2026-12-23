@@ -486,9 +486,81 @@ export interface ExamFeeRecord {
   unallocatedAmount?: number;
   isOverpaid?: boolean;
   allocations?: ExamFeeAllocationSummary[];
+  deletedAt?: string | null;
+  deletedBy?: string;
+  deleteReason?: string;
+  restoredAt?: string;
+  restoredBy?: string;
   syncedAt: string;
   createdAt: string;
   updatedAt: string;
+}
+
+export interface ExamFeeDeletePreviewStudent {
+  studentId: string;
+  rollNo: string;
+  fullName: string;
+  notificationId: string;
+  notificationTitle: string;
+  beforeStatus: 'Paid' | 'Not Paid' | 'Acknowledged';
+  afterStatus: 'Paid' | 'Not Paid' | 'Acknowledged';
+  beforeFeePaid: number;
+  afterFeePaid: number;
+  feeDue: number;
+}
+
+export interface ExamFeeDeletePreviewAcknowledgement {
+  acknowledgementId: string;
+  acknowledgementNo: string;
+  notificationId: string;
+  notificationTitle: string;
+  studentId: string;
+  rollNo: string;
+  fullName: string;
+  issuedAt: string;
+  isPartial: boolean;
+}
+
+export interface ExamFeeDeletePreview {
+  receiptCount: number;
+  receipts: Array<{
+    id: string;
+    receiptId: string;
+    receiptNo: string;
+    receiptDate: string;
+    rollNo: string;
+    studentName: string;
+    feeHead: ExamFeeHead;
+    amount: number;
+    paymentRef: string;
+    deletedAt: string | null;
+  }>;
+  affectedAllocationsCount: number;
+  affectedStudents: ExamFeeDeletePreviewStudent[];
+  impactedAcknowledgements: ExamFeeDeletePreviewAcknowledgement[];
+  requiresTypedReceiptNo: boolean;
+  expectedConfirmValue: string;
+}
+
+export interface ExamFeeDeleteResult {
+  deletedCount: number;
+  tombstonedCount: number;
+  unlinkedAllocationsCount: number;
+  voidedAcknowledgements: Array<{
+    id: string;
+    acknowledgementNo: string;
+    rollNo: string;
+    studentId: string;
+    notificationId: string;
+    voidReason: string;
+  }>;
+  affectedStudents: ExamFeeDeletePreviewStudent[];
+}
+
+export interface ExamFeeRestoreResult {
+  restoredId: string;
+  receiptNo: string;
+  tombstonesDeactivated: number;
 }
 
 export interface ExamFeesSummaryBucket {
@@ -722,7 +794,10 @@ export type CandidateComponentAttentionFilter =
   | 'NEEDS_ATTENTION'
   | 'REGULAR_PAID_SUPP_PENDING'
   | 'SUPP_PAID_REGULAR_PENDING'
-  | 'NEEDS_VERIFICATION';
+  | 'NEEDS_VERIFICATION'
+  | 'UNALLOCATED_OVERPAID'
+  | 'ACK_CONFLICT'
+  | 'ACK_VOIDED_PAYMENT_MISSING';
 
 export interface NotificationOptionalTargetSpec {
   targetKey: string;
@@ -918,6 +993,13 @@ export interface ExamCandidateItem {
   pendingBadge?: ComponentPendingBadge;
   combinedAcknowledgementNo?: string;
   needsVerification?: boolean;
+  hasOverpaymentWarning?: boolean;
+  unallocatedSurplusAmount?: number;
+  hasAckConflict?: boolean;
+  ackConflictReason?: string;
+  hasVoidedAckMissingPayment?: boolean;
+  hasOutOfWindowMatch?: boolean;
+  needsAttentionReasons?: string[];
 }
 
 export interface CandidateRegularComponent {
@@ -1016,6 +1098,11 @@ export interface ExamAcknowledgementRecord {
   voidedBy: string;
   voidedAt: string;
   voidReason: string;
+  hiddenAt?: string | null;
+  hiddenBy?: string;
+  hideReason?: string;
+  replacesAckId?: string;
+  replacesAckNo?: string;
 }
 
 export interface CombinedExamCandidate {
@@ -1040,7 +1127,15 @@ export interface CombinedExamCandidate {
   pendingBadge: ComponentPendingBadge;
   needsAttention: boolean;
   needsVerification: boolean;
+  hasOverpaymentWarning?: boolean;
+  unallocatedSurplusAmount?: number;
+  hasAckConflict?: boolean;
+  ackConflictReason?: string;
+  hasVoidedAckMissingPayment?: boolean;
+  hasOutOfWindowMatch?: boolean;
+  needsAttentionReasons?: string[];
   acknowledgement: ExamAcknowledgementRecord | null;
+  voidedAcknowledgement?: ExamAcknowledgementRecord | null;
   acknowledgementNo: string;
   transactionIds: string[];
   receiptNos: string[];
@@ -1152,12 +1247,106 @@ export interface BatchAdvanceCandidate {
   studentCount: number;
 }
 
+export interface ReconcileAffectedReceiptItem {
+  allocationId: string;
+  examFeeId: string;
+  receiptId: string;
+  receiptNo: string;
+  receiptDate: string;
+  rollNo: string;
+  studentName: string;
+  kind: 'Regular' | 'Supplementary';
+  semester: number;
+  currentAllocatedAmount: number;
+  nextAllocatedAmount: number;
+  action: 'unlink' | 'trim' | 'allocate';
+  nextClassification: string;
+  reason: string;
+}
+
+export interface ReconcileAffectedStudentItem {
+  studentId: string;
+  rollNo: string;
+  fullName: string;
+  previousFeePaid: number;
+  nextFeePaid: number;
+  feeDue: number;
+  previousStatus: 'Paid' | 'Not Paid' | 'Acknowledged';
+  nextStatus: 'Paid' | 'Not Paid' | 'Acknowledged';
+  unlinkedReceipts: string[];
+  addedReceipts: string[];
+}
+
+export interface ReconcileIssuedAckConflict {
+  studentId: string;
+  rollNo: string;
+  fullName: string;
+  acknowledgementNo: string;
+  allocationId: string;
+  receiptNo: string;
+  receiptDate: string;
+  allocatedAmount: number;
+  reason: string;
+}
+
+export interface ReconcilePreviewResult {
+  notificationId: string;
+  notificationTitle: string;
+  applyFrom: string;
+  windowEndDate: string;
+  isWindowConfigured: boolean;
+  hasChanges: boolean;
+  receiptsBecomingHistorical: number;
+  receiptsAllocatedCount: number;
+  receiptsUnlinkedTotal: number;
+  allocationsTrimmedCount: number;
+  studentsPaidToNotPaid: number;
+  studentsNotPaidToPaid: number;
+  studentsFeeReduced: number;
+  issuedAckConflictsCount: number;
+  summaryLines: string[];
+  affectedReceipts: ReconcileAffectedReceiptItem[];
+  affectedStudents: ReconcileAffectedStudentItem[];
+  issuedAckConflicts: ReconcileIssuedAckConflict[];
+}
+
+export interface ReconcileBatchSummary {
+  id: string;
+  notificationId: string;
+  createdBy: string;
+  createdAt: string;
+  reason: string;
+  undoneAt: string;
+  undoneBy: string;
+  summaryLines: string[];
+  receiptsBecomingHistorical: number;
+  studentsPaidToNotPaid: number;
+}
+
+export interface FeeAllocationTargetOption {
+  registrationId: string;
+  notificationId: string;
+  notificationTitle: string;
+  notificationStatus: ExamNotificationStatus;
+  kind: 'Regular' | 'Supplementary';
+  semester: number;
+  feeDue: number;
+  feePaid: number;
+  balance: number;
+  status: ExamRegistrationStatus;
+  hasIssuedAck: boolean;
+  isPartialAck: boolean;
+  acknowledgementNo: string;
+}
+
 export interface ExamNotificationCandidatesResponse {
   notification: ExamNotificationRecord;
   regular: ExamCandidateItem[];
   arrears: ExamCandidateItem[];
   combined?: CombinedExamCandidate[];
   acknowledgements?: ExamAcknowledgementRecord[];
+  missingApplyFromWarning?: boolean;
+  latestReconcileBatch?: ReconcileBatchSummary | null;
   summary: {
     regularCount: number;
     arrearsCount: number;
@@ -1168,8 +1357,88 @@ export interface ExamNotificationCandidatesResponse {
     suppPaidRegPendingCount?: number;
     acknowledgementCount?: number;
     needsVerificationCount?: number;
+    overpaidCount?: number;
+    ackConflictCount?: number;
+    voidedAckMissingPaymentCount?: number;
+    hiddenAcknowledgementCount?: number;
+    outOfWindowMatchCount?: number;
   };
 }
+
+export interface PaymentCleanupAffectedStudent {
+  studentId: string;
+  rollNo: string;
+  fullName: string;
+  notificationId: string;
+  notificationTitle: string;
+  beforeStatus: 'Paid' | 'Not Paid' | 'Acknowledged';
+  afterStatus: 'Paid' | 'Not Paid' | 'Acknowledged';
+  beforeFeePaid: number;
+  afterFeePaid: number;
+  unlinkedReceipts: string[];
+  reason: string;
+}
+
+export interface PaymentCleanupAckConflict {
+  notificationId: string;
+  notificationTitle: string;
+  studentId: string;
+  rollNo: string;
+  fullName: string;
+  acknowledgementNo: string;
+  allocationId: string;
+  receiptNo: string;
+  receiptDate: string;
+  allocatedAmount: number;
+  reason: string;
+}
+
+export interface PaymentCleanupReport {
+  id: string;
+  runId: string;
+  ranAt: string;
+  receiptsHistoricalCount: number;
+  studentsChangedCount: number;
+  affectedStudents: PaymentCleanupAffectedStudent[];
+  issuedAckConflicts: PaymentCleanupAckConflict[];
+  bannerDismissedAt: string;
+  bannerDismissedBy: string;
+  hasImpact: boolean;
+}
+
+export interface CandidateReceiptExplanationItem {
+  examFeeId: string;
+  receiptId: string;
+  receiptNo: string;
+  receiptDate: string;
+  feeHead: ExamFeeHead;
+  feeType: ExamFeeType;
+  amount: number;
+  paymentMode: string;
+  paymentRef: string;
+  decision: 'counted' | 'not_counted';
+  allocatedAmount: number;
+  reason: string;
+  allocatedNotificationId?: string;
+  allocatedNotificationTitle?: string;
+  classification?: string;
+}
+
+export interface CandidatePaymentExplanationPayload {
+  notificationId: string;
+  notificationTitle: string;
+  studentId: string;
+  regNo: string;
+  fullName: string;
+  applyFrom: string;
+  windowEndDate: string;
+  isWindowConfigured: boolean;
+  totalDue: number;
+  totalAllocated: number;
+  totalSurplus: number;
+  receipts: CandidateReceiptExplanationItem[];
+}
+
 
 
 

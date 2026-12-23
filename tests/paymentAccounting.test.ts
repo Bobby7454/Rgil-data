@@ -10,8 +10,11 @@ import express, { type NextFunction, type Request, type Response } from 'express
 import type {
   EligibilityApiResponse,
   ExamFeeRecord,
+  ExamNotificationCandidatesResponse,
   ExamNotificationRecord,
+  FeeAllocationTargetOption,
   PaperResultRecord,
+  ReconcilePreviewResult,
   StudentRecord,
 } from '../src/types/academic.ts';
 import {
@@ -1115,3 +1118,387 @@ test('13. Existing DB pre-migration backup and non-destructive backfill preserve
     fs.rmSync(migDir, { recursive: true, force: true });
   }
 });
+
+test('14. Stage 2 Reconcile Preview/Apply/Undo, real 249029700006 Historical bug cleanup, Overpaid Needs Attention, Issued Ack protection, and Allocation Targets', async () => {
+  // Close any open notifications from earlier tests so isolation is clean
+  const openList = dbRef
+    .prepare(`SELECT id FROM exam_notifications WHERE status = 'open' AND deleted_at IS NULL`)
+    .all() as Array<{ id: string }>;
+  for (const row of openList) {
+    await apiJson(`/api/exam-notifications/${row.id}/status`, {
+      method: 'PATCH',
+      body: { status: 'closed' },
+    });
+  }
+
+  // Insert real-data repro students in LL.B. (3-Year) 2024–27 (Batch Sem 5)
+  const stuReal = makeStudent({
+    id: 'stu_real_0006',
+    regNo: '249029700006',
+    fullName: 'Real Repro Student 0006',
+    course: 'LL.B. (3-Year)',
+    batch: '2024–27',
+  });
+  insertStudent(stuReal);
+
+  const stuAckProt = makeStudent({
+    id: 'stu_ack_prot',
+    regNo: '249029700007',
+    fullName: 'Issued Ack Protected Student',
+    course: 'LL.B. (3-Year)',
+    batch: '2024–27',
+  });
+  insertStudent(stuAckProt);
+
+  const stuPaidToUnpaid = makeStudent({
+    id: 'stu_paid_unpaid',
+    regNo: '249029700008',
+    fullName: 'Historical Only Transition Student',
+    course: 'LL.B. (3-Year)',
+    batch: '2024–27',
+  });
+  insertStudent(stuPaidToUnpaid);
+
+  // Create open notification initially WITHOUT applyFrom (testing missingApplyFromWarning)
+  const notifCreate = await apiJson<{ ok: boolean; notification: ExamNotificationRecord }>(
+    '/api/exam-notifications',
+    {
+      method: 'POST',
+      body: {
+        reference: 'ANUR/2026/STAGE2-REAL',
+        title: 'AKNU 3rd and 5th Semester Dec 2026',
+        sessionLabel: 'Nov / Dec 2026',
+        semestersByProgramme: { LLB: [3, 5], BALLB: [], BBALLB: [] },
+        optionalPapersByTarget: { 'LLB:5': 'LLB-S5-05A' },
+        confirmOptionalPapers: true,
+        status: 'open',
+        startDate: '2026-10-13',
+        lastDateNoFine: '2026-11-04',
+        lastDateWithFine: '2026-11-13',
+      },
+    },
+  );
+  assert.equal(notifCreate.status, 201);
+  const notif = notifCreate.data.notification;
+
+  // Trigger initial candidate sync -> registrations created with due=1000
+  const initCand = await apiJson<ExamNotificationCandidatesResponse>(
+    `/api/exam-notifications/${notif.id}/candidates`,
+  );
+  assert.equal(initCand.status, 200);
+  assert.equal(initCand.data.missingApplyFromWarning, true);
+  const eligMissingWin = await apiJson<EligibilityApiResponse>(
+    `/api/exams/eligibility?roll_no=${encodeURIComponent(stuReal.regNo)}`,
+    { skipAuth: true, headers: { 'x-api-key': 'test-counter-key' } },
+  );
+  assert.equal(eligMissingWin.status, 200);
+  assert.ok(eligMissingWin.data.warnings.some((w) => w.includes('Set Apply From to enable payment matching')));
+
+  // Push the 4 exact receipts for 249029700006, 1 old receipt for stuPaidToUnpaid, 1 old receipt for stuAckProt, and duplicate in-window receipt for overpayment test
+  const push = await pushReceipts({
+    capture: 'resync',
+    items: [
+      {
+        receipt_id: 'OTH-2860',
+        receipt_no: 'OTH-2860',
+        receipt_date: '2025-09-15',
+        academic_year: '2025-26',
+        fee_head: 'Exam Fee',
+        fee_type: 'Regular',
+        amount: 1000,
+        payment_mode: 'UPI',
+        payment_ref: '025002592967',
+        counter: 'C1',
+        roll_no: '249029700006',
+        student_name: stuReal.fullName,
+      },
+      {
+        receipt_id: 'OTH-4007',
+        receipt_no: 'OTH-4007',
+        receipt_date: '2026-01-24',
+        academic_year: '2025-26',
+        fee_head: 'Exam Fee',
+        fee_type: 'Regular',
+        amount: 1000,
+        payment_mode: 'UPI',
+        payment_ref: '683034405078',
+        counter: 'C1',
+        roll_no: '249029700006',
+        student_name: stuReal.fullName,
+      },
+      {
+        receipt_id: 'OTH-5003',
+        receipt_no: 'OTH-5003',
+        receipt_date: '2026-06-18',
+        academic_year: '2025-26',
+        fee_head: 'Exam Fee',
+        fee_type: 'Regular',
+        amount: 1000,
+        payment_mode: 'UPI',
+        payment_ref: '488491650552',
+        counter: 'C1',
+        roll_no: '249029700006',
+        student_name: stuReal.fullName,
+      },
+      {
+        receipt_id: 'OTH-5982',
+        receipt_no: 'OTH-5982',
+        receipt_date: '2026-10-30',
+        academic_year: '2026-27',
+        fee_head: 'Exam Fee',
+        fee_type: 'Regular',
+        amount: 1000,
+        payment_mode: 'UPI',
+        payment_ref: '956176571391',
+        counter: 'C1',
+        roll_no: '249029700006',
+        student_name: stuReal.fullName,
+      },
+      // Duplicate in-window receipt for 249029700006 to test Overpaid / Unallocated Surplus
+      {
+        receipt_id: 'OTH-6050-DUP',
+        receipt_no: 'OTH-6050-DUP',
+        receipt_date: '2026-10-31',
+        academic_year: '2026-27',
+        fee_head: 'Exam Fee',
+        fee_type: 'Regular',
+        amount: 1000,
+        payment_mode: 'UPI',
+        payment_ref: 'DUP-SURPLUS-99',
+        counter: 'C1',
+        roll_no: '249029700006',
+        student_name: stuReal.fullName,
+      },
+      // Historical receipt for Paid -> Not Paid transition test
+      {
+        receipt_id: 'OTH-OLD-8',
+        receipt_no: 'OTH-OLD-8',
+        receipt_date: '2026-06-15',
+        academic_year: '2025-26',
+        fee_head: 'Exam Fee',
+        fee_type: 'Regular',
+        amount: 1000,
+        payment_mode: 'UPI',
+        payment_ref: 'OLD-8-REF',
+        counter: 'C1',
+        roll_no: '249029700008',
+        student_name: stuPaidToUnpaid.fullName,
+      },
+      // Historical receipt for Issued Ack protection test
+      {
+        receipt_id: 'OTH-OLD-7',
+        receipt_no: 'OTH-OLD-7',
+        receipt_date: '2026-06-15',
+        academic_year: '2025-26',
+        fee_head: 'Exam Fee',
+        fee_type: 'Regular',
+        amount: 1000,
+        payment_mode: 'UPI',
+        payment_ref: 'OLD-7-REF',
+        counter: 'C1',
+        roll_no: '249029700007',
+        student_name: stuAckProt.fullName,
+      },
+    ],
+  });
+  assert.equal(push.status, 200);
+  assert.equal(push.data.upserted, 7);
+
+  // Verify none auto-matched while applyFrom was empty
+  const candBeforeWin = await apiJson<ExamNotificationCandidatesResponse>(
+    `/api/exam-notifications/${notif.id}/candidates`,
+  );
+  assert.equal((candBeforeWin.data.combined || []).find((c) => c.studentId === stuReal.id)!.feePaid, 0);
+
+  // Simulate pre-fix bug state: directly insert legacy/auto allocations for all 4 receipts of 249029700006 (Rs 4,000),
+  // plus OTH-OLD-8 for stuPaidToUnpaid, plus OTH-OLD-7 + Issued Acknowledgement for stuAckProt
+  const getRegId = (stuId: string) =>
+    (
+      dbRef
+        .prepare(
+          `SELECT id FROM exam_registrations WHERE notification_id = ? AND student_id = ? AND kind = 'Regular'`,
+        )
+        .get(notif.id, stuId) as { id: string }
+    ).id;
+  const getFeeId = (rcptId: string) =>
+    (dbRef.prepare(`SELECT id FROM exam_fees WHERE receipt_id = ?`).get(rcptId) as { id: string }).id;
+
+  const regReal = getRegId(stuReal.id);
+  const regUnpaid = getRegId(stuPaidToUnpaid.id);
+  const regProt = getRegId(stuAckProt.id);
+  const nowIso = new Date().toISOString();
+
+  const insertAutoAlloc = (id: string, feeRcpt: string, regId: string, stuId: string) => {
+    dbRef
+      .prepare(
+        `INSERT INTO exam_fee_allocations (
+          id, exam_fee_id, registration_id, notification_id, student_id, kind, semester,
+          allocated_amount, match_mode, allocated_by, notes, status, created_at, updated_at
+        ) VALUES (?, ?, ?, ?, ?, 'Regular', 5, 1000, 'auto', 'legacy-sync', 'Legacy backfill', 'active', ?, ?)`,
+      )
+      .run(id, getFeeId(feeRcpt), regId, notif.id, stuId, nowIso, nowIso);
+  };
+
+  insertAutoAlloc('leg_alloc_1', 'OTH-2860', regReal, stuReal.id);
+  insertAutoAlloc('leg_alloc_2', 'OTH-4007', regReal, stuReal.id);
+  insertAutoAlloc('leg_alloc_3', 'OTH-5003', regReal, stuReal.id);
+  insertAutoAlloc('leg_alloc_4', 'OTH-5982', regReal, stuReal.id);
+  insertAutoAlloc('leg_alloc_8', 'OTH-OLD-8', regUnpaid, stuPaidToUnpaid.id);
+  insertAutoAlloc('leg_alloc_7', 'OTH-OLD-7', regProt, stuAckProt.id);
+
+  // Sync registration fee_paid / status to reflect the polluted bug state
+  dbRef
+    .prepare(`UPDATE exam_registrations SET fee_paid = 4000, status = 'Paid' WHERE id = ?`)
+    .run(regReal);
+  dbRef
+    .prepare(`UPDATE exam_registrations SET fee_paid = 1000, status = 'Paid' WHERE id = ?`)
+    .run(regUnpaid);
+  dbRef
+    .prepare(
+      `UPDATE exam_registrations SET fee_paid = 1000, status = 'Acknowledged', acknowledgement_no = 'ACK-PROT-1' WHERE id = ?`,
+    )
+    .run(regProt);
+  dbRef
+    .prepare(
+      `INSERT INTO exam_acknowledgements (
+        id, notification_id, student_id, roll_no, acknowledgement_no, verification_token,
+        is_partial, partial_reason, regular_summary_json, supplementary_summary_json,
+        optional_summary_json, transaction_ids_json, receipt_nos_json, total_fee_due, total_fee_paid,
+        status, issued_by, issued_at
+      ) VALUES ('ack_prot_1', ?, ?, ?, 'ACK-PROT-1', 'TOK-PROT', 0, '', '[]', '[]', '[]', '[]', '["OTH-OLD-7"]', 1000, 1000, 'Issued', 'admin', ?)`,
+    )
+    .run(notif.id, stuAckProt.id, stuAckProt.regNo, nowIso);
+
+  // Confirm passive GET /candidates does NOT silently wipe yet, and shows Out-of-Window warning
+  const pollutedCand = await apiJson<ExamNotificationCandidatesResponse>(
+    `/api/exam-notifications/${notif.id}/candidates`,
+  );
+  const pollutedReal = (pollutedCand.data.combined || []).find((c) => c.studentId === stuReal.id)!;
+  assert.equal(pollutedReal.feePaid, 4000);
+  assert.equal(pollutedReal.hasOutOfWindowMatch, true);
+
+  // Now update ONLY apply_from via DB without running sync yet (to test Reconcile Preview explicitly),
+  // as setting applyFrom via PUT also auto-prunes immediately. First let's verify GET /reconcile-preview with applyFrom='2026-10-13'
+  dbRef
+    .prepare(`UPDATE exam_notifications SET apply_from = '2026-10-13' WHERE id = ?`)
+    .run(notif.id);
+
+  const previewRes = await apiJson<{ ok: boolean; preview: ReconcilePreviewResult }>(
+    `/api/exam-notifications/${notif.id}/reconcile-preview`,
+  );
+  assert.equal(previewRes.status, 200);
+  const preview = previewRes.data.preview;
+  assert.equal(preview.isWindowConfigured, true);
+  assert.equal(preview.applyFrom, '2026-10-13');
+  assert.equal(preview.windowEndDate, '2026-11-13');
+  assert.equal(preview.hasChanges, true);
+  // 3 old receipts for 249029700006 + 1 old receipt for 249029700008 = 4 receipts becoming Historical!
+  // (OTH-OLD-7 for 249029700007 is blocked from unlinking by Issued Ack)
+  assert.equal(preview.receiptsBecomingHistorical, 4);
+  assert.equal(preview.studentsPaidToNotPaid, 1);
+  assert.equal(preview.issuedAckConflicts.length, 1);
+  assert.equal(preview.issuedAckConflicts[0].studentId, stuAckProt.id);
+
+  // Apply Reconcile!
+  const applyRes = await apiJson<
+    ExamNotificationCandidatesResponse & { ok: boolean; batchId: string }
+  >(`/api/exam-notifications/${notif.id}/reconcile-payments`, {
+    method: 'POST',
+    body: { reason: 'Fix old receipts outside Nov/Dec 2026 Apply From window' },
+  });
+  assert.equal(applyRes.status, 200);
+  const batchId = applyRes.data.batchId;
+  assert.ok(batchId.startsWith('recbatch_'));
+
+  // Verify 249029700006 now has ONLY OTH-5982 counted -> Fee Paid 1000, Paid, + Overpaid surplus warning for OTH-6050-DUP!
+  const fixedReal = (applyRes.data.combined || []).find((c) => c.studentId === stuReal.id)!;
+  assert.equal(fixedReal.feeDue, 1000);
+  assert.equal(fixedReal.feePaid, 1000);
+  assert.equal(fixedReal.overallStatus, 'Paid');
+  assert.equal(fixedReal.unallocatedSurplusAmount, 1000);
+  assert.equal(fixedReal.hasOverpaymentWarning, true);
+  assert.ok(fixedReal.needsAttentionReasons?.some((r) => r.includes('Unallocated / Overpaid')));
+  assert.equal(applyRes.data.summary.overpaidCount, 1);
+
+  // Verify 249029700008 moved from Paid -> Not Paid
+  const fixedUnpaid = (applyRes.data.combined || []).find((c) => c.studentId === stuPaidToUnpaid.id)!;
+  assert.equal(fixedUnpaid.feePaid, 0);
+  assert.equal(fixedUnpaid.overallStatus, 'Not Paid');
+
+  // Verify 249029700007 Issued Acknowledgement remained untouched and flagged as Issued Ack Conflict
+  const fixedProt = (applyRes.data.combined || []).find((c) => c.studentId === stuAckProt.id)!;
+  assert.equal(fixedProt.feePaid, 1000);
+  assert.equal(fixedProt.overallStatus, 'Acknowledged');
+  assert.equal(fixedProt.hasAckConflict, true);
+  assert.equal(applyRes.data.summary.ackConflictCount, 1);
+
+  // Verify receipt classifications in Fee Counter Receipts Ledger for 249029700006
+  const realReceipts = await fetchReceipts(stuReal.regNo);
+  const rcptMap = new Map(realReceipts.map((r) => [r.receiptId, r]));
+  assert.equal(rcptMap.get('OTH-2860')!.classification, 'Historical');
+  assert.equal(rcptMap.get('OTH-2860')!.allocatedAmount, 0);
+  assert.equal(rcptMap.get('OTH-4007')!.classification, 'Historical');
+  assert.equal(rcptMap.get('OTH-5003')!.classification, 'Historical');
+  assert.equal(rcptMap.get('OTH-5982')!.classification, 'Allocated');
+  assert.equal(rcptMap.get('OTH-5982')!.allocatedAmount, 1000);
+  assert.equal(rcptMap.get('OTH-6050-DUP')!.classification, 'Unallocated');
+
+  // Verify Second Reconcile Run makes 0 changes
+  const previewSecond = await apiJson<{ ok: boolean; preview: ReconcilePreviewResult }>(
+    `/api/exam-notifications/${notif.id}/reconcile-preview`,
+  );
+  assert.equal(previewSecond.status, 200);
+  assert.equal(previewSecond.data.preview.hasChanges, false);
+  assert.equal(previewSecond.data.preview.affectedReceipts.length, 0);
+
+  // Verify Undo Reconcile Batch restores exact previous state
+  const undoRes = await apiJson<{ ok: boolean; restoredCount: number }>(
+    `/api/exam-fee-allocations/reconcile-batches/${batchId}/undo`,
+    { method: 'POST', body: { reason: 'Testing undo restore' } },
+  );
+  assert.equal(undoRes.status, 200);
+  assert.ok(undoRes.data.restoredCount > 0);
+
+  const afterUndoCand = await apiJson<ExamNotificationCandidatesResponse>(
+    `/api/exam-notifications/${notif.id}/candidates`,
+  );
+  assert.equal((afterUndoCand.data.combined || []).find((c) => c.studentId === stuReal.id)!.feePaid, 4000);
+  assert.equal(afterUndoCand.data.latestReconcileBatch?.id, batchId);
+  assert.ok(Boolean(afterUndoCand.data.latestReconcileBatch?.undoneAt));
+
+  // Re-apply reconcile via PUT /api/exam-notifications/:id (notification edit auto-prunes out-of-window allocations)
+  const putRes = await apiJson<{ ok: boolean; notification: ExamNotificationRecord }>(
+    `/api/exam-notifications/${notif.id}`,
+    {
+      method: 'PUT',
+      body: {
+        reference: 'ANUR/2026/STAGE2-REAL',
+        title: 'AKNU 3rd and 5th Semester Dec 2026',
+        sessionLabel: 'Nov / Dec 2026',
+        semestersByProgramme: { LLB: [3, 5], BALLB: [], BBALLB: [] },
+        applyFrom: '2026-10-13',
+        startDate: '2026-10-13',
+        lastDateNoFine: '2026-11-04',
+        lastDateWithFine: '2026-11-13',
+      },
+    },
+  );
+  assert.equal(putRes.status, 200);
+
+  const afterPutCand = await apiJson<ExamNotificationCandidatesResponse>(
+    `/api/exam-notifications/${notif.id}/candidates`,
+  );
+  assert.equal((afterPutCand.data.combined || []).find((c) => c.studentId === stuReal.id)!.feePaid, 1000);
+  assert.equal(
+    (afterPutCand.data.combined || []).find((c) => c.studentId === stuPaidToUnpaid.id)!.overallStatus,
+    'Not Paid',
+  );
+
+  // Verify GET /api/exam-fee-allocations/targets returns registration options for student
+  const targetsRes = await apiJson<{ ok: boolean; targets: FeeAllocationTargetOption[] }>(
+    `/api/exam-fee-allocations/targets?studentId=${encodeURIComponent(stuReal.id)}`,
+  );
+  assert.equal(targetsRes.status, 200);
+  assert.ok(targetsRes.data.targets.some((t) => t.registrationId === regReal && t.notificationId === notif.id));
+});
+

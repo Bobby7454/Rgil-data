@@ -1301,6 +1301,11 @@ export const ExamNotificationsPanel: React.FC<ExamNotificationsPanelProps> = ({
                           Optional Paper Unset ({missingOpt.length})
                         </span>
                       )}
+                      {(!n.applyFrom || !n.paymentWindow?.isConfigured) && (
+                        <span className="px-2 py-0.5 rounded-xs bg-amber-100 text-amber-950 border border-amber-400 font-label text-label-sm">
+                          Set Apply From to enable payment matching
+                        </span>
+                      )}
                     </div>
 
                     <h3 className="font-title text-title-md text-light-primary">{n.title}</h3>
@@ -1359,19 +1364,38 @@ export const ExamNotificationsPanel: React.FC<ExamNotificationsPanelProps> = ({
                         className={
                           n.paymentWindow?.isConfigured
                             ? 'text-emerald-800 font-medium'
-                            : 'text-amber-800 font-medium'
+                            : 'text-amber-900 font-semibold'
                         }
                       >
                         Payment Window:{' '}
                         {n.paymentWindow?.isConfigured
                           ? `${n.paymentWindow.applyFrom} → ${n.paymentWindow.endDate}`
-                          : 'Not configured (set Apply From)'}
+                          : 'Set Apply From to enable payment matching'}
                       </span>
                       <span>Start: {n.startDate || '—'}</span>
                       <span>No Fine Until: {n.lastDateNoFine || '—'}</span>
                       <span>With Fine Until: {n.lastDateWithFine || '—'}</span>
                       <span>Exam Start: {n.examStartDate || '—'}</span>
                     </div>
+                    {(!n.applyFrom || !n.paymentWindow?.isConfigured) && (
+                      <div
+                        role="alert"
+                        className="mt-1 px-3 py-1.5 rounded-xs bg-amber-50 border border-amber-400 font-body text-body-sm text-amber-950 flex items-center justify-between gap-2"
+                      >
+                        <span>
+                          <strong>Action required:</strong> Set Apply From to enable payment matching. Receipts are not counted automatically until Apply From is saved.
+                        </span>
+                        {canEdit && (
+                          <button
+                            type="button"
+                            onClick={() => openEditForm(n)}
+                            className="px-2 py-0.5 rounded-xs bg-amber-200 hover:bg-amber-300 text-amber-950 border border-amber-400 font-label text-label-sm shrink-0 cursor-pointer"
+                          >
+                            Set Apply From
+                          </button>
+                        )}
+                      </div>
+                    )}
                   </div>
 
                   <div className="flex flex-wrap items-center gap-gutter-xs shrink-0">
@@ -1825,11 +1849,21 @@ export const ExamNotificationsPanel: React.FC<ExamNotificationsPanelProps> = ({
                         type="date"
                         value={applyFrom}
                         onChange={(e) => setApplyFrom(e.target.value)}
-                        className="px-2.5 py-1.5 rounded-sm border border-light-outline-variant bg-white font-body text-body-sm"
+                        className={`px-2.5 py-1.5 rounded-sm border bg-white font-body text-body-sm ${
+                          !applyFrom.trim()
+                            ? 'border-amber-500 ring-1 ring-amber-300'
+                            : 'border-light-outline-variant'
+                        }`}
                       />
-                      <span className="text-[11px] font-body text-light-on-surface-variant">
-                        Receipts earlier than this stay Historical
-                      </span>
+                      {!applyFrom.trim() ? (
+                        <span className="text-[11px] font-body font-medium text-amber-900">
+                          Set Apply From to enable payment matching — without it, receipts are not auto-matched.
+                        </span>
+                      ) : (
+                        <span className="text-[11px] font-body text-light-on-surface-variant">
+                          Receipts earlier than this stay Historical
+                        </span>
+                      )}
                     </label>
                     <label className="flex flex-col gap-1">
                       <span className="font-label text-label-sm text-light-on-surface-variant">

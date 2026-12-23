@@ -18,6 +18,7 @@ import type {
   ExamPaperSlot,
   ExamScheduleRecord,
   ParsedTimetableCandidate,
+  PaymentCleanupReport,
 } from '../types/academic';
 
 export type ExamHubSection =
@@ -124,9 +125,12 @@ export const ExamsView: React.FC<{ initialSection?: ExamHubSection }> = ({
     deleteExamSchedule,
     fetchExamTimetableFile,
     fetchNotificationCandidates,
+    fetchPaymentCleanupReport,
+    dismissPaymentCleanupBanner,
     reconcileNotificationPayments,
     issueExamAcknowledgement,
     voidExamAcknowledgement,
+    hideDraftAcknowledgement,
     currentRoute,
     historyState,
     navigationNonce,
@@ -172,6 +176,35 @@ export const ExamsView: React.FC<{ initialSection?: ExamHubSection }> = ({
     [qObj, updateRouteQuery],
   );
 
+  const [cleanupReport, setCleanupReport] = useState<PaymentCleanupReport | null>(null);
+  const [dismissingCleanup, setDismissingCleanup] = useState(false);
+
+  useEffect(() => {
+    let cancelled = false;
+    void fetchPaymentCleanupReport()
+      .then((rep) => {
+        if (!cancelled) setCleanupReport(rep);
+      })
+      .catch(() => {
+        // ignore quietly
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [fetchPaymentCleanupReport]);
+
+  const handleDismissCleanupBanner = async () => {
+    setDismissingCleanup(true);
+    try {
+      const updated = await dismissPaymentCleanupBanner();
+      setCleanupReport(updated);
+    } catch {
+      // handled in context
+    } finally {
+      setDismissingCleanup(false);
+    }
+  };
+
   // Acknowledgements sub-tab state (URL-synced)
   const [ackPayload, setAckPayload] = useState<ExamNotificationCandidatesResponse | null>(null);
   const [loadingAcks, setLoadingAcks] = useState(false);
@@ -182,6 +215,11 @@ export const ExamsView: React.FC<{ initialSection?: ExamHubSection }> = ({
   const ackSearch = hubSection === 'acknowledgements' ? qObj.q || '' : '';
   const [ackSearchInput, setAckSearchInput] = useState(ackSearch);
   const ackModalId = hubSection === 'acknowledgements' ? qObj.ackId || '' : '';
+  const showHiddenAcks = hubSection === 'acknowledgements' && qObj.hidden === '1';
+  const [hideDraftTarget, setHideDraftTarget] = useState<ExamAcknowledgementRecord | null>(null);
+  const [hideDraftReason, setHideDraftReason] = useState('');
+  const [hideDraftError, setHideDraftError] = useState('');
+  const [hidingDraft, setHidingDraft] = useState(false);
 
   useEffect(() => {
     setAckSearchInput((prev) => (prev.trim() === ackSearch ? prev : ackSearch));
@@ -203,12 +241,21 @@ export const ExamsView: React.FC<{ initialSection?: ExamHubSection }> = ({
           status: ackStatusFilter !== 'ALL' ? ackStatusFilter : undefined,
           q: ackSearch || undefined,
           ackId: ackModalId || undefined,
+          hidden: showHiddenAcks ? '1' : undefined,
           ...patch,
         },
         opts,
       );
     },
-    [ackModalId, ackSearch, ackStatusFilter, qObj.notif, selectedNotificationId, updateRouteQuery],
+    [
+      ackModalId,
+      ackSearch,
+      ackStatusFilter,
+      qObj.notif,
+      selectedNotificationId,
+      showHiddenAcks,
+      updateRouteQuery,
+    ],
   );
 
   const loadAcknowledgementsForSelected = useCallback(async () => {
@@ -218,14 +265,16 @@ export const ExamsView: React.FC<{ initialSection?: ExamHubSection }> = ({
     }
     setLoadingAcks(true);
     try {
-      const resp = await fetchNotificationCandidates(selectedNotificationId);
+      const resp = await fetchNotificationCandidates(selectedNotificationId, {
+        includeHidden: showHiddenAcks,
+      });
       setAckPayload(resp);
     } catch {
       // toast handled in context
     } finally {
       setLoadingAcks(false);
     }
-  }, [fetchNotificationCandidates, selectedNotificationId]);
+  }, [fetchNotificationCandidates, selectedNotificationId, showHiddenAcks]);
 
   useEffect(() => {
     if (hubSection === 'acknowledgements' && selectedNotificationId) {
@@ -1235,6 +1284,73 @@ export const ExamsView: React.FC<{ initialSection?: ExamHubSection }> = ({
         </nav>
       </header>
 
+      {cleanupReport?.hasImpact && !cleanupReport.bannerDismissedAt && (
+        <div
+          role="region"
+          aria-label="Payment cleanup summary banner"
+          className="px-4 py-3 rounded-sm bg-light-surface-container-low border-l-4 border-light-primary border border-light-outline-variant flex flex-wrap items-center justify-between gap-3"
+        >
+          <div className="flex items-start gap-2.5 min-w-0">
+            <span className="material-symbols-outlined text-[20px] text-light-primary shrink-0 mt-0.5" aria-hidden="true">
+              verified_user
+            </span>
+            <div className="font-body text-body-sm text-light-on-surface">
+              <strong className="font-label text-light-primary">
+                Payment cleanup ran on{' '}
+                {(() => {
+                  const dt = new Date(cleanupReport.ranAt);
+                  return Number.isNaN(dt.getTime())
+                    ? cleanupReport.ranAt
+                    : dt.toLocaleString('en-IN', {
+                        day: '2-digit',
+                        month: 'short',
+                        year: 'numeric',
+                        hour: '2-digit',
+                        minute: '2-digit',
+                      });
+                })()}
+                :
+              </strong>{' '}
+              <span className="tabular-nums">
+                {cleanupReport.receiptsHistoricalCount} receipt(s) became Historical,{' '}
+                {cleanupReport.studentsChangedCount} student(s) changed status.
+              </span>
+              {cleanupReport.issuedAckConflicts.length > 0 && (
+                <span className="ml-1.5 font-label text-red-800">
+                  ({cleanupReport.issuedAckConflicts.length} Issued Ack conflict(s) flagged)
+                </span>
+              )}
+            </div>
+          </div>
+
+          <div className="flex items-center gap-2 shrink-0">
+            <button
+              type="button"
+              onClick={() =>
+                navigate('exams', {
+                  examSection: 'candidates',
+                  query: {
+                    ...(selectedNotificationId ? { notif: selectedNotificationId } : {}),
+                    cleanupReport: '1',
+                  },
+                })
+              }
+              className="px-3 py-1.5 rounded-sm bg-light-primary text-light-on-primary font-label text-label-sm cursor-pointer"
+            >
+              View report
+            </button>
+            <button
+              type="button"
+              disabled={dismissingCleanup}
+              onClick={() => void handleDismissCleanupBanner()}
+              className="px-3 py-1.5 rounded-sm border border-light-outline-variant bg-white text-light-on-surface-variant hover:text-light-on-surface font-label text-label-sm cursor-pointer disabled:opacity-60"
+            >
+              {dismissingCleanup ? 'Dismissing...' : 'Dismiss'}
+            </button>
+          </div>
+        </div>
+      )}
+
       {hubSection === 'notifications' && (
         <ExamNotificationsPanel
           selectedNotificationId={selectedNotificationId}
@@ -1338,7 +1454,21 @@ export const ExamsView: React.FC<{ initialSection?: ExamHubSection }> = ({
                   placeholder="Search ack no, roll no, name..."
                   className="px-3 py-1.5 rounded-sm border border-light-outline-variant bg-white font-body text-body-sm w-56"
                 />
-                {(ackStatusFilter !== 'ALL' || Boolean(ackSearch)) && (
+                <label className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-sm border border-light-outline-variant bg-white font-label text-label-sm cursor-pointer select-none">
+                  <input
+                    type="checkbox"
+                    checked={showHiddenAcks}
+                    onChange={(e) =>
+                      commitAckQuery({
+                        hidden: e.target.checked ? '1' : undefined,
+                      })
+                    }
+                  />
+                  <span>
+                    Show hidden / voided ({ackPayload?.summary.hiddenAcknowledgementCount ?? 0})
+                  </span>
+                </label>
+                {(ackStatusFilter !== 'ALL' || Boolean(ackSearch) || showHiddenAcks) && (
                   <button
                     type="button"
                     onClick={() => {
@@ -1376,6 +1506,11 @@ export const ExamsView: React.FC<{ initialSection?: ExamHubSection }> = ({
                   Voided:{' '}
                   {(ackPayload.acknowledgements || []).filter((a) => a.status === 'Voided').length}
                 </span>
+                {(ackPayload.summary.hiddenAcknowledgementCount ?? 0) > 0 && (
+                  <span className="px-2.5 py-1 rounded-xs bg-slate-100 text-slate-800 border border-slate-300">
+                    Hidden: {ackPayload.summary.hiddenAcknowledgementCount}
+                  </span>
+                )}
                 {readyToIssueCandidates.length > 0 && (
                   <span className="px-2.5 py-1 rounded-xs bg-light-primary text-light-on-primary">
                     Ready to Issue (Paid): {readyToIssueCandidates.length}
@@ -1468,6 +1603,11 @@ export const ExamsView: React.FC<{ initialSection?: ExamHubSection }> = ({
                           <div className="text-[11px] text-light-on-surface-variant">
                             {ack.receiptNos.length > 0 ? ack.receiptNos.join(', ') : '—'}
                           </div>
+                          {ack.replacesAckNo && (
+                            <div className="text-[11px] text-[#002147]">
+                              Replaces {ack.replacesAckNo}
+                            </div>
+                          )}
                         </td>
                         <td className="px-3 py-2.5">
                           <button
@@ -1523,32 +1663,64 @@ export const ExamsView: React.FC<{ initialSection?: ExamHubSection }> = ({
                           ₹{ack.totalFeePaid.toLocaleString('en-IN')}
                         </td>
                         <td className="px-3 py-2.5 whitespace-nowrap">
-                          <span
-                            className={`px-2 py-0.5 rounded-xs border font-label text-label-sm ${
-                              ack.status === 'Voided'
-                                ? 'bg-red-50 text-red-800 border-red-300'
-                                : ack.isPartial
-                                  ? 'bg-amber-50 text-amber-900 border-amber-300'
-                                  : 'bg-emerald-50 text-emerald-800 border-emerald-300'
-                            }`}
-                          >
-                            {ack.status}
-                            {ack.isPartial ? ' (Partial)' : ''}
-                          </span>
+                          <div className="flex flex-wrap items-center gap-1">
+                            <span
+                              className={`px-2 py-0.5 rounded-xs border font-label text-label-sm ${
+                                ack.status === 'Voided'
+                                  ? 'bg-red-50 text-red-800 border-red-300'
+                                  : ack.isPartial
+                                    ? 'bg-amber-50 text-amber-900 border-amber-300'
+                                    : 'bg-emerald-50 text-emerald-800 border-emerald-300'
+                              }`}
+                            >
+                              {ack.status}
+                              {ack.isPartial ? ' (Partial)' : ''}
+                            </span>
+                            {ack.hiddenAt && (
+                              <span className="px-1.5 py-0.5 rounded-xs bg-slate-100 text-slate-700 border border-slate-300 font-label text-[11px]">
+                                Hidden
+                              </span>
+                            )}
+                          </div>
                         </td>
                         <td className="px-3 py-2.5 text-right whitespace-nowrap">
-                          <button
-                            type="button"
-                            onClick={() =>
-                              commitAckQuery(
-                                { ackId: ack.id },
-                                { push: true, highlightId: ack.id },
-                              )
-                            }
-                            className="px-2.5 py-1 rounded-xs bg-light-primary text-light-on-primary font-label text-label-sm cursor-pointer"
-                          >
-                            View / Print
-                          </button>
+                          <div className="inline-flex items-center gap-1.5">
+                            <a
+                              href={`/verify?ack=${encodeURIComponent(ack.acknowledgementNo)}`}
+                              target="_blank"
+                              rel="noopener noreferrer"
+                              className="px-2 py-1 rounded-xs border border-[#002147] text-[#002147] hover:bg-[#fdf8e6] font-label text-label-sm"
+                            >
+                              Verify
+                            </a>
+                            <button
+                              type="button"
+                              onClick={() =>
+                                commitAckQuery(
+                                  { ackId: ack.id },
+                                  { push: true, highlightId: ack.id },
+                                )
+                              }
+                              className="px-2.5 py-1 rounded-xs bg-light-primary text-light-on-primary font-label text-label-sm cursor-pointer"
+                            >
+                              View / Print
+                            </button>
+                            {canEdit &&
+                              !ack.hiddenAt &&
+                              (ack.status === 'Voided' || ack.isPartial) && (
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    setHideDraftTarget(ack);
+                                    setHideDraftReason('');
+                                    setHideDraftError('');
+                                  }}
+                                  className="px-2 py-1 rounded-xs border border-red-300 bg-red-50 text-red-900 hover:bg-red-100 font-label text-label-sm cursor-pointer"
+                                >
+                                  Delete Draft / Partial
+                                </button>
+                              )}
+                          </div>
                         </td>
                       </tr>
                     );
@@ -1578,6 +1750,92 @@ export const ExamsView: React.FC<{ initialSection?: ExamHubSection }> = ({
               }
             }}
           />
+
+          {hideDraftTarget && (
+            <div
+              role="dialog"
+              aria-modal="true"
+              aria-label="Hide draft or voided acknowledgement"
+              className="fixed inset-0 z-50 bg-black/50 flex items-center justify-center p-4"
+              onClick={(e) => {
+                if (e.target === e.currentTarget && !hidingDraft) setHideDraftTarget(null);
+              }}
+            >
+              <form
+                onSubmit={async (e) => {
+                  e.preventDefault();
+                  const clean = hideDraftReason.trim();
+                  if (!clean) {
+                    setHideDraftError('Enter a mandatory reason before hiding this acknowledgement.');
+                    return;
+                  }
+                  if (!selectedNotificationId) return;
+                  setHideDraftError('');
+                  setHidingDraft(true);
+                  try {
+                    const resp = await hideDraftAcknowledgement(
+                      selectedNotificationId,
+                      hideDraftTarget.id,
+                      { reason: clean, includeHidden: showHiddenAcks },
+                    );
+                    setAckPayload(resp);
+                    setHideDraftTarget(null);
+                    setHideDraftReason('');
+                  } finally {
+                    setHidingDraft(false);
+                  }
+                }}
+                className="w-full max-w-md rounded-sm bg-white border-2 border-[#002147] p-5 flex flex-col gap-3"
+              >
+                <div className="font-title text-title-md text-[#002147]">
+                  Hide {hideDraftTarget.isPartial ? 'Partial / Draft' : 'Voided'} Acknowledgement
+                </div>
+                <p className="font-body text-body-sm text-light-on-surface-variant">
+                  Acknowledgement{' '}
+                  <strong className="font-mono text-[#002147]">
+                    {hideDraftTarget.acknowledgementNo}
+                  </strong>{' '}
+                  will be marked Voided &amp; hidden from the default list. Its number and verification
+                  audit trail remain preserved.
+                </p>
+                <label className="flex flex-col gap-1">
+                  <span className="font-label text-label-sm text-light-on-surface">
+                    Mandatory Reason *
+                  </span>
+                  <input
+                    type="text"
+                    value={hideDraftReason}
+                    onChange={(e) => {
+                      setHideDraftReason(e.target.value);
+                      setHideDraftError('');
+                    }}
+                    placeholder="e.g. Draft created before receipt adjustment"
+                    className="px-3 py-2 rounded-sm border border-light-outline-variant bg-white font-body text-body-md"
+                  />
+                </label>
+                {hideDraftError && (
+                  <div className="font-body text-body-sm text-red-700">{hideDraftError}</div>
+                )}
+                <div className="flex justify-end gap-2 pt-2">
+                  <button
+                    type="button"
+                    disabled={hidingDraft}
+                    onClick={() => setHideDraftTarget(null)}
+                    className="px-3.5 py-1.5 rounded-sm border border-light-outline-variant font-label text-label-sm cursor-pointer"
+                  >
+                    Cancel
+                  </button>
+                  <button
+                    type="submit"
+                    disabled={hidingDraft}
+                    className="px-3.5 py-1.5 rounded-sm bg-red-700 text-white font-label text-label-sm cursor-pointer disabled:opacity-60"
+                  >
+                    {hidingDraft ? 'Hiding...' : 'Confirm Hide'}
+                  </button>
+                </div>
+              </form>
+            </div>
+          )}
         </div>
       )}
 

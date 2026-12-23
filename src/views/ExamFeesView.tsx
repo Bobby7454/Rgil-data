@@ -8,13 +8,30 @@ import {
   normalizeAcademicYear,
   normalizeBatchLabel,
 } from '../utils/examFeeNormalization';
-import type { ExamFeeHead, ExamFeeRecord, ExamFeeType } from '../types/academic';
+import type {
+  ExamFeeAllocationSummary,
+  ExamFeeDeletePreview,
+  ExamFeeHead,
+  ExamFeeRecord,
+  ExamFeeType,
+  FeeAllocationTargetOption,
+} from '../types/academic';
 import { exportExamFeesCsv, exportExamFeesExcel } from '../utils/spreadsheet';
 
 const PAGE_SIZE = 15;
 const VALID_FEE_TYPES = ['All', 'Regular', 'Supplementary'] as const;
 const VALID_FEE_HEADS = ['All', 'Exam Fee', 'UG Exam Fee', 'UG Supply Fee'] as const;
 const VALID_MATCH_FILTERS = ['All', 'Matched', 'Unmatched'] as const;
+const VALID_CLASSIFICATIONS = [
+  'All',
+  'Live',
+  'Backfilled',
+  'Historical',
+  'Allocated',
+  'Unallocated',
+  'Overpaid',
+  'Ignored',
+] as const;
 const VALID_SORT_FIELDS = [
   'rollNo',
   'studentName',
@@ -24,6 +41,7 @@ const VALID_SORT_FIELDS = [
   'feeHead',
   'feeType',
   'amount',
+  'classification',
   'receiptNo',
   'receiptDate',
   'paymentMode',
@@ -32,6 +50,8 @@ const VALID_SORT_FIELDS = [
 ] as const;
 const VALID_SORT_DIRS = ['asc', 'desc'] as const;
 const ISO_DATE_RE = /^\d{4}-\d{2}-\d{2}$/;
+
+type LedgerClassificationFilter = (typeof VALID_CLASSIFICATIONS)[number];
 
 type ExamFeeSortField =
   | 'rollNo'
@@ -42,6 +62,7 @@ type ExamFeeSortField =
   | 'feeHead'
   | 'feeType'
   | 'amount'
+  | 'classification'
   | 'receiptNo'
   | 'receiptDate'
   | 'paymentMode'
@@ -84,7 +105,17 @@ export const ExamFeesView: React.FC<{ embedded?: boolean }> = () => {
     examFees,
     examFeesLastSynced,
     examFeesError,
+    examNotifications,
     refreshExamFees,
+    fetchExamFeesLedger,
+    previewDeleteExamFees,
+    softDeleteExamFee,
+    bulkSoftDeleteExamFees,
+    restoreExamFee,
+    fetchFeeAllocationTargets,
+    attachExamFeeAllocation,
+    moveExamFeeAllocation,
+    unlinkExamFeeAllocation,
     isLoadingRecords,
     currentRoute,
     historyState,
@@ -97,6 +128,8 @@ export const ExamFeesView: React.FC<{ embedded?: boolean }> = () => {
     showToast,
   } = useRecords();
   const canExport = hasPermission('canExport');
+  const canEdit = hasPermission('canEdit');
+  const canManageFees = hasPermission('canDelete') || hasPermission('canEdit');
 
   const isLedgerRoute = currentRoute.routeKey === 'exams/fee-ledger';
   const qObj = useMemo(
@@ -121,6 +154,11 @@ export const ExamFeesView: React.FC<{ embedded?: boolean }> = () => {
     VALID_MATCH_FILTERS,
     'All',
   );
+  const classificationFilter: LedgerClassificationFilter = parseEnumParam(
+    qObj.cls,
+    VALID_CLASSIFICATIONS,
+    'All',
+  );
   const dateFrom = qObj.from && ISO_DATE_RE.test(qObj.from) ? qObj.from : '';
   const dateTo = qObj.to && ISO_DATE_RE.test(qObj.to) ? qObj.to : '';
   const sortField: ExamFeeSortField = parseEnumParam(
@@ -130,8 +168,46 @@ export const ExamFeesView: React.FC<{ embedded?: boolean }> = () => {
   );
   const sortDir: 'asc' | 'desc' = parseEnumParam(qObj.dir, VALID_SORT_DIRS, 'desc');
   const page = parsePositiveIntParam(qObj.page, 1);
+  const showDeleted = qObj.deleted === '1';
 
   const [refreshing, setRefreshing] = useState(false);
+  const [deletedCount, setDeletedCount] = useState(0);
+  const [deletedInclusiveFees, setDeletedInclusiveFees] = useState<ExamFeeRecord[] | null>(null);
+  const [includeDeletedExport, setIncludeDeletedExport] = useState(false);
+  const [exportingWithDeleted, setExportingWithDeleted] = useState(false);
+
+  // Selection for bulk soft delete
+  const [selectedFeeIds, setSelectedFeeIds] = useState<Set<string>>(new Set());
+
+  // Soft-delete preview & confirmation modal
+  const [deleteModal, setDeleteModal] = useState<{
+    ids: string[];
+    loading: boolean;
+    error: string | null;
+    preview: ExamFeeDeletePreview | null;
+  } | null>(null);
+  const [deleteReason, setDeleteReason] = useState('');
+  const [deleteTypedConfirm, setDeleteTypedConfirm] = useState('');
+  const [deletingFees, setDeletingFees] = useState(false);
+
+  // Restore modal
+  const [restoreModal, setRestoreModal] = useState<ExamFeeRecord | null>(null);
+  const [restoreReason, setRestoreReason] = useState('');
+  const [restoringFee, setRestoringFee] = useState(false);
+
+  // Manual allocation action modal (Attach / Move / Unlink)
+  const [allocModal, setAllocModal] = useState<{
+    mode: 'attach' | 'move' | 'unlink';
+    fee: ExamFeeRecord;
+    allocation?: ExamFeeAllocationSummary;
+  } | null>(null);
+  const [allocTargets, setAllocTargets] = useState<FeeAllocationTargetOption[]>([]);
+  const [loadingTargets, setLoadingTargets] = useState(false);
+  const [selectedTargetRegId, setSelectedTargetRegId] = useState('');
+  const [allocAmount, setAllocAmount] = useState('');
+  const [allocReason, setAllocReason] = useState('');
+  const [confirmClosedAdj, setConfirmClosedAdj] = useState(false);
+  const [savingAlloc, setSavingAlloc] = useState(false);
 
   const updateLedgerQuery = useCallback(
     (patch: Record<string, string | number | boolean | null | undefined>) => {
@@ -141,9 +217,60 @@ export const ExamFeesView: React.FC<{ embedded?: boolean }> = () => {
     [isLedgerRoute, qObj, updateRouteQuery],
   );
 
+  const reloadLedgerState = useCallback(
+    async (withDeleted = showDeleted) => {
+      const res = await fetchExamFeesLedger(withDeleted);
+      setDeletedCount(res.deletedCount);
+      if (withDeleted) {
+        setDeletedInclusiveFees(res.items);
+      } else {
+        setDeletedInclusiveFees(null);
+      }
+      return res;
+    },
+    [fetchExamFeesLedger, showDeleted],
+  );
+
+  useEffect(() => {
+    let cancelled = false;
+    void fetchExamFeesLedger(showDeleted)
+      .then((res) => {
+        if (cancelled) return;
+        setDeletedCount(res.deletedCount);
+        setDeletedInclusiveFees(showDeleted ? res.items : null);
+      })
+      .catch(() => {
+        // handled quietly if unauthenticated/loading
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [fetchExamFeesLedger, showDeleted]);
+
+  const activeLedgerItems = useMemo(() => {
+    if (showDeleted && deletedInclusiveFees) {
+      return deletedInclusiveFees;
+    }
+    return examFees;
+  }, [deletedInclusiveFees, examFees, showDeleted]);
+
+  useEffect(() => {
+    const activeIds = new Set(activeLedgerItems.filter((f) => !f.deletedAt).map((f) => f.id));
+    setSelectedFeeIds((prev) => {
+      if (prev.size === 0) return prev;
+      let changed = false;
+      const next = new Set<string>();
+      for (const id of prev) {
+        if (activeIds.has(id)) next.add(id);
+        else changed = true;
+      }
+      return changed ? next : prev;
+    });
+  }, [activeLedgerItems]);
+
   useRouteRestoration({
     routeKey: 'exams/fee-ledger',
-    ready: !(isLoadingRecords && examFees.length === 0),
+    ready: !(isLoadingRecords && activeLedgerItems.length === 0),
     historyState,
     navigationNonce,
     onConsumeHighlight: consumeRowHighlight,
@@ -152,7 +279,7 @@ export const ExamFeesView: React.FC<{ embedded?: boolean }> = () => {
   const handleRefresh = async () => {
     setRefreshing(true);
     try {
-      await refreshExamFees();
+      await reloadLedgerState(showDeleted);
       showToast('Exam fee records refreshed.');
     } catch (err) {
       showToast(err instanceof Error ? err.message : 'Unable to refresh exam fee records.');
@@ -177,40 +304,40 @@ export const ExamFeesView: React.FC<{ embedded?: boolean }> = () => {
 
   const courseOptions = useMemo(() => {
     const set = new Set<string>(['LL.B. (3-Year)', 'B.A. LL.B. (5-Year)']);
-    for (const item of examFees) {
+    for (const item of activeLedgerItems) {
       const canonical = normProgramme(item.course, item.rollNo);
       if (canonical) set.add(canonical);
     }
     return Array.from(set).sort();
-  }, [examFees]);
+  }, [activeLedgerItems]);
 
   const batchOptions = useMemo(() => {
     const set = new Set<string>();
-    for (const item of examFees) {
+    for (const item of activeLedgerItems) {
       const itemCourse = normProgramme(item.course, item.rollNo);
       if (course !== 'All courses' && itemCourse !== course) continue;
       const b = normalizeBatchLabel(item.batch, itemCourse, item.rollNo);
       if (b) set.add(b);
     }
     return Array.from(set).sort().reverse();
-  }, [examFees, course]);
+  }, [activeLedgerItems, course]);
 
   const academicYearOptions = useMemo(() => {
     const set = new Set<string>();
-    for (const item of examFees) {
+    for (const item of activeLedgerItems) {
       const ay = normalizeAcademicYear(item.academicYear, item.receiptDate);
       if (ay) set.add(ay);
     }
     return Array.from(set).sort().reverse();
-  }, [examFees]);
+  }, [activeLedgerItems]);
 
-  const filtered = useMemo(() => {
-    const q = search.trim().toLowerCase();
-    return examFees.filter((item) => {
+  const matchesLedgerFilters = useCallback(
+    (item: ExamFeeRecord) => {
       const itemCourse = normProgramme(item.course, item.rollNo);
       const itemBatch = normalizeBatchLabel(item.batch, itemCourse, item.rollNo);
       const itemAy = normalizeAcademicYear(item.academicYear, item.receiptDate);
 
+      const q = search.trim().toLowerCase();
       if (q) {
         const hay = `${item.rollNo} ${item.studentName} ${item.fatherName} ${item.receiptNo} ${item.paymentRef} ${item.counter}`.toLowerCase();
         if (!hay.includes(q)) return false;
@@ -222,47 +349,86 @@ export const ExamFeesView: React.FC<{ embedded?: boolean }> = () => {
       if (feeHead !== 'All' && item.feeHead !== feeHead) return false;
       if (matchFilter === 'Matched' && !item.matched) return false;
       if (matchFilter === 'Unmatched' && item.matched) return false;
+      if (classificationFilter !== 'All') {
+        const cls = item.classification || 'Unallocated';
+        const timing = item.timingClassification || 'Historical';
+        if (classificationFilter === 'Live') {
+          if (timing !== 'Live') return false;
+        } else if (classificationFilter === 'Backfilled') {
+          if (timing !== 'Backfilled') return false;
+        } else if (classificationFilter === 'Overpaid') {
+          if (!item.isOverpaid) return false;
+        } else if (classificationFilter === 'Historical') {
+          if (cls !== 'Historical' && timing !== 'Historical') return false;
+        } else if (cls !== classificationFilter) {
+          return false;
+        }
+      }
       if (dateFrom && (!item.receiptDate || item.receiptDate < dateFrom)) return false;
       if (dateTo && (!item.receiptDate || item.receiptDate > dateTo)) return false;
       return true;
-    });
-  }, [academicYear, batch, course, dateFrom, dateTo, examFees, feeHead, feeType, matchFilter, search]);
+    },
+    [
+      academicYear,
+      batch,
+      classificationFilter,
+      course,
+      dateFrom,
+      dateTo,
+      feeHead,
+      feeType,
+      matchFilter,
+      search,
+    ],
+  );
 
-  const sortedFiltered = useMemo(() => {
-    const list = [...filtered];
-    const dir = sortDir === 'asc' ? 1 : -1;
-    list.sort((a, b) => {
-      switch (sortField) {
-        case 'amount':
-          return (Number(a.amount || 0) - Number(b.amount || 0)) * dir;
-        case 'receiptDate':
-          return (
-            String(a.receiptDate || '').localeCompare(String(b.receiptDate || '')) * dir ||
-            String(a.receiptNo || '').localeCompare(String(b.receiptNo || ''), undefined, { numeric: true }) * dir
-          );
-        case 'rollNo':
-        case 'receiptNo':
-        case 'batch':
-        case 'academicYear':
-          return (
-            String(a[sortField] || '').localeCompare(String(b[sortField] || ''), undefined, {
-              numeric: true,
-              sensitivity: 'base',
-            }) * dir
-          );
-        default:
-          return (
-            String(a[sortField] || '').localeCompare(String(b[sortField] || ''), undefined, {
-              sensitivity: 'base',
-            }) * dir
-          );
-      }
-    });
-    return list;
-  }, [filtered, sortDir, sortField]);
+  const filtered = useMemo(
+    () => activeLedgerItems.filter(matchesLedgerFilters),
+    [activeLedgerItems, matchesLedgerFilters],
+  );
 
+  const sortLedgerList = useCallback(
+    (source: ExamFeeRecord[]) => {
+      const list = [...source];
+      const dir = sortDir === 'asc' ? 1 : -1;
+      list.sort((a, b) => {
+        switch (sortField) {
+          case 'amount':
+            return (Number(a.amount || 0) - Number(b.amount || 0)) * dir;
+          case 'receiptDate':
+            return (
+              String(a.receiptDate || '').localeCompare(String(b.receiptDate || '')) * dir ||
+              String(a.receiptNo || '').localeCompare(String(b.receiptNo || ''), undefined, { numeric: true }) * dir
+            );
+          case 'rollNo':
+          case 'receiptNo':
+          case 'batch':
+          case 'academicYear':
+            return (
+              String(a[sortField] || '').localeCompare(String(b[sortField] || ''), undefined, {
+                numeric: true,
+                sensitivity: 'base',
+              }) * dir
+            );
+          default:
+            return (
+              String(a[sortField] || '').localeCompare(String(b[sortField] || ''), undefined, {
+                sensitivity: 'base',
+              }) * dir
+            );
+        }
+      });
+      return list;
+    },
+    [sortDir, sortField],
+  );
+
+  const sortedFiltered = useMemo(() => sortLedgerList(filtered), [filtered, sortLedgerList]);
+
+  // Summary cards ALWAYS exclude soft-deleted receipts
   const summary = useMemo(() => {
     let totalAmount = 0;
+    let totalCount = 0;
     let regularAmount = 0;
     let regularCount = 0;
     let supplementaryAmount = 0;
@@ -271,6 +437,8 @@ export const ExamFeesView: React.FC<{ embedded?: boolean }> = () => {
     const paidRolls = new Set<string>();
 
     for (const item of filtered) {
+      if (item.deletedAt) continue;
+      totalCount += 1;
       const amt = Number(item.amount || 0);
       totalAmount += amt;
       if (item.feeType === 'Regular') {
@@ -287,7 +455,7 @@ export const ExamFeesView: React.FC<{ embedded?: boolean }> = () => {
 
     return {
       totalAmount,
-      totalCount: filtered.length,
+      totalCount,
       regularAmount,
       regularCount,
       supplementaryAmount,
@@ -309,13 +477,247 @@ export const ExamFeesView: React.FC<{ embedded?: boolean }> = () => {
       feeType !== 'All' ||
       feeHead !== 'All' ||
       matchFilter !== 'All' ||
+      classificationFilter !== 'All' ||
       dateFrom ||
-      dateTo,
+      dateTo ||
+      showDeleted,
   );
 
   const resetFilters = () => {
     setSearchInput('');
     resetRouteFilters('exams/fee-ledger');
+  };
+
+  const handleExport = async (format: 'csv' | 'xlsx') => {
+    setExportingWithDeleted(true);
+    try {
+      let rowsToExport = sortedFiltered;
+      if (includeDeletedExport && !showDeleted) {
+        const res = await fetchExamFeesLedger(true);
+        rowsToExport = sortLedgerList(res.items.filter(matchesLedgerFilters));
+      } else if (!includeDeletedExport) {
+        rowsToExport = sortedFiltered.filter((f) => !f.deletedAt);
+      }
+      if (format === 'csv') {
+        exportExamFeesCsv(rowsToExport, { includeDeleted: includeDeletedExport });
+      } else {
+        exportExamFeesExcel(rowsToExport, { includeDeleted: includeDeletedExport });
+      }
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : 'Unable to export exam fee ledger.');
+    } finally {
+      setExportingWithDeleted(false);
+    }
+  };
+
+  const openDeletePreviewModal = async (ids: string[]) => {
+    const cleanIds = Array.from(new Set(ids.filter(Boolean)));
+    if (cleanIds.length === 0) return;
+    setDeleteReason('');
+    setDeleteTypedConfirm('');
+    setDeleteModal({ ids: cleanIds, loading: true, error: null, preview: null });
+    try {
+      const preview = await previewDeleteExamFees(cleanIds);
+      setDeleteModal({ ids: cleanIds, loading: false, error: null, preview });
+    } catch (err) {
+      setDeleteModal({
+        ids: cleanIds,
+        loading: false,
+        error: err instanceof Error ? err.message : 'Failed to load deletion impact preview.',
+        preview: null,
+      });
+    }
+  };
+
+  const handleConfirmSoftDelete = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!deleteModal?.preview) return;
+    const reasonClean = deleteReason.trim();
+    if (!reasonClean) {
+      showToast('Enter a mandatory reason before deleting receipt(s).');
+      return;
+    }
+    const preview = deleteModal.preview;
+    if (preview.requiresTypedReceiptNo) {
+      const expected = preview.expectedConfirmValue.trim().toLowerCase();
+      if (deleteTypedConfirm.trim().toLowerCase() !== expected) {
+        showToast(`Type "${preview.expectedConfirmValue}" exactly to confirm voiding linked acknowledgements.`);
+        return;
+      }
+    }
+    setDeletingFees(true);
+    try {
+      if (deleteModal.ids.length === 1) {
+        await softDeleteExamFee({
+          id: deleteModal.ids[0],
+          reason: reasonClean,
+          confirmReceiptNo: deleteTypedConfirm.trim() || undefined,
+          confirmText: deleteTypedConfirm.trim() || undefined,
+        });
+      } else {
+        await bulkSoftDeleteExamFees({
+          ids: deleteModal.ids,
+          reason: reasonClean,
+          confirmReceiptNo: deleteTypedConfirm.trim() || undefined,
+          confirmText: deleteTypedConfirm.trim() || undefined,
+        });
+      }
+      setSelectedFeeIds((prev) => {
+        const next = new Set(prev);
+        for (const id of deleteModal.ids) next.delete(id);
+        return next;
+      });
+      setDeleteModal(null);
+      await reloadLedgerState(showDeleted).catch(() => {});
+    } catch {
+      // toast handled in context
+    } finally {
+      setDeletingFees(false);
+    }
+  };
+
+  const handleConfirmRestore = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!restoreModal) return;
+    const clean = restoreReason.trim();
+    if (!clean) {
+      showToast('Enter a mandatory reason before restoring this receipt.');
+      return;
+    }
+    setRestoringFee(true);
+    try {
+      await restoreExamFee({ id: restoreModal.id, reason: clean });
+      setRestoreModal(null);
+      setRestoreReason('');
+      await reloadLedgerState(showDeleted).catch(() => {});
+    } catch {
+      // toast handled in context
+    } finally {
+      setRestoringFee(false);
+    }
+  };
+
+  const openAttachOrMoveModal = async (
+    mode: 'attach' | 'move',
+    fee: ExamFeeRecord,
+    allocation?: ExamFeeAllocationSummary,
+  ) => {
+    setAllocModal({ mode, fee, allocation });
+    setAllocTargets([]);
+    setSelectedTargetRegId('');
+    setAllocReason('');
+    setConfirmClosedAdj(false);
+    const unalloc = Number(
+      (fee.unallocatedAmount !== undefined ? fee.unallocatedAmount : fee.amount).toFixed(2),
+    );
+    setAllocAmount(mode === 'attach' ? String(unalloc) : String(allocation?.allocatedAmount ?? ''));
+    setLoadingTargets(true);
+    try {
+      const targets = await fetchFeeAllocationTargets({
+        studentId: fee.matchedStudentId || undefined,
+        rollNo: fee.rollNo || undefined,
+      });
+      const filteredTargets =
+        mode === 'move' && allocation
+          ? targets.filter((t) => t.registrationId !== allocation.registrationId)
+          : targets;
+      setAllocTargets(filteredTargets);
+      const preferred =
+        filteredTargets.find(
+          (t) => t.kind === fee.feeType && t.balance > 0 && t.notificationStatus === 'open',
+        ) ||
+        filteredTargets.find((t) => t.kind === fee.feeType && t.balance > 0) ||
+        filteredTargets[0];
+      if (preferred) {
+        setSelectedTargetRegId(preferred.registrationId);
+        if (mode === 'attach') {
+          const suggested =
+            preferred.balance > 0 ? Math.min(unalloc, preferred.balance) : unalloc;
+          setAllocAmount(String(Number(suggested.toFixed(2))));
+        }
+      }
+    } catch {
+      // toast handled in context
+    } finally {
+      setLoadingTargets(false);
+    }
+  };
+
+  const openUnlinkModal = (fee: ExamFeeRecord, allocation: ExamFeeAllocationSummary) => {
+    setAllocModal({ mode: 'unlink', fee, allocation });
+    setAllocTargets([]);
+    setSelectedTargetRegId('');
+    setAllocAmount(String(allocation.allocatedAmount));
+    setAllocReason('');
+    setConfirmClosedAdj(false);
+  };
+
+  const selectedTargetOption = useMemo(
+    () => allocTargets.find((t) => t.registrationId === selectedTargetRegId) || null,
+    [allocTargets, selectedTargetRegId],
+  );
+
+  const allocNeedsClosedConfirm = useMemo(() => {
+    if (!allocModal) return false;
+    if (allocModal.allocation) {
+      const srcNotif = examNotifications.find(
+        (n) => n.id === allocModal.allocation!.notificationId,
+      );
+      if (srcNotif?.status === 'closed') return true;
+    }
+    if (selectedTargetOption?.notificationStatus === 'closed') return true;
+    return false;
+  }, [allocModal, examNotifications, selectedTargetOption]);
+
+  const handleSubmitAllocModal = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!allocModal) return;
+    const reasonClean = allocReason.trim();
+    if (!reasonClean) {
+      showToast('Enter a mandatory reason for this allocation adjustment.');
+      return;
+    }
+    if (allocNeedsClosedConfirm && !confirmClosedAdj) {
+      showToast('Confirm the closed-notification adjustment checkbox to proceed.');
+      return;
+    }
+    setSavingAlloc(true);
+    try {
+      if (allocModal.mode === 'attach') {
+        if (!selectedTargetRegId) {
+          showToast('Select a target registration.');
+          return;
+        }
+        const parsedAmt = Number(allocAmount);
+        await attachExamFeeAllocation({
+          examFeeId: allocModal.fee.id,
+          registrationId: selectedTargetRegId,
+          amount: Number.isFinite(parsedAmt) && parsedAmt > 0 ? parsedAmt : undefined,
+          reason: reasonClean,
+          confirmClosedAdjustment: confirmClosedAdj,
+        });
+      } else if (allocModal.mode === 'move' && allocModal.allocation) {
+        if (!selectedTargetRegId) {
+          showToast('Select a target registration.');
+          return;
+        }
+        await moveExamFeeAllocation(allocModal.allocation.id, {
+          targetRegistrationId: selectedTargetRegId,
+          reason: reasonClean,
+          confirmClosedAdjustment: confirmClosedAdj,
+        });
+      } else if (allocModal.mode === 'unlink' && allocModal.allocation) {
+        await unlinkExamFeeAllocation(allocModal.allocation.id, {
+          reason: reasonClean,
+          confirmClosedAdjustment: confirmClosedAdj,
+        });
+      }
+      setAllocModal(null);
+    } catch {
+      // toast handled in context
+    } finally {
+      setSavingAlloc(false);
+    }
   };
 
   const handleRowOpen = (item: ExamFeeRecord) => {
@@ -339,6 +741,7 @@ export const ExamFeesView: React.FC<{ embedded?: boolean }> = () => {
     { field: 'feeHead', label: 'Fee Head' },
     { field: 'feeType', label: 'Type' },
     { field: 'amount', label: 'Amount', align: 'right' },
+    { field: 'classification', label: 'Classification' },
     { field: 'receiptNo', label: 'Receipt No' },
     { field: 'receiptDate', label: 'Date' },
     { field: 'paymentMode', label: 'Payment Mode' },
@@ -385,10 +788,18 @@ export const ExamFeesView: React.FC<{ embedded?: boolean }> = () => {
 
             {canExport && (
               <>
+                <label className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-sm border border-light-outline-variant bg-light-surface-container-low font-label text-label-sm text-light-on-surface cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={includeDeletedExport}
+                    onChange={(e) => setIncludeDeletedExport(e.target.checked)}
+                  />
+                  <span>Include deleted</span>
+                </label>
                 <button
                   type="button"
-                  disabled={sortedFiltered.length === 0}
-                  onClick={() => exportExamFeesCsv(sortedFiltered)}
+                  disabled={exportingWithDeleted || (sortedFiltered.length === 0 && !includeDeletedExport)}
+                  onClick={() => void handleExport('csv')}
                   className="inline-flex items-center gap-gutter-xs px-3 py-2 rounded-sm bg-light-surface-container-lowest text-light-primary border border-light-outline-variant hover:bg-light-surface-container-low disabled:opacity-50 disabled:cursor-not-allowed cursor-pointer"
                 >
                   <span className="material-symbols-outlined text-[18px]" aria-hidden="true">
@@ -398,8 +809,8 @@ export const ExamFeesView: React.FC<{ embedded?: boolean }> = () => {
                 </button>
                 <button
                   type="button"
-                  disabled={sortedFiltered.length === 0}
-                  onClick={() => exportExamFeesExcel(sortedFiltered)}
+                  disabled={exportingWithDeleted || (sortedFiltered.length === 0 && !includeDeletedExport)}
+                  onClick={() => void handleExport('xlsx')}
                   className="inline-flex items-center gap-gutter-xs px-3 py-2 rounded-sm bg-light-primary text-light-on-primary hover:bg-light-primary-container disabled:opacity-50 disabled:cursor-not-allowed cursor-pointer"
                 >
                   <span className="material-symbols-outlined text-[18px]" aria-hidden="true">
@@ -440,10 +851,18 @@ export const ExamFeesView: React.FC<{ embedded?: boolean }> = () => {
             </button>
             {canExport && (
               <>
+                <label className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-sm border border-light-outline-variant bg-light-surface-container-low font-label text-label-sm text-light-on-surface cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={includeDeletedExport}
+                    onChange={(e) => setIncludeDeletedExport(e.target.checked)}
+                  />
+                  <span>Include deleted</span>
+                </label>
                 <button
                   type="button"
-                  disabled={sortedFiltered.length === 0}
-                  onClick={() => exportExamFeesCsv(sortedFiltered)}
+                  disabled={exportingWithDeleted || (sortedFiltered.length === 0 && !includeDeletedExport)}
+                  onClick={() => void handleExport('csv')}
                   className="inline-flex items-center gap-gutter-xs px-3 py-1.5 rounded-sm bg-light-surface-container-lowest text-light-primary border border-light-outline-variant hover:bg-light-surface-container-low disabled:opacity-50 disabled:cursor-not-allowed cursor-pointer"
                 >
                   <span className="material-symbols-outlined text-[17px]" aria-hidden="true">
@@ -453,8 +872,8 @@ export const ExamFeesView: React.FC<{ embedded?: boolean }> = () => {
                 </button>
                 <button
                   type="button"
-                  disabled={sortedFiltered.length === 0}
-                  onClick={() => exportExamFeesExcel(sortedFiltered)}
+                  disabled={exportingWithDeleted || (sortedFiltered.length === 0 && !includeDeletedExport)}
+                  onClick={() => void handleExport('xlsx')}
                   className="inline-flex items-center gap-gutter-xs px-3 py-1.5 rounded-sm bg-light-primary text-light-on-primary hover:bg-light-primary-container disabled:opacity-50 disabled:cursor-not-allowed cursor-pointer"
                 >
                   <span className="material-symbols-outlined text-[17px]" aria-hidden="true">
@@ -665,7 +1084,7 @@ export const ExamFeesView: React.FC<{ embedded?: boolean }> = () => {
           </label>
         </div>
 
-        <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-[1fr_1fr_1fr_1fr_auto] gap-gutter-sm items-end pt-gutter-sm border-t border-light-outline-variant">
+        <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-[1fr_1fr_1fr_1fr_1fr_auto] gap-gutter-sm items-end pt-gutter-sm border-t border-light-outline-variant">
           <label className="flex flex-col gap-gutter-xs">
             <span className="font-label text-label-md text-light-on-surface-variant">Fee Head</span>
             <select
@@ -685,6 +1104,33 @@ export const ExamFeesView: React.FC<{ embedded?: boolean }> = () => {
                   {h}
                 </option>
               ))}
+            </select>
+          </label>
+
+          <label className="flex flex-col gap-gutter-xs">
+            <span className="font-label text-label-md text-light-on-surface-variant">
+              Classification
+            </span>
+            <select
+              value={classificationFilter}
+              onChange={(e) => {
+                const v = e.target.value;
+                updateLedgerQuery({
+                  cls: v === 'All' ? undefined : v,
+                  page: undefined,
+                });
+              }}
+              aria-label="Filter by receipt classification"
+              className="w-full px-3 py-2 rounded-sm bg-light-surface-container-lowest border border-light-outline-variant text-light-on-surface font-body text-body-md"
+            >
+              <option value="All">All classifications</option>
+              <option value="Live">Live (in-window live capture)</option>
+              <option value="Backfilled">Backfilled (in-window resync)</option>
+              <option value="Historical">Historical</option>
+              <option value="Allocated">Allocated</option>
+              <option value="Unallocated">Unallocated</option>
+              <option value="Overpaid">Overpaid / Surplus</option>
+              <option value="Ignored">Ignored</option>
             </select>
           </label>
 
@@ -746,6 +1192,50 @@ export const ExamFeesView: React.FC<{ embedded?: boolean }> = () => {
             Reset filters
           </button>
         </div>
+
+        {/* Ledger Secondary Controls: Show deleted + Bulk Delete */}
+        <div className="flex flex-wrap items-center justify-between gap-2 pt-2 border-t border-light-outline-variant">
+          <label className="inline-flex items-center gap-2 font-label text-label-md text-light-on-surface cursor-pointer">
+            <input
+              type="checkbox"
+              checked={showDeleted}
+              onChange={(e) => {
+                updateLedgerQuery({
+                  deleted: e.target.checked ? '1' : undefined,
+                  page: undefined,
+                });
+              }}
+            />
+            <span>
+              Show deleted ({deletedCount})
+            </span>
+          </label>
+
+          {canManageFees && selectedFeeIds.size > 0 && (
+            <div className="flex flex-wrap items-center gap-2">
+              <span className="font-label text-label-sm text-light-primary tabular-nums">
+                {selectedFeeIds.size} receipt(s) selected
+              </span>
+              <button
+                type="button"
+                onClick={() => void openDeletePreviewModal(Array.from(selectedFeeIds))}
+                className="inline-flex items-center gap-1 px-3 py-1.5 rounded-sm bg-red-700 text-white hover:bg-red-800 font-label text-label-sm cursor-pointer"
+              >
+                <span className="material-symbols-outlined text-[16px]" aria-hidden="true">
+                  delete
+                </span>
+                <span>Delete Selected ({selectedFeeIds.size})</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => setSelectedFeeIds(new Set())}
+                className="px-2.5 py-1.5 rounded-sm border border-light-outline-variant bg-white font-label text-label-sm text-light-on-surface-variant cursor-pointer"
+              >
+                Clear Selection
+              </button>
+            </div>
+          )}
+        </div>
       </section>
 
       {/* Unmatched Notice Strip */}
@@ -777,6 +1267,30 @@ export const ExamFeesView: React.FC<{ embedded?: boolean }> = () => {
           <table className="w-full border-collapse text-left">
             <thead>
               <tr className="bg-light-surface-container-low border-b border-light-outline-variant">
+                {canManageFees && (
+                  <th scope="col" className="px-3 py-2.5 text-center w-9">
+                    <input
+                      type="checkbox"
+                      aria-label="Select all active receipts on this page"
+                      checked={
+                        pageSlice.some((r) => !r.deletedAt) &&
+                        pageSlice.filter((r) => !r.deletedAt).every((r) => selectedFeeIds.has(r.id))
+                      }
+                      onChange={(e) => {
+                        const checked = e.target.checked;
+                        setSelectedFeeIds((prev) => {
+                          const next = new Set(prev);
+                          for (const r of pageSlice) {
+                            if (r.deletedAt) continue;
+                            if (checked) next.add(r.id);
+                            else next.delete(r.id);
+                          }
+                          return next;
+                        });
+                      }}
+                    />
+                  </th>
+                )}
                 {columns.map((col) => {
                   const isActive = sortField === col.field;
                   const iconName = isActive
@@ -817,44 +1331,107 @@ export const ExamFeesView: React.FC<{ embedded?: boolean }> = () => {
                     </th>
                   );
                 })}
+                <th scope="col" className="px-3 py-2.5 uppercase whitespace-nowrap text-left">
+                  <span className="font-label text-label-md text-light-on-surface-variant">
+                    Allocated To
+                  </span>
+                </th>
+                <th scope="col" className="px-3 py-2.5 uppercase whitespace-nowrap text-right">
+                  <span className="font-label text-label-md text-light-on-surface-variant">
+                    Actions
+                  </span>
+                </th>
               </tr>
             </thead>
             <tbody className="divide-y divide-light-outline-variant">
-              {isLoadingRecords && examFees.length === 0 ? (
-                <TableSkeletonRows rows={6} cols={13} label="Loading exam fee records..." />
+              {isLoadingRecords && activeLedgerItems.length === 0 ? (
+                <TableSkeletonRows
+                  rows={6}
+                  cols={canManageFees ? 17 : 16}
+                  label="Loading exam fee records..."
+                />
               ) : pageSlice.length === 0 ? (
                 <tr>
                   <td
-                    colSpan={13}
+                    colSpan={canManageFees ? 17 : 16}
                     className="px-4 py-10 text-center font-body text-body-md text-light-on-surface-variant"
                   >
-                    {examFees.length === 0
+                    {activeLedgerItems.length === 0
                       ? 'No exam fee receipts have been synced from the fee counter yet.'
                       : 'No exam fee receipts match the selected filters.'}
                   </td>
                 </tr>
               ) : (
                 pageSlice.map((item) => {
+                  const isDeleted = Boolean(item.deletedAt);
                   const isUnmatched = !item.matched;
+                  const cls = item.classification || 'Unallocated';
+                  const timing = item.timingClassification || 'Historical';
+                  const unallocAmt =
+                    item.unallocatedAmount !== undefined ? item.unallocatedAmount : item.amount;
+                  const clsStyle =
+                    cls === 'Allocated'
+                      ? 'bg-emerald-50 text-emerald-900 border-emerald-300'
+                      : cls === 'Unallocated'
+                        ? 'bg-amber-50 text-amber-950 border-amber-300'
+                        : cls === 'Ignored'
+                          ? 'bg-red-50 text-red-900 border-red-300'
+                          : 'bg-slate-100 text-slate-800 border-slate-300';
                   return (
                     <tr
                       key={item.id}
                       data-nav-row-id={item.id}
                       onClick={() => handleRowOpen(item)}
                       title={
-                        isUnmatched
-                          ? 'Roll No not matched to any student record'
-                          : 'Click to open student details'
+                        isDeleted
+                          ? `Deleted receipt: ${item.deleteReason || 'No reason'}`
+                          : isUnmatched
+                            ? 'Roll No not matched to any student record'
+                            : 'Click to open student details'
                       }
                       className={`transition-colors duration-state-change ${
-                        isUnmatched
-                          ? 'bg-warning-container/45 hover:bg-warning-container/70'
-                          : 'hover:bg-light-surface-container-low cursor-pointer'
+                        isDeleted
+                          ? 'bg-slate-100/90 text-slate-600'
+                          : isUnmatched
+                            ? 'bg-warning-container/45 hover:bg-warning-container/70'
+                            : 'hover:bg-light-surface-container-low cursor-pointer'
                       }`}
                     >
+                      {canManageFees && (
+                        <td
+                          className="px-3 py-2.5 text-center"
+                          onClick={(e) => e.stopPropagation()}
+                        >
+                          {!isDeleted ? (
+                            <input
+                              type="checkbox"
+                              checked={selectedFeeIds.has(item.id)}
+                              aria-label={`Select receipt ${item.receiptNo || item.receiptId}`}
+                              onChange={(e) => {
+                                const checked = e.target.checked;
+                                setSelectedFeeIds((prev) => {
+                                  const next = new Set(prev);
+                                  if (checked) next.add(item.id);
+                                  else next.delete(item.id);
+                                  return next;
+                                });
+                              }}
+                            />
+                          ) : (
+                            <span className="text-slate-400">—</span>
+                          )}
+                        </td>
+                      )}
                       <td className="px-3 py-2.5 font-mono text-mono-md text-light-primary tabular-nums whitespace-nowrap">
                         <div className="flex items-center gap-1.5">
-                          <span>{item.rollNo || '—'}</span>
+                          <span className={isDeleted ? 'line-through text-slate-500' : ''}>
+                            {item.rollNo || '—'}
+                          </span>
+                          {isDeleted && (
+                            <span className="inline-flex items-center px-1.5 py-0.5 rounded-xs bg-red-100 border border-red-300 text-red-900 font-label text-label-sm">
+                              Deleted
+                            </span>
+                          )}
                           {isUnmatched && (
                             <span className="inline-flex items-center px-1.5 py-0.5 rounded-xs bg-warning-container border border-warning/40 text-on-warning-container font-label text-label-sm">
                               Unmatched
@@ -891,6 +1468,52 @@ export const ExamFeesView: React.FC<{ embedded?: boolean }> = () => {
                       <td className="px-3 py-2.5 font-mono text-mono-md text-light-on-surface font-semibold text-right tabular-nums whitespace-nowrap">
                         {formatInr(item.amount)}
                       </td>
+                      <td className="px-3 py-2.5 whitespace-nowrap">
+                        {isDeleted ? (
+                          <div className="flex flex-col items-start gap-0.5">
+                            <span className="inline-flex items-center px-2 py-0.5 rounded-xs border bg-red-50 text-red-900 border-red-300 font-label text-label-sm">
+                              Deleted
+                            </span>
+                            {item.deleteReason && (
+                              <span
+                                title={item.deleteReason}
+                                className="text-[11px] text-red-800 max-w-[160px] truncate"
+                              >
+                                {item.deleteReason}
+                              </span>
+                            )}
+                          </div>
+                        ) : (
+                          <div className="flex flex-col items-start gap-1">
+                            <div className="flex items-center gap-1">
+                              <span
+                                title={item.classificationReason || ''}
+                                className={`inline-flex items-center px-2 py-0.5 rounded-xs border font-label text-label-sm ${clsStyle}`}
+                              >
+                                {cls}
+                              </span>
+                              {(timing === 'Live' || timing === 'Backfilled' || cls !== timing) && (
+                                <span
+                                  className={`inline-flex items-center px-1.5 py-0.5 rounded-xs border font-label text-[11px] ${
+                                    timing === 'Live'
+                                      ? 'bg-light-primary/10 text-light-primary border-light-primary/30'
+                                      : timing === 'Backfilled'
+                                        ? 'bg-light-tertiary-container/40 text-light-on-tertiary-container border-light-tertiary/50'
+                                        : 'bg-slate-100 text-slate-700 border-slate-300'
+                                  }`}
+                                >
+                                  {timing}
+                                </span>
+                              )}
+                            </div>
+                            {item.isOverpaid && (
+                              <span className="inline-flex items-center px-1.5 py-0.5 rounded-xs bg-amber-100 text-amber-950 border border-amber-400 font-label text-[11px] tabular-nums">
+                                Overpaid (+{formatInr(unallocAmt)} unalloc)
+                              </span>
+                            )}
+                          </div>
+                        )}
+                      </td>
                       <td className="px-3 py-2.5 font-mono text-mono-md text-light-on-surface-variant tabular-nums whitespace-nowrap">
                         {item.receiptNo || '—'}
                       </td>
@@ -905,6 +1528,108 @@ export const ExamFeesView: React.FC<{ embedded?: boolean }> = () => {
                       </td>
                       <td className="px-3 py-2.5 font-body text-body-md text-light-on-surface-variant whitespace-nowrap">
                         {item.counter || '—'}
+                      </td>
+                      <td className="px-3 py-2.5 font-body text-body-sm text-light-on-surface min-w-[230px]">
+                        {isDeleted ? (
+                          <div className="text-[12px] text-red-900">
+                            Deleted by <strong>{item.deletedBy || 'staff'}</strong>
+                            {item.deletedAt
+                              ? ` on ${new Date(item.deletedAt).toLocaleDateString('en-IN')}`
+                              : ''}
+                            {item.deleteReason ? ` · ${item.deleteReason}` : ''}
+                          </div>
+                        ) : item.allocations && item.allocations.length > 0 ? (
+                          <div className="flex flex-col gap-1">
+                            {item.allocations.map((alloc) => (
+                              <div
+                                key={alloc.id}
+                                title={alloc.notes || ''}
+                                className="text-[12px] leading-snug"
+                              >
+                                <span className="font-medium text-light-primary">
+                                  {alloc.notificationTitle}
+                                </span>{' '}
+                                · {alloc.kind} Sem {alloc.semester} ·{' '}
+                                <span className="font-mono tabular-nums">
+                                  {formatInr(alloc.allocatedAmount)}
+                                </span>{' '}
+                                <span className="text-light-on-surface-variant">
+                                  ({alloc.matchMode})
+                                </span>
+                              </div>
+                            ))}
+                          </div>
+                        ) : (
+                          <span className="text-light-on-surface-variant text-[12px]">
+                            {item.classificationReason || '—'}
+                          </span>
+                        )}
+                      </td>
+                      <td
+                        className="px-3 py-2.5 text-right whitespace-nowrap"
+                        onClick={(e) => e.stopPropagation()}
+                      >
+                        {isDeleted ? (
+                          canManageFees ? (
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setRestoreReason('');
+                                setRestoreModal(item);
+                              }}
+                              className="px-2.5 py-1 rounded-xs bg-emerald-700 text-white hover:bg-emerald-800 font-label text-[11px] cursor-pointer"
+                            >
+                              Restore
+                            </button>
+                          ) : (
+                            <span className="text-light-on-surface-variant">—</span>
+                          )
+                        ) : canEdit || canManageFees ? (
+                          <div className="flex flex-col items-end gap-1">
+                            {canEdit && item.matched && item.matchedStudentId && unallocAmt > 0.009 && (
+                              <button
+                                type="button"
+                                onClick={() => void openAttachOrMoveModal('attach', item)}
+                                className="px-2 py-0.5 rounded-xs bg-light-primary text-light-on-primary font-label text-[11px] hover:bg-light-primary-container cursor-pointer"
+                              >
+                                Attach
+                              </button>
+                            )}
+                            {canEdit &&
+                              item.allocations &&
+                              item.allocations.map((alloc) => (
+                                <div key={`act-${alloc.id}`} className="flex items-center gap-1">
+                                  <button
+                                    type="button"
+                                    onClick={() =>
+                                      void openAttachOrMoveModal('move', item, alloc)
+                                    }
+                                    className="px-2 py-0.5 rounded-xs border border-light-outline-variant bg-white text-light-primary hover:bg-light-surface-container-low font-label text-[11px] cursor-pointer"
+                                  >
+                                    Move
+                                  </button>
+                                  <button
+                                    type="button"
+                                    onClick={() => openUnlinkModal(item, alloc)}
+                                    className="px-2 py-0.5 rounded-xs border border-amber-400 bg-amber-50 text-amber-900 hover:bg-amber-100 font-label text-[11px] cursor-pointer"
+                                  >
+                                    Unlink
+                                  </button>
+                                </div>
+                              ))}
+                            {canManageFees && (
+                              <button
+                                type="button"
+                                onClick={() => void openDeletePreviewModal([item.id])}
+                                className="px-2 py-0.5 rounded-xs border border-red-300 bg-red-50 text-red-800 hover:bg-red-100 font-label text-[11px] cursor-pointer"
+                              >
+                                Delete
+                              </button>
+                            )}
+                          </div>
+                        ) : (
+                          <span className="text-light-on-surface-variant">—</span>
+                        )}
                       </td>
                     </tr>
                   );
@@ -949,6 +1674,483 @@ export const ExamFeesView: React.FC<{ embedded?: boolean }> = () => {
           </div>
         </footer>
       </section>
+
+      {/* Attach / Move / Unlink Allocation Modal */}
+      {allocModal && (
+        <div
+          role="dialog"
+          aria-modal="true"
+          className="fixed inset-0 z-50 bg-black/50 flex items-center justify-center p-4"
+        >
+          <form
+            onSubmit={handleSubmitAllocModal}
+            className="w-full max-w-lg rounded-sm bg-light-surface-container-lowest border border-light-outline-variant p-5 flex flex-col gap-3.5"
+          >
+            <div className="flex items-start justify-between border-b border-light-outline-variant pb-2.5">
+              <div>
+                <h3 className="font-title text-title-md text-light-primary">
+                  {allocModal.mode === 'attach'
+                    ? 'Attach Receipt to Exam Registration'
+                    : allocModal.mode === 'move'
+                      ? 'Move Fee Allocation'
+                      : 'Unlink Fee Allocation'}
+                </h3>
+                <p className="font-body text-body-sm text-light-on-surface-variant">
+                  Receipt <span className="font-mono">{allocModal.fee.receiptNo || allocModal.fee.receiptId}</span> ({allocModal.fee.receiptDate || 'No date'}) · Roll No{' '}
+                  <span className="font-mono">{allocModal.fee.rollNo}</span> ·{' '}
+                  {allocModal.fee.studentName}
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setAllocModal(null)}
+                className="text-light-on-surface-variant hover:text-light-on-surface cursor-pointer"
+              >
+                <span className="material-symbols-outlined">close</span>
+              </button>
+            </div>
+
+            <div className="grid grid-cols-3 gap-2 p-2.5 rounded-xs bg-light-surface-container-low border border-light-outline-variant font-body text-body-sm tabular-nums">
+              <div>
+                <div className="text-[11px] text-light-on-surface-variant">Receipt Amount</div>
+                <div className="font-semibold">{formatInr(allocModal.fee.amount)}</div>
+              </div>
+              <div>
+                <div className="text-[11px] text-light-on-surface-variant">Allocated</div>
+                <div className="font-semibold">{formatInr(allocModal.fee.allocatedAmount ?? 0)}</div>
+              </div>
+              <div>
+                <div className="text-[11px] text-light-on-surface-variant">Unallocated</div>
+                <div className="font-semibold text-light-primary">
+                  {formatInr(
+                    allocModal.fee.unallocatedAmount !== undefined
+                      ? allocModal.fee.unallocatedAmount
+                      : allocModal.fee.amount,
+                  )}
+                </div>
+              </div>
+            </div>
+
+            {allocModal.allocation && (
+              <div className="px-3 py-2 rounded-xs bg-light-surface-container-low border border-light-outline-variant font-body text-body-sm">
+                <strong>Current Allocation:</strong> {allocModal.allocation.notificationTitle} ·{' '}
+                {allocModal.allocation.kind} Sem {allocModal.allocation.semester} ·{' '}
+                <span className="font-mono">{formatInr(allocModal.allocation.allocatedAmount)}</span>
+              </div>
+            )}
+
+            {(allocModal.mode === 'attach' || allocModal.mode === 'move') && (
+              <label className="flex flex-col gap-1">
+                <span className="font-label text-label-md">Target Registration *</span>
+                {loadingTargets ? (
+                  <div className="px-3 py-2 rounded-sm border border-light-outline-variant bg-light-surface-container-low font-body text-body-sm text-light-on-surface-variant">
+                    Loading available registrations for student...
+                  </div>
+                ) : allocTargets.length === 0 ? (
+                  <div className="px-3 py-2 rounded-sm border border-amber-300 bg-amber-50 font-body text-body-sm text-amber-950">
+                    No eligible exam registrations found for this student.
+                  </div>
+                ) : (
+                  <select
+                    value={selectedTargetRegId}
+                    onChange={(e) => {
+                      const regId = e.target.value;
+                      setSelectedTargetRegId(regId);
+                      if (allocModal.mode === 'attach') {
+                        const tgt = allocTargets.find((t) => t.registrationId === regId);
+                        const unalloc = Number(
+                          (allocModal.fee.unallocatedAmount !== undefined
+                            ? allocModal.fee.unallocatedAmount
+                            : allocModal.fee.amount
+                          ).toFixed(2),
+                        );
+                        if (tgt) {
+                          const suggested =
+                            tgt.balance > 0 ? Math.min(unalloc, tgt.balance) : unalloc;
+                          setAllocAmount(String(Number(suggested.toFixed(2))));
+                        }
+                      }
+                    }}
+                    className="px-3 py-2 rounded-sm border border-light-outline-variant bg-white font-body text-body-sm"
+                  >
+                    {allocTargets.map((t) => (
+                      <option key={t.registrationId} value={t.registrationId}>
+                        {t.notificationTitle} [{t.notificationStatus.toUpperCase()}] · {t.kind} Sem{' '}
+                        {t.semester} · Due {formatInr(t.feeDue)} · Paid {formatInr(t.feePaid)} · Bal{' '}
+                        {formatInr(t.balance)}
+                      </option>
+                    ))}
+                  </select>
+                )}
+              </label>
+            )}
+
+            {selectedTargetOption?.hasIssuedAck && (
+              <div className="px-3 py-2 rounded-xs bg-amber-50 border border-amber-400 font-body text-body-sm text-amber-950">
+                Note: This registration already has an <strong>Issued Acknowledgement</strong>. Verify before modifying fee allocations.
+              </div>
+            )}
+
+            {allocModal.mode === 'attach' && (
+              <label className="flex flex-col gap-1">
+                <span className="font-label text-label-md">Amount to Allocate (₹) *</span>
+                <input
+                  type="number"
+                  step="0.01"
+                  min="0.01"
+                  max={
+                    allocModal.fee.unallocatedAmount !== undefined
+                      ? allocModal.fee.unallocatedAmount
+                      : allocModal.fee.amount
+                  }
+                  required
+                  value={allocAmount}
+                  onChange={(e) => setAllocAmount(e.target.value)}
+                  className="px-3 py-2 rounded-sm border border-light-outline-variant bg-white font-mono text-mono-md"
+                />
+              </label>
+            )}
+
+            <label className="flex flex-col gap-1">
+              <span className="font-label text-label-md">Mandatory Reason *</span>
+              <input
+                type="text"
+                required
+                value={allocReason}
+                onChange={(e) => setAllocReason(e.target.value)}
+                placeholder="e.g. Manual mapping approved per fee counter verification"
+                className="px-3 py-2 rounded-sm border border-light-outline-variant bg-white font-body text-body-sm"
+              />
+            </label>
+
+            {allocNeedsClosedConfirm && (
+              <label className="flex items-start gap-2 p-2.5 rounded-xs bg-amber-50 border border-amber-400 font-body text-body-sm text-amber-950 cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={confirmClosedAdj}
+                  onChange={(e) => setConfirmClosedAdj(e.target.checked)}
+                  className="mt-0.5"
+                />
+                <span>
+                  Confirm adjustment on a <strong>CLOSED</strong> exam notification (audit logged).
+                </span>
+              </label>
+            )}
+
+            <div className="flex justify-end gap-2 pt-2 border-t border-light-outline-variant">
+              <button
+                type="button"
+                onClick={() => setAllocModal(null)}
+                className="px-3.5 py-1.5 rounded-sm border border-light-outline-variant font-label text-label-md cursor-pointer"
+              >
+                Cancel
+              </button>
+              <button
+                type="submit"
+                disabled={
+                  savingAlloc ||
+                  ((allocModal.mode === 'attach' || allocModal.mode === 'move') &&
+                    (loadingTargets || !selectedTargetRegId))
+                }
+                className={`px-4 py-1.5 rounded-sm font-label text-label-md cursor-pointer disabled:opacity-50 ${
+                  allocModal.mode === 'unlink'
+                    ? 'bg-red-700 text-white'
+                    : 'bg-light-primary text-light-on-primary'
+                }`}
+              >
+                {savingAlloc
+                  ? 'Saving...'
+                  : allocModal.mode === 'attach'
+                    ? 'Attach Payment'
+                    : allocModal.mode === 'move'
+                      ? 'Move Allocation'
+                      : 'Confirm Unlink'}
+              </button>
+            </div>
+          </form>
+        </div>
+      )}
+
+      {/* Soft-Delete Receipt Preview & Confirmation Modal */}
+      {deleteModal && (
+        <div
+          role="dialog"
+          aria-modal="true"
+          aria-label="Delete Fee Counter Receipt Confirmation"
+          className="fixed inset-0 z-50 bg-black/55 flex items-center justify-center p-4"
+        >
+          <form
+            onSubmit={handleConfirmSoftDelete}
+            className="w-full max-w-3xl max-h-[90vh] overflow-y-auto rounded-sm bg-light-surface-container-lowest border-2 border-[#002147] p-5 flex flex-col gap-3.5"
+          >
+            <div className="flex items-start justify-between border-b border-light-outline-variant pb-2.5 gap-3">
+              <div>
+                <h3 className="font-title text-title-md text-light-primary">
+                  {deleteModal.ids.length === 1
+                    ? 'Delete Fee Counter Receipt'
+                    : `Delete ${deleteModal.ids.length} Fee Counter Receipts`}
+                </h3>
+                <p className="font-body text-body-sm text-light-on-surface-variant">
+                  Soft-deletes the receipt(s), creates sync tombstones so Fee Counter Resync skips them, and unlinks any active allocations.
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setDeleteModal(null)}
+                className="text-light-on-surface-variant hover:text-light-on-surface cursor-pointer"
+              >
+                <span className="material-symbols-outlined">close</span>
+              </button>
+            </div>
+
+            {deleteModal.loading ? (
+              <div className="p-6 text-center font-body text-body-sm text-light-on-surface-variant">
+                Calculating allocation, student status, and acknowledgement impact...
+              </div>
+            ) : deleteModal.error ? (
+              <div className="p-3 rounded-xs bg-red-50 border border-red-300 text-red-900 font-body text-body-sm">
+                {deleteModal.error}
+              </div>
+            ) : deleteModal.preview ? (
+              <>
+                {/* Selected Receipts List */}
+                <div className="border border-light-outline-variant rounded-xs overflow-hidden">
+                  <div className="px-3 py-1.5 bg-light-surface-container-low border-b border-light-outline-variant font-label text-label-sm text-light-primary">
+                    Receipts to Delete ({deleteModal.preview.receiptCount})
+                  </div>
+                  <div className="max-h-36 overflow-y-auto">
+                    <table className="w-full text-left border-collapse font-body text-body-sm">
+                      <tbody className="divide-y divide-light-outline-variant">
+                        {deleteModal.preview.receipts.map((r) => (
+                          <tr key={r.id}>
+                            <td className="px-3 py-1.5 font-mono text-light-primary">
+                              {r.receiptNo || r.receiptId}
+                            </td>
+                            <td className="px-3 py-1.5 font-mono tabular-nums">
+                              {r.receiptDate || '—'}
+                            </td>
+                            <td className="px-3 py-1.5 font-mono">{r.rollNo}</td>
+                            <td className="px-3 py-1.5">{r.studentName}</td>
+                            <td className="px-3 py-1.5">{r.feeHead}</td>
+                            <td className="px-3 py-1.5 text-right font-mono tabular-nums font-semibold">
+                              {formatInr(r.amount)}
+                            </td>
+                          </tr>
+                        ))}
+                      </tbody>
+                    </table>
+                  </div>
+                </div>
+
+                {/* Printed Receipt / Issued Acknowledgement Warning */}
+                {deleteModal.preview.impactedAcknowledgements.length > 0 && (
+                  <div
+                    role="alert"
+                    className="p-3.5 rounded-xs bg-red-50 border-2 border-red-400 text-red-950 flex flex-col gap-2"
+                  >
+                    <div className="flex items-center gap-2 font-label text-label-md text-red-900">
+                      <span className="material-symbols-outlined text-[20px]" aria-hidden="true">
+                        warning
+                      </span>
+                      <span>
+                        Printed-Receipt Warning: {deleteModal.preview.impactedAcknowledgements.length} Issued Acknowledgement(s) Will Be VOIDED
+                      </span>
+                    </div>
+                    <p className="font-body text-body-sm text-red-900">
+                      Deleting this receipt unlinks its payment allocation and marks the printed acknowledgement(s) below as <strong>Voided</strong> immediately (public verification URL will show VOIDED). Underpaid students will be flagged as <em>Acknowledgement voided - payment missing</em>.
+                    </p>
+                    <ul className="divide-y divide-red-200 border border-red-200 bg-white rounded-xs font-body text-body-sm">
+                      {deleteModal.preview.impactedAcknowledgements.map((a) => (
+                        <li
+                          key={a.acknowledgementId}
+                          className="px-3 py-1.5 flex flex-wrap items-center justify-between gap-2"
+                        >
+                          <span>
+                            <strong className="font-mono text-red-900">{a.acknowledgementNo}</strong>
+                            {a.isPartial ? ' (Partial)' : ''} · {a.rollNo} · {a.fullName}
+                          </span>
+                          <span className="text-xs text-red-800">{a.notificationTitle}</span>
+                        </li>
+                      ))}
+                    </ul>
+                  </div>
+                )}
+
+                {/* Affected Students Before -> After Impact */}
+                {deleteModal.preview.affectedStudents.length > 0 ? (
+                  <div className="border border-light-outline-variant rounded-xs overflow-hidden">
+                    <div className="px-3 py-1.5 bg-light-surface-container-low border-b border-light-outline-variant font-label text-label-sm text-light-primary">
+                      Affected Candidate Balances ({deleteModal.preview.affectedStudents.length})
+                    </div>
+                    <div className="max-h-44 overflow-y-auto">
+                      <table className="w-full text-left border-collapse font-body text-body-sm">
+                        <thead className="bg-light-surface-container-low/60 border-b border-light-outline-variant font-label text-label-sm text-light-on-surface-variant">
+                          <tr>
+                            <th className="px-2.5 py-1.5">Student</th>
+                            <th className="px-2.5 py-1.5">Notification</th>
+                            <th className="px-2.5 py-1.5 text-right">Due</th>
+                            <th className="px-2.5 py-1.5 text-right">Paid (Before → After)</th>
+                            <th className="px-2.5 py-1.5">Status Change</th>
+                          </tr>
+                        </thead>
+                        <tbody className="divide-y divide-light-outline-variant">
+                          {deleteModal.preview.affectedStudents.map((s) => (
+                            <tr key={`${s.notificationId}-${s.studentId}`}>
+                              <td className="px-2.5 py-1.5">
+                                <span className="font-mono text-light-primary mr-1">{s.rollNo}</span>
+                                {s.fullName}
+                              </td>
+                              <td className="px-2.5 py-1.5 text-xs">{s.notificationTitle}</td>
+                              <td className="px-2.5 py-1.5 text-right font-mono tabular-nums">
+                                {formatInr(s.feeDue)}
+                              </td>
+                              <td className="px-2.5 py-1.5 text-right font-mono tabular-nums">
+                                {formatInr(s.beforeFeePaid)} →{' '}
+                                <strong className="text-red-800">{formatInr(s.afterFeePaid)}</strong>
+                              </td>
+                              <td className="px-2.5 py-1.5 font-label text-label-sm">
+                                {s.beforeStatus} →{' '}
+                                <strong
+                                  className={
+                                    s.afterStatus === 'Not Paid'
+                                      ? 'text-red-800'
+                                      : 'text-emerald-800'
+                                  }
+                                >
+                                  {s.afterStatus}
+                                </strong>
+                              </td>
+                            </tr>
+                          ))}
+                        </tbody>
+                      </table>
+                    </div>
+                  </div>
+                ) : (
+                  <div className="px-3 py-2 rounded-xs bg-light-surface-container-low border border-light-outline-variant font-body text-body-sm text-light-on-surface-variant">
+                    This receipt currently has {deleteModal.preview.affectedAllocationsCount} active allocation(s). Deleting it will tombstone it from future Fee Counter syncs.
+                  </div>
+                )}
+
+                <label className="flex flex-col gap-1">
+                  <span className="font-label text-label-md">Mandatory Delete Reason *</span>
+                  <input
+                    type="text"
+                    required
+                    value={deleteReason}
+                    onChange={(e) => setDeleteReason(e.target.value)}
+                    placeholder="e.g. Duplicate fee counter entry / cancelled DD / wrong student receipt"
+                    className="px-3 py-2 rounded-sm border border-light-outline-variant bg-white font-body text-body-sm"
+                  />
+                </label>
+
+                {deleteModal.preview.requiresTypedReceiptNo && (
+                  <label className="flex flex-col gap-1 p-3 rounded-xs bg-red-50/60 border border-red-300">
+                    <span className="font-label text-label-sm text-red-950">
+                      Type <strong className="font-mono select-all">{deleteModal.preview.expectedConfirmValue}</strong> to confirm voiding linked acknowledgement(s) *
+                    </span>
+                    <input
+                      type="text"
+                      required
+                      value={deleteTypedConfirm}
+                      onChange={(e) => setDeleteTypedConfirm(e.target.value)}
+                      placeholder={deleteModal.preview.expectedConfirmValue}
+                      className="px-3 py-2 rounded-sm border border-red-300 bg-white font-mono text-body-sm"
+                    />
+                  </label>
+                )}
+              </>
+            ) : null}
+
+            <div className="flex justify-end gap-2 pt-2 border-t border-light-outline-variant">
+              <button
+                type="button"
+                onClick={() => setDeleteModal(null)}
+                className="px-3.5 py-1.5 rounded-sm border border-light-outline-variant font-label text-label-md cursor-pointer"
+              >
+                Cancel
+              </button>
+              <button
+                type="submit"
+                disabled={
+                  deletingFees ||
+                  deleteModal.loading ||
+                  !deleteModal.preview ||
+                  !deleteReason.trim() ||
+                  (deleteModal.preview.requiresTypedReceiptNo &&
+                    deleteTypedConfirm.trim().toLowerCase() !==
+                      deleteModal.preview.expectedConfirmValue.trim().toLowerCase())
+                }
+                className="px-4 py-1.5 rounded-sm bg-red-700 text-white font-label text-label-md cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed"
+              >
+                {deletingFees
+                  ? 'Deleting...'
+                  : deleteModal.ids.length === 1
+                    ? 'Confirm Delete Receipt'
+                    : `Confirm Delete (${deleteModal.ids.length})`}
+              </button>
+            </div>
+          </form>
+        </div>
+      )}
+
+      {/* Restore Deleted Receipt Modal */}
+      {restoreModal && (
+        <div
+          role="dialog"
+          aria-modal="true"
+          aria-label="Restore Fee Counter Receipt"
+          className="fixed inset-0 z-50 bg-black/50 flex items-center justify-center p-4"
+        >
+          <form
+            onSubmit={handleConfirmRestore}
+            className="w-full max-w-md rounded-sm bg-light-surface-container-lowest border border-light-outline-variant p-5 flex flex-col gap-3"
+          >
+            <div className="flex items-start justify-between border-b border-light-outline-variant pb-2">
+              <h3 className="font-title text-title-md text-light-primary">
+                Restore Deleted Fee Receipt
+              </h3>
+              <button
+                type="button"
+                onClick={() => setRestoreModal(null)}
+                className="text-light-on-surface-variant hover:text-light-on-surface cursor-pointer"
+              >
+                <span className="material-symbols-outlined">close</span>
+              </button>
+            </div>
+            <p className="font-body text-body-sm text-light-on-surface-variant">
+              Restore <strong className="font-mono">{restoreModal.receiptNo || restoreModal.receiptId}</strong> ({formatInr(restoreModal.amount)}, {restoreModal.rollNo}) and deactivate its sync tombstone. Any acknowledgements that were previously voided will <strong>remain Voided</strong> until manually reissued.
+            </p>
+            <label className="flex flex-col gap-1">
+              <span className="font-label text-label-md">Mandatory Restore Reason *</span>
+              <input
+                type="text"
+                required
+                value={restoreReason}
+                onChange={(e) => setRestoreReason(e.target.value)}
+                placeholder="e.g. Verified valid payment with accounts counter"
+                className="px-3 py-2 rounded-sm border border-light-outline-variant bg-white font-body text-body-sm"
+              />
+            </label>
+            <div className="flex justify-end gap-2 pt-2">
+              <button
+                type="button"
+                onClick={() => setRestoreModal(null)}
+                className="px-3.5 py-1.5 rounded-sm border border-light-outline-variant font-label text-label-md cursor-pointer"
+              >
+                Cancel
+              </button>
+              <button
+                type="submit"
+                disabled={restoringFee || !restoreReason.trim()}
+                className="px-4 py-1.5 rounded-sm bg-emerald-700 text-white font-label text-label-md cursor-pointer disabled:opacity-50"
+              >
+                {restoringFee ? 'Restoring...' : 'Confirm Restore'}
+              </button>
+            </div>
+          </form>
+        </div>
+      )}
     </div>
   );
 };

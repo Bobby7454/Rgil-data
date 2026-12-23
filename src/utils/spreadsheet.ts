@@ -406,27 +406,45 @@ export function exportFilteredResults(results: PaperResultRecord[]): void {
   XLSX.writeFile(wb, 'rgil-results-filtered.xlsx');
 }
 
-function examFeeExportRows(items: ExamFeeRecord[]) {
-  return items.map((f) => ({
-    'Roll No': f.rollNo,
-    'Student Name': f.studentName,
-    Course: f.course,
-    Batch: f.batch,
-    'Academic Year': f.academicYear,
-    'Fee Head': f.feeHead,
-    Type: f.feeType,
-    Amount: f.amount,
-    'Receipt No': f.receiptNo,
-    Date: f.receiptDate,
-    'Payment Mode': f.paymentMode,
-    Reference: f.paymentRef,
-    Counter: f.counter,
-    Matched: f.matched ? 'Matched' : 'Unmatched',
-  }));
+function examFeeExportRows(items: ExamFeeRecord[], includeDeleted = false) {
+  const source = includeDeleted ? items : items.filter((f) => !f.deletedAt);
+  return source.map((f) => {
+    const base: Record<string, string | number> = {
+      'Roll No': f.rollNo,
+      'Student Name': f.studentName,
+      Course: f.course,
+      Batch: f.batch,
+      'Academic Year': f.academicYear,
+      'Fee Head': f.feeHead,
+      Type: f.feeType,
+      Amount: f.amount,
+      'Allocated Amount': f.allocatedAmount ?? 0,
+      'Unallocated Amount': f.unallocatedAmount ?? f.amount,
+      Classification: f.classification || 'Unallocated',
+      Timing: f.timingClassification || 'Historical',
+      'Allocated To': (f.allocations || [])
+        .map((a) => `${a.notificationTitle} · ${a.kind} Sem ${a.semester} · ₹${a.allocatedAmount} (${a.matchMode})`)
+        .join('; '),
+      'Receipt No': f.receiptNo,
+      Date: f.receiptDate,
+      'Payment Mode': f.paymentMode,
+      Reference: f.paymentRef,
+      Counter: f.counter,
+      Matched: f.matched ? 'Matched' : 'Unmatched',
+    };
+    if (includeDeleted) {
+      base.Status = f.deletedAt ? 'Deleted' : 'Active';
+      base['Delete Reason'] = f.deletedAt ? f.deleteReason || '' : '';
+    }
+    return base;
+  });
 }
 
-export function exportExamFeesExcel(items: ExamFeeRecord[]): void {
-  const rows = examFeeExportRows(items);
+export function exportExamFeesExcel(
+  items: ExamFeeRecord[],
+  options?: { includeDeleted?: boolean },
+): void {
+  const rows = examFeeExportRows(items, Boolean(options?.includeDeleted));
   const wb = XLSX.utils.book_new();
   XLSX.utils.book_append_sheet(wb, XLSX.utils.json_to_sheet(rows), 'Exam Fees');
   XLSX.writeFile(wb, 'rgil-exam-fees-filtered.xlsx');
@@ -440,8 +458,12 @@ function escapeCsvCell(value: unknown): string {
   return str;
 }
 
-export function exportExamFeesCsv(items: ExamFeeRecord[]): void {
-  const rows = examFeeExportRows(items);
+export function exportExamFeesCsv(
+  items: ExamFeeRecord[],
+  options?: { includeDeleted?: boolean },
+): void {
+  const includeDeleted = Boolean(options?.includeDeleted);
+  const rows = examFeeExportRows(items, includeDeleted);
   const headers = [
     'Roll No',
     'Student Name',
@@ -451,13 +473,19 @@ export function exportExamFeesCsv(items: ExamFeeRecord[]): void {
     'Fee Head',
     'Type',
     'Amount',
+    'Allocated Amount',
+    'Unallocated Amount',
+    'Classification',
+    'Timing',
+    'Allocated To',
     'Receipt No',
     'Date',
     'Payment Mode',
     'Reference',
     'Counter',
     'Matched',
-  ] as const;
+    ...(includeDeleted ? ['Status', 'Delete Reason'] : []),
+  ];
   const lines = [
     headers.map((h) => escapeCsvCell(h)).join(','),
     ...rows.map((row) =>

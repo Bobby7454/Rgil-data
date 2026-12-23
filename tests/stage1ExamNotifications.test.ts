@@ -395,6 +395,13 @@ test('Soft delete previews linked counts, enforces typed confirmation + reason, 
   ).run(regAckId, notifId, now, now, now);
 
   db.prepare(
+    `INSERT INTO exam_acknowledgements (
+      id, notification_id, student_id, roll_no, acknowledgement_no, verification_token,
+      is_partial, total_fee_due, total_fee_paid, status, issued_by, issued_at
+    ) VALUES ('ack_del_1', ?, 'stu_1', '249028400001', 'ACK-2026-001', 'TOK-DEL-1', 0, 1000, 1000, 'Issued', 'admin', ?)`,
+  ).run(notifId, now);
+
+  db.prepare(
     `INSERT INTO exam_fees (
       id, receipt_id, receipt_no, receipt_date, academic_year,
       fee_head, fee_type, amount, payment_mode, payment_ref,
@@ -405,10 +412,11 @@ test('Soft delete previews linked counts, enforces typed confirmation + reason, 
   ).run(feeId, now, now, now);
 
   db.prepare(
-    `INSERT INTO exam_registration_payments (
-      id, registration_id, exam_fee_id, allocated_amount, matched_by, match_mode, created_at
-    ) VALUES (?, ?, ?, 1000, 'admin', 'auto', ?)`,
-  ).run(regPayId, regAckId, feeId, now);
+    `INSERT INTO exam_fee_allocations (
+      id, exam_fee_id, registration_id, notification_id, student_id, kind, semester,
+      allocated_amount, match_mode, allocated_by, status, created_at, updated_at
+    ) VALUES (?, ?, ?, ?, 'stu_1', 'Regular', 3, 1000, 'auto', 'admin', 'active', ?, ?)`,
+  ).run(regPayId, feeId, regAckId, notifId, now, now);
 
   const preview = computeNotificationDeletePreview(notifId);
   assert.ok(preview);
@@ -446,9 +454,9 @@ test('Soft delete previews linked counts, enforces typed confirmation + reason, 
     true,
   );
 
-  // Payment link deleted, but exam_fees receipt preserved!
+  // Payment allocation unlinked, but exam_fees receipt preserved!
   const remainingLinks = db
-    .prepare('SELECT COUNT(*) AS cnt FROM exam_registration_payments WHERE registration_id = ?')
+    .prepare("SELECT COUNT(*) AS cnt FROM exam_fee_allocations WHERE registration_id = ? AND status = 'active'")
     .get(regAckId) as unknown as { cnt: number };
   assert.equal(Number(remainingLinks.cnt), 0);
 

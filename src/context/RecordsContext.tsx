@@ -39,9 +39,13 @@ import type {
   BulkPhotoMatchedItem,
   BulkPhotoUnmatchedItem,
   BulkPhotoUploadResult,
+  CandidatePaymentExplanationPayload,
   CohortSummary,
   ExamAcknowledgementRecord,
+  ExamFeeDeletePreview,
+  ExamFeeDeleteResult,
   ExamFeeRecord,
+  ExamFeeRestoreResult,
   ExamLateFeeTier,
   ExamNotificationCandidatesResponse,
   ExamNotificationPreviewResponse,
@@ -50,6 +54,7 @@ import type {
   ExamOtherFeeItem,
   ExamPaperSlot,
   ExamScheduleRecord,
+  FeeAllocationTargetOption,
   IssueType,
   LastChanceRule,
   NavPage,
@@ -58,9 +63,11 @@ import type {
   PaperCatalogRecord,
   PaperResultRecord,
   ParsedTimetableResponse,
+  PaymentCleanupReport,
   ReadmissionCorrectionInput,
   ReadmissionCorrectionRecord,
   ReadmissionHistoryRecord,
+  ReconcilePreviewResult,
   SavedReadmissionOrder,
   SavedReadmissionOrderEntry,
   StudentRecord,
@@ -245,6 +252,25 @@ interface RecordsContextValue {
   examFeesLastSynced: string | null;
   examFeesError: string | null;
   refreshExamFees: () => Promise<void>;
+  fetchExamFeesLedger: (includeDeleted?: boolean) => Promise<{
+    items: ExamFeeRecord[];
+    deletedCount: number;
+    lastSynced: string | null;
+  }>;
+  previewDeleteExamFees: (ids: string[]) => Promise<ExamFeeDeletePreview>;
+  softDeleteExamFee: (input: {
+    id: string;
+    reason: string;
+    confirmReceiptNo?: string;
+    confirmText?: string;
+  }) => Promise<ExamFeeDeleteResult>;
+  bulkSoftDeleteExamFees: (input: {
+    ids: string[];
+    reason: string;
+    confirmReceiptNo?: string;
+    confirmText?: string;
+  }) => Promise<ExamFeeDeleteResult>;
+  restoreExamFee: (input: { id: string; reason: string }) => Promise<ExamFeeRestoreResult>;
   selectedStudent: StudentRecord | undefined;
 
   flaggedStudents: StudentRecord[];
@@ -503,12 +529,49 @@ interface RecordsContextValue {
         error: string;
       }
   >;
+  previewReconcileNotification: (notificationId: string) => Promise<ReconcilePreviewResult>;
   reconcileNotificationPayments: (
     notificationId: string,
-  ) => Promise<ExamNotificationCandidatesResponse>;
+    reason?: string,
+  ) => Promise<
+    ExamNotificationCandidatesResponse & {
+      batchId?: string | null;
+      preview?: ReconcilePreviewResult;
+    }
+  >;
+  undoReconcileBatch: (
+    batchId: string,
+    reason?: string,
+  ) => Promise<{ batchId: string; notificationId: string; restoredCount: number }>;
+  fetchFeeAllocationTargets: (params: {
+    studentId?: string;
+    rollNo?: string;
+  }) => Promise<FeeAllocationTargetOption[]>;
+  attachExamFeeAllocation: (input: {
+    examFeeId: string;
+    registrationId: string;
+    amount?: number;
+    reason: string;
+    confirmClosedAdjustment?: boolean;
+  }) => Promise<{ feePaid: number; registrationStatus: string }>;
+  moveExamFeeAllocation: (
+    allocationId: string,
+    input: {
+      targetRegistrationId: string;
+      reason: string;
+      confirmClosedAdjustment?: boolean;
+    },
+  ) => Promise<void>;
+  unlinkExamFeeAllocation: (
+    allocationId: string,
+    input: {
+      reason: string;
+      confirmClosedAdjustment?: boolean;
+    },
+  ) => Promise<void>;
   issueExamAcknowledgement: (
     notificationId: string,
-    input: { studentId: string; partial?: boolean; reason?: string },
+    input: { studentId: string; partial?: boolean; reason?: string; replacesAckId?: string },
   ) => Promise<{ acknowledgement: ExamAcknowledgementRecord } & ExamNotificationCandidatesResponse>;
   voidExamAcknowledgement: (
     notificationId: string,
@@ -520,6 +583,11 @@ interface RecordsContextValue {
       reissued: ExamAcknowledgementRecord | null;
     } & ExamNotificationCandidatesResponse
   >;
+  hideDraftAcknowledgement: (
+    notificationId: string,
+    ackId: string,
+    input: { reason: string; includeHidden?: boolean },
+  ) => Promise<ExamNotificationCandidatesResponse>;
   previewNotificationDelete: (id: string) => Promise<NotificationDeletePreview>;
   softDeleteExamNotification: (
     id: string,
@@ -556,7 +624,17 @@ interface RecordsContextValue {
     },
   ) => Promise<ExamNotificationRecord>;
   fetchNotificationFile: (notificationId: string) => Promise<{ blob: Blob; mimeType: string; fileName: string }>;
-  fetchNotificationCandidates: (notificationId: string) => Promise<ExamNotificationCandidatesResponse>;
+  fetchNotificationCandidates: (
+    notificationId: string,
+    options?: { includeHidden?: boolean },
+  ) => Promise<ExamNotificationCandidatesResponse>;
+  fetchCandidatePaymentWhy: (
+    notificationId: string,
+    studentId: string,
+  ) => Promise<CandidatePaymentExplanationPayload>;
+  fetchPaymentCleanupReport: () => Promise<PaymentCleanupReport | null>;
+  dismissPaymentCleanupBanner: () => Promise<PaymentCleanupReport | null>;
+  downloadPaymentCleanupCsv: () => Promise<void>;
   saveStudentSupplementarySelection: (
     notificationId: string,
     input: {
@@ -3746,6 +3824,131 @@ export const RecordsProvider: React.FC<{ children: React.ReactNode }> = ({ child
     }
   }, [apiFetch]);
 
+  const fetchExamFeesLedger = useCallback(
+    async (
+      includeDeleted = false,
+    ): Promise<{ items: ExamFeeRecord[]; deletedCount: number; lastSynced: string | null }> => {
+      const qs = includeDeleted ? '?include_deleted=1' : '';
+      const resp = await apiFetch<{
+        items: ExamFeeRecord[];
+        deletedCount?: number;
+        lastSynced?: string | null;
+      }>(`/api/exam-fees${qs}`);
+      if (!includeDeleted) {
+        setExamFees(resp.items || []);
+      }
+      setExamFeesLastSynced(resp.lastSynced ?? null);
+      setExamFeesError(null);
+      return {
+        items: resp.items || [],
+        deletedCount: Number(resp.deletedCount || 0),
+        lastSynced: resp.lastSynced ?? null,
+      };
+    },
+    [apiFetch],
+  );
+
+  const previewDeleteExamFees = useCallback(
+    async (ids: string[]): Promise<ExamFeeDeletePreview> => {
+      if (!hasPermission('canDelete') && !hasPermission('canEdit')) {
+        const err = new Error('Delete or Edit permission is required to delete fee receipts.');
+        showToast(err.message);
+        throw err;
+      }
+      const resp = await apiFetch<{ preview: ExamFeeDeletePreview }>(
+        '/api/exam-fees/delete-preview',
+        {
+          method: 'POST',
+          body: JSON.stringify({ ids }),
+        },
+      );
+      return resp.preview;
+    },
+    [apiFetch, hasPermission, showToast],
+  );
+
+  const softDeleteExamFee = useCallback(
+    async (input: {
+      id: string;
+      reason: string;
+      confirmReceiptNo?: string;
+      confirmText?: string;
+    }): Promise<ExamFeeDeleteResult> => {
+      if (!hasPermission('canDelete') && !hasPermission('canEdit')) {
+        const err = new Error('Delete or Edit permission is required to delete fee receipts.');
+        showToast(err.message);
+        throw err;
+      }
+      const resp = await apiFetch<ExamFeeDeleteResult>(
+        `/api/exam-fees/${encodeURIComponent(input.id)}/soft-delete`,
+        {
+          method: 'POST',
+          body: JSON.stringify({
+            reason: input.reason,
+            confirmReceiptNo: input.confirmReceiptNo,
+            confirmText: input.confirmText,
+          }),
+        },
+      );
+      await refreshExamFees().catch(() => {});
+      const voidNote =
+        resp.voidedAcknowledgements.length > 0
+          ? ` (${resp.voidedAcknowledgements.length} acknowledgement(s) voided)`
+          : '';
+      showToast(`Deleted fee receipt${voidNote}.`);
+      return resp;
+    },
+    [apiFetch, hasPermission, refreshExamFees, showToast],
+  );
+
+  const bulkSoftDeleteExamFees = useCallback(
+    async (input: {
+      ids: string[];
+      reason: string;
+      confirmReceiptNo?: string;
+      confirmText?: string;
+    }): Promise<ExamFeeDeleteResult> => {
+      if (!hasPermission('canDelete') && !hasPermission('canEdit')) {
+        const err = new Error('Delete or Edit permission is required to delete fee receipts.');
+        showToast(err.message);
+        throw err;
+      }
+      const resp = await apiFetch<ExamFeeDeleteResult>('/api/exam-fees/bulk-soft-delete', {
+        method: 'POST',
+        body: JSON.stringify(input),
+      });
+      await refreshExamFees().catch(() => {});
+      const voidNote =
+        resp.voidedAcknowledgements.length > 0
+          ? ` · ${resp.voidedAcknowledgements.length} acknowledgement(s) voided`
+          : '';
+      showToast(`Deleted ${resp.deletedCount} fee receipt(s)${voidNote}.`);
+      return resp;
+    },
+    [apiFetch, hasPermission, refreshExamFees, showToast],
+  );
+
+  const restoreExamFee = useCallback(
+    async (input: { id: string; reason: string }): Promise<ExamFeeRestoreResult> => {
+      if (!hasPermission('canDelete') && !hasPermission('canEdit')) {
+        const err = new Error('Delete or Edit permission is required to restore fee receipts.');
+        showToast(err.message);
+        throw err;
+      }
+      const resp = await apiFetch<ExamFeeRestoreResult>(
+        `/api/exam-fees/${encodeURIComponent(input.id)}/restore`,
+        {
+          method: 'POST',
+          body: JSON.stringify({ reason: input.reason }),
+        },
+      );
+      await refreshExamFees().catch(() => {});
+      showToast(`Restored receipt ${resp.receiptNo || resp.restoredId}.`);
+      return resp;
+    },
+    [apiFetch, hasPermission, refreshExamFees, showToast],
+  );
+
   const parseExamTimetable = useCallback(
     async (input: {
       fileName: string;
@@ -4224,27 +4427,173 @@ export const RecordsProvider: React.FC<{ children: React.ReactNode }> = ({ child
     [hasPermission, showToast],
   );
 
+  const previewReconcileNotification = useCallback(
+    async (notificationId: string): Promise<ReconcilePreviewResult> => {
+      const resp = await apiFetch<{ preview: ReconcilePreviewResult }>(
+        `/api/exam-notifications/${encodeURIComponent(notificationId)}/reconcile-preview`,
+      );
+      return resp.preview;
+    },
+    [apiFetch],
+  );
+
   const reconcileNotificationPayments = useCallback(
-    async (notificationId: string): Promise<ExamNotificationCandidatesResponse> => {
+    async (
+      notificationId: string,
+      reason?: string,
+    ): Promise<
+      ExamNotificationCandidatesResponse & {
+        batchId?: string | null;
+        preview?: ReconcilePreviewResult;
+      }
+    > => {
       if (!hasPermission('canEdit') && !hasPermission('canAdd')) {
         const err = new Error('Add or Edit permission is required to reconcile fee receipts.');
         showToast(err.message);
         throw err;
       }
-      const resp = await apiFetch<ExamNotificationCandidatesResponse>(
+      const resp = await apiFetch<
+        ExamNotificationCandidatesResponse & {
+          batchId?: string | null;
+          preview?: ReconcilePreviewResult;
+        }
+      >(
         `/api/exam-notifications/${encodeURIComponent(notificationId)}/reconcile-payments`,
-        { method: 'POST' },
+        {
+          method: 'POST',
+          body: JSON.stringify({ reason }),
+        },
       );
-      showToast('Reconciled fee counter receipts with candidate dues.');
+      void refreshExamFees().catch(() => {});
+      showToast(
+        resp.batchId
+          ? 'Reconciled fee counter receipts with candidate dues.'
+          : 'No changes needed — allocations are already up to date.',
+      );
       return resp;
     },
-    [apiFetch, hasPermission, showToast],
+    [apiFetch, hasPermission, refreshExamFees, showToast],
+  );
+
+  const undoReconcileBatch = useCallback(
+    async (
+      batchId: string,
+      reason?: string,
+    ): Promise<{ batchId: string; notificationId: string; restoredCount: number }> => {
+      if (!hasPermission('canEdit')) {
+        const err = new Error('Edit permission is required to undo a reconcile batch.');
+        showToast(err.message);
+        throw err;
+      }
+      const resp = await apiFetch<{
+        batchId: string;
+        notificationId: string;
+        restoredCount: number;
+      }>(`/api/exam-fee-allocations/reconcile-batches/${encodeURIComponent(batchId)}/undo`, {
+        method: 'POST',
+        body: JSON.stringify({ reason }),
+      });
+      void refreshExamFees().catch(() => {});
+      showToast(`Undid last reconcile (${resp.restoredCount} change(s) reverted).`);
+      return resp;
+    },
+    [apiFetch, hasPermission, refreshExamFees, showToast],
+  );
+
+  const fetchFeeAllocationTargets = useCallback(
+    async (params: {
+      studentId?: string;
+      rollNo?: string;
+    }): Promise<FeeAllocationTargetOption[]> => {
+      const qs = new URLSearchParams();
+      if (params.studentId) qs.set('studentId', params.studentId);
+      if (params.rollNo) qs.set('rollNo', params.rollNo);
+      const resp = await apiFetch<{ targets: FeeAllocationTargetOption[] }>(
+        `/api/exam-fee-allocations/targets?${qs.toString()}`,
+      );
+      return resp.targets || [];
+    },
+    [apiFetch],
+  );
+
+  const attachExamFeeAllocation = useCallback(
+    async (input: {
+      examFeeId: string;
+      registrationId: string;
+      amount?: number;
+      reason: string;
+      confirmClosedAdjustment?: boolean;
+    }): Promise<{ feePaid: number; registrationStatus: string }> => {
+      if (!hasPermission('canEdit')) {
+        const err = new Error('Edit permission is required to attach exam fee receipts.');
+        showToast(err.message);
+        throw err;
+      }
+      const resp = await apiFetch<{ feePaid: number; registrationStatus: string }>(
+        '/api/exam-fee-allocations/attach',
+        {
+          method: 'POST',
+          body: JSON.stringify(input),
+        },
+      );
+      await refreshExamFees().catch(() => {});
+      showToast('Attached receipt payment to registration.');
+      return resp;
+    },
+    [apiFetch, hasPermission, refreshExamFees, showToast],
+  );
+
+  const moveExamFeeAllocation = useCallback(
+    async (
+      allocationId: string,
+      input: {
+        targetRegistrationId: string;
+        reason: string;
+        confirmClosedAdjustment?: boolean;
+      },
+    ): Promise<void> => {
+      if (!hasPermission('canEdit')) {
+        const err = new Error('Edit permission is required to move exam fee allocations.');
+        showToast(err.message);
+        throw err;
+      }
+      await apiFetch(`/api/exam-fee-allocations/${encodeURIComponent(allocationId)}/move`, {
+        method: 'POST',
+        body: JSON.stringify(input),
+      });
+      await refreshExamFees().catch(() => {});
+      showToast('Moved payment allocation to target registration.');
+    },
+    [apiFetch, hasPermission, refreshExamFees, showToast],
+  );
+
+  const unlinkExamFeeAllocation = useCallback(
+    async (
+      allocationId: string,
+      input: {
+        reason: string;
+        confirmClosedAdjustment?: boolean;
+      },
+    ): Promise<void> => {
+      if (!hasPermission('canEdit')) {
+        const err = new Error('Edit permission is required to unlink exam fee allocations.');
+        showToast(err.message);
+        throw err;
+      }
+      await apiFetch(`/api/exam-fee-allocations/${encodeURIComponent(allocationId)}/unlink`, {
+        method: 'POST',
+        body: JSON.stringify(input),
+      });
+      await refreshExamFees().catch(() => {});
+      showToast('Unlinked payment allocation.');
+    },
+    [apiFetch, hasPermission, refreshExamFees, showToast],
   );
 
   const issueExamAcknowledgement = useCallback(
     async (
       notificationId: string,
-      input: { studentId: string; partial?: boolean; reason?: string },
+      input: { studentId: string; partial?: boolean; reason?: string; replacesAckId?: string },
     ): Promise<{ acknowledgement: ExamAcknowledgementRecord } & ExamNotificationCandidatesResponse> => {
       if (!hasPermission('canEdit') && !hasPermission('canAdd')) {
         const err = new Error('Add or Edit permission is required to issue acknowledgements.');
@@ -4292,6 +4641,27 @@ export const RecordsProvider: React.FC<{ children: React.ReactNode }> = ({ child
           ? `Voided ${resp.voided.acknowledgementNo} and reissued ${resp.reissued.acknowledgementNo}.`
           : `Voided acknowledgement ${resp.voided.acknowledgementNo}.`,
       );
+      return resp;
+    },
+    [apiFetch, hasPermission, showToast],
+  );
+
+  const hideDraftAcknowledgement = useCallback(
+    async (
+      notificationId: string,
+      ackId: string,
+      input: { reason: string; includeHidden?: boolean },
+    ): Promise<ExamNotificationCandidatesResponse> => {
+      if (!hasPermission('canEdit')) {
+        const err = new Error('Edit permission is required to remove draft/partial acknowledgements.');
+        showToast(err.message);
+        throw err;
+      }
+      const resp = await apiFetch<ExamNotificationCandidatesResponse>(
+        `/api/exam-notifications/${encodeURIComponent(notificationId)}/acknowledgements/${encodeURIComponent(ackId)}/hide-draft`,
+        { method: 'POST', body: JSON.stringify(input) },
+      );
+      showToast('Draft / partial acknowledgement voided and hidden.');
       return resp;
     },
     [apiFetch, hasPermission, showToast],
@@ -4491,13 +4861,72 @@ export const RecordsProvider: React.FC<{ children: React.ReactNode }> = ({ child
   );
 
   const fetchNotificationCandidates = useCallback(
-    async (notificationId: string): Promise<ExamNotificationCandidatesResponse> => {
+    async (
+      notificationId: string,
+      options?: { includeHidden?: boolean },
+    ): Promise<ExamNotificationCandidatesResponse> => {
+      const qs = options?.includeHidden ? '?include_hidden=1' : '';
       return apiFetch<ExamNotificationCandidatesResponse>(
-        `/api/exam-notifications/${encodeURIComponent(notificationId)}/candidates`,
+        `/api/exam-notifications/${encodeURIComponent(notificationId)}/candidates${qs}`,
       );
     },
     [apiFetch],
   );
+
+  const fetchCandidatePaymentWhy = useCallback(
+    async (
+      notificationId: string,
+      studentId: string,
+    ): Promise<CandidatePaymentExplanationPayload> => {
+      const resp = await apiFetch<{ explanation: CandidatePaymentExplanationPayload }>(
+        `/api/exam-notifications/${encodeURIComponent(notificationId)}/candidates/${encodeURIComponent(studentId)}/why`,
+      );
+      return resp.explanation;
+    },
+    [apiFetch],
+  );
+
+  const fetchPaymentCleanupReport = useCallback(async (): Promise<PaymentCleanupReport | null> => {
+    const resp = await apiFetch<{ report: PaymentCleanupReport | null }>(
+      '/api/exam-notifications/cleanup-report',
+    );
+    return resp.report ?? null;
+  }, [apiFetch]);
+
+  const dismissPaymentCleanupBanner = useCallback(async (): Promise<PaymentCleanupReport | null> => {
+    const resp = await apiFetch<{ report: PaymentCleanupReport | null }>(
+      '/api/exam-notifications/cleanup-report/dismiss',
+      { method: 'POST', body: JSON.stringify({}) },
+    );
+    return resp.report ?? null;
+  }, [apiFetch]);
+
+  const downloadPaymentCleanupCsv = useCallback(async (): Promise<void> => {
+    const token = tokenRef.current;
+    const res = await fetch('/api/exam-notifications/cleanup-report/export.csv', {
+      credentials: 'same-origin',
+      headers: {
+        'X-Requested-With': 'RGIL-Portal',
+        ...(token ? { Authorization: `Bearer ${token}` } : {}),
+      },
+    });
+    if (!res.ok) {
+      const errJson = (await res.json().catch(() => ({}))) as { error?: string };
+      throw new Error(errJson.error || 'Unable to export cleanup report CSV.');
+    }
+    const blob = await res.blob();
+    const disp = res.headers.get('Content-Disposition') || '';
+    const fnMatch = /filename="?([^"]+)"?/i.exec(disp);
+    const fileName = fnMatch ? fnMatch[1] : 'payment-cleanup-report.csv';
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = fileName;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    URL.revokeObjectURL(url);
+  }, []);
 
   const saveStudentSupplementarySelection = useCallback(
     async (
@@ -4979,6 +5408,11 @@ export const RecordsProvider: React.FC<{ children: React.ReactNode }> = ({ child
     examFeesLastSynced,
     examFeesError,
     refreshExamFees,
+    fetchExamFeesLedger,
+    previewDeleteExamFees,
+    softDeleteExamFee,
+    bulkSoftDeleteExamFees,
+    restoreExamFee,
     selectedStudent,
     flaggedStudents,
     decemberBirthdays,
@@ -5030,9 +5464,16 @@ export const RecordsProvider: React.FC<{ children: React.ReactNode }> = ({ child
     createExamNotification,
     updateExamNotification,
     updateNotificationOptionalPapers,
+    previewReconcileNotification,
     reconcileNotificationPayments,
+    undoReconcileBatch,
+    fetchFeeAllocationTargets,
+    attachExamFeeAllocation,
+    moveExamFeeAllocation,
+    unlinkExamFeeAllocation,
     issueExamAcknowledgement,
     voidExamAcknowledgement,
+    hideDraftAcknowledgement,
     previewNotificationDelete,
     softDeleteExamNotification,
     restoreExamNotification,
@@ -5042,6 +5483,10 @@ export const RecordsProvider: React.FC<{ children: React.ReactNode }> = ({ child
     saveNotificationFeeSchedule,
     fetchNotificationFile,
     fetchNotificationCandidates,
+    fetchCandidatePaymentWhy,
+    fetchPaymentCleanupReport,
+    dismissPaymentCleanupBanner,
+    downloadPaymentCleanupCsv,
     saveStudentSupplementarySelection,
     setStudentSemesterOverride,
     clearStudentSemesterOverride,

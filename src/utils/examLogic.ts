@@ -716,7 +716,12 @@ export function filterCandidatesByAttention(
       (c) =>
         Boolean(c.pendingBadge) ||
         Boolean(c.needsVerification) ||
-        c.missingOptionalGroups.length > 0,
+        c.missingOptionalGroups.length > 0 ||
+        Boolean(c.hasOverpaymentWarning) ||
+        Boolean(c.hasAckConflict) ||
+        Boolean(c.hasVoidedAckMissingPayment) ||
+        Boolean(c.hasOutOfWindowMatch) ||
+        (c.needsAttentionReasons && c.needsAttentionReasons.length > 0),
     );
   }
   if (attentionFilter === 'REGULAR_PAID_SUPP_PENDING') {
@@ -727,6 +732,15 @@ export function filterCandidatesByAttention(
   }
   if (attentionFilter === 'NEEDS_VERIFICATION') {
     return items.filter((c) => Boolean(c.needsVerification));
+  }
+  if (attentionFilter === 'UNALLOCATED_OVERPAID') {
+    return items.filter((c) => Boolean(c.hasOverpaymentWarning));
+  }
+  if (attentionFilter === 'ACK_CONFLICT') {
+    return items.filter((c) => Boolean(c.hasAckConflict));
+  }
+  if (attentionFilter === 'ACK_VOIDED_PAYMENT_MISSING') {
+    return items.filter((c) => Boolean(c.hasVoidedAckMissingPayment));
   }
   return items;
 }
@@ -1834,6 +1848,13 @@ export function classifyExamFeeReceipt(params: {
   };
 }
 
+export interface StudentAttentionMeta {
+  unallocatedSurplusAmount: number;
+  hasAckConflict: boolean;
+  ackConflictReason: string;
+  hasOutOfWindowMatch: boolean;
+}
+
 export function assembleCombinedCandidates(params: {
   notification: ExamNotificationRecord;
   regular: ExamCandidateItem[];
@@ -1851,6 +1872,8 @@ export function assembleCombinedCandidates(params: {
     }
   >;
   acknowledgementsByStudent?: Map<string, ExamAcknowledgementRecord>;
+  voidedAcknowledgementsByStudent?: Map<string, ExamAcknowledgementRecord>;
+  studentAttentionMeta?: Map<string, StudentAttentionMeta>;
 }): {
   combined: CombinedExamCandidate[];
   regular: ExamCandidateItem[];
@@ -1863,6 +1886,8 @@ export function assembleCombinedCandidates(params: {
     regAllocatedReceiptsByStudentSem = new Map(),
     suppRegHydrationByStudentSem = new Map(),
     acknowledgementsByStudent = new Map(),
+    voidedAcknowledgementsByStudent = new Map(),
+    studentAttentionMeta = new Map(),
   } = params;
 
   const regByStu = new Map<string, ExamCandidateItem[]>();
@@ -1886,6 +1911,7 @@ export function assembleCombinedCandidates(params: {
     const arrRow = arrByStu.get(studentId) || null;
     const base = regRows[0] || arrRow!;
     const ack = acknowledgementsByStudent.get(studentId) || null;
+    const voidedAck = !ack ? voidedAcknowledgementsByStudent.get(studentId) || null : null;
 
     const regularComponents: CandidateRegularComponent[] = regRows
       .slice()
@@ -2027,15 +2053,7 @@ export function assembleCombinedCandidates(params: {
 
     let overallStatus: CombinedExamCandidate['overallStatus'] = 'Not Paid';
     if (everyActiveCompPaid) {
-      overallStatus =
-        ack && ack.status === 'Issued'
-          ? 'Acknowledged'
-          : activeRegComps.every((c) => c.registrationStatus === 'Acknowledged' || !hasRegular) &&
-              activeSuppComps.every((c) => c.registrationStatus === 'Acknowledged') &&
-              (hasRegular || hasSupplementary) &&
-              Boolean(base.acknowledgementNo || ack)
-            ? 'Acknowledged'
-            : 'Paid';
+      overallStatus = ack && ack.status === 'Issued' ? 'Acknowledged' : 'Paid';
     } else {
       overallStatus = 'Not Paid';
     }
@@ -2054,6 +2072,33 @@ export function assembleCombinedCandidates(params: {
     const needsVerification =
       supplementaryComponents.some((sc) => sc.needsVerification) ||
       regularComponents.some((rc) => rc.papers.some((p) => p.needsVerification));
+
+    const attMeta = studentAttentionMeta.get(studentId);
+    const unallocatedSurplusAmount = Number((attMeta?.unallocatedSurplusAmount || 0).toFixed(2));
+    const hasOverpaymentWarning = unallocatedSurplusAmount > 0.009;
+    const hasAckConflict = Boolean(attMeta?.hasAckConflict);
+    const ackConflictReason = attMeta?.ackConflictReason || '';
+    const hasOutOfWindowMatch = Boolean(attMeta?.hasOutOfWindowMatch);
+    const hasVoidedAckMissingPayment = Boolean(!ack && voidedAck && !everyActiveCompPaid);
+
+    const needsAttentionReasons: string[] = [];
+    if (pendingBadge) needsAttentionReasons.push(pendingBadge);
+    if (needsVerification) needsAttentionReasons.push('Verify optional paper');
+    if (regularComponents.some((rc) => rc.missingOptionalGroups.length > 0)) {
+      needsAttentionReasons.push('Missing optional paper choice');
+    }
+    if (hasOverpaymentWarning) {
+      needsAttentionReasons.push('Unallocated / Overpaid');
+    }
+    if (hasAckConflict) {
+      needsAttentionReasons.push('Issued Ack Conflict');
+    }
+    if (hasVoidedAckMissingPayment) {
+      needsAttentionReasons.push('Acknowledgement voided - payment missing');
+    }
+    if (hasOutOfWindowMatch) {
+      needsAttentionReasons.push('Out-of-Window Match (Reconcile needed)');
+    }
 
     const item: CombinedExamCandidate = {
       studentId,
@@ -2075,10 +2120,18 @@ export function assembleCombinedCandidates(params: {
       balance: totalBalance,
       overallStatus,
       pendingBadge,
-      needsAttention: Boolean(pendingBadge) || needsVerification,
+      needsAttention: needsAttentionReasons.length > 0,
       needsVerification,
+      hasOverpaymentWarning,
+      unallocatedSurplusAmount,
+      hasAckConflict,
+      ackConflictReason,
+      hasVoidedAckMissingPayment,
+      hasOutOfWindowMatch,
+      needsAttentionReasons,
       acknowledgement: ack,
-      acknowledgementNo: ack?.acknowledgementNo || base.acknowledgementNo || '',
+      voidedAcknowledgement: voidedAck,
+      acknowledgementNo: ack?.acknowledgementNo || '',
       transactionIds: Array.from(txSet),
       receiptNos: Array.from(recSet),
     };
@@ -2112,6 +2165,13 @@ export function assembleCombinedCandidates(params: {
       pendingBadge: comb.pendingBadge,
       combinedAcknowledgementNo: comb.acknowledgementNo,
       needsVerification: comb.needsVerification,
+      hasOverpaymentWarning: comb.hasOverpaymentWarning,
+      unallocatedSurplusAmount: comb.unallocatedSurplusAmount,
+      hasAckConflict: comb.hasAckConflict,
+      ackConflictReason: comb.ackConflictReason,
+      hasVoidedAckMissingPayment: comb.hasVoidedAckMissingPayment,
+      hasOutOfWindowMatch: comb.hasOutOfWindowMatch,
+      needsAttentionReasons: comb.needsAttentionReasons,
     };
   });
 
@@ -2119,35 +2179,39 @@ export function assembleCombinedCandidates(params: {
     const comb = combinedByStu.get(a.studentId);
     if (!comb) return a;
     const regSems = comb.regularComponents.map((rc) => `Sem ${rc.semester}`);
-    const totalSuppPaid = comb.supplementaryComponents.reduce((s, c) => s + c.feePaid, 0);
+    const totalSuppPaid = Number(
+      comb.supplementaryComponents.reduce((s, c) => s + c.feePaid, 0).toFixed(2),
+    );
+    const activeSuppComps = comb.supplementaryComponents.filter(
+      (c) => c.selectedPaperCodes.length > 0 || c.feeDue > 0 || c.feePaid > 0,
+    );
     const suppAllPaid =
-      comb.supplementaryComponents.length > 0 &&
-      comb.supplementaryComponents
-        .filter((c) => c.selectedPaperCodes.length > 0 || c.feeDue > 0)
-        .every((c) => isComponentPaidStatus(c.registrationStatus));
+      activeSuppComps.length > 0 &&
+      activeSuppComps.every((c) => isComponentPaidStatus(c.registrationStatus));
     const suppStatus: ExamRegistrationStatus =
-      a.registrationStatus === 'Acknowledged' || a.registrationStatus === 'Exempt'
-        ? a.registrationStatus
-        : suppAllPaid && (a.feeDue ?? 0) > 0
-          ? 'Paid'
-          : totalSuppPaid > 0
-            ? 'Partially Paid'
-            : a.registrationStatus;
+      comb.acknowledgement &&
+      (!comb.acknowledgement.isPartial || suppAllPaid)
+        ? 'Acknowledged'
+        : activeSuppComps.length > 0 &&
+            activeSuppComps.every((c) => c.registrationStatus === 'Exempt')
+          ? 'Exempt'
+          : suppAllPaid
+            ? 'Paid'
+            : totalSuppPaid > 0
+              ? 'Partially Paid'
+              : 'Eligible';
 
     return {
       ...a,
-      feePaid: totalSuppPaid > 0 ? totalSuppPaid : a.feePaid,
+      feePaid: totalSuppPaid,
       registrationStatus: suppStatus,
-      transactionIds:
-        a.transactionIds.length > 0
-          ? a.transactionIds
-          : Array.from(
-              new Set(comb.supplementaryComponents.flatMap((sc) => sc.transactionIds)),
-            ),
-      receiptNos:
-        a.receiptNos.length > 0
-          ? a.receiptNos
-          : Array.from(new Set(comb.supplementaryComponents.flatMap((sc) => sc.receiptNos))),
+      acknowledgementNo: comb.acknowledgement?.acknowledgementNo || '',
+      transactionIds: Array.from(
+        new Set(comb.supplementaryComponents.flatMap((sc) => sc.transactionIds)),
+      ),
+      receiptNos: Array.from(
+        new Set(comb.supplementaryComponents.flatMap((sc) => sc.receiptNos)),
+      ),
       alsoRegularSummary:
         regSems.length > 0 ? `Also Regular: ${regSems.join(', ')}` : undefined,
       combinedFeeDue: comb.feeDue,
@@ -2156,6 +2220,13 @@ export function assembleCombinedCandidates(params: {
       pendingBadge: comb.pendingBadge,
       combinedAcknowledgementNo: comb.acknowledgementNo,
       needsVerification: comb.needsVerification,
+      hasOverpaymentWarning: comb.hasOverpaymentWarning,
+      unallocatedSurplusAmount: comb.unallocatedSurplusAmount,
+      hasAckConflict: comb.hasAckConflict,
+      ackConflictReason: comb.ackConflictReason,
+      hasVoidedAckMissingPayment: comb.hasVoidedAckMissingPayment,
+      hasOutOfWindowMatch: comb.hasOutOfWindowMatch,
+      needsAttentionReasons: comb.needsAttentionReasons,
     };
   });
 

@@ -79,6 +79,17 @@ export const ExamAcknowledgementModal: React.FC<ExamAcknowledgementModalProps> =
             Examination Fee Acknowledgement Receipt
           </span>
           <div className="flex flex-wrap items-center gap-2">
+            <a
+              href={`/verify?ack=${encodeURIComponent(acknowledgement.acknowledgementNo)}`}
+              target="_blank"
+              rel="noopener noreferrer"
+              className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-xs border border-[#002147] text-[#002147] bg-white hover:bg-[#fdf8e6] font-label text-label-sm"
+            >
+              <span className="material-symbols-outlined text-[16px]" aria-hidden="true">
+                verified
+              </span>
+              <span>Verify Page</span>
+            </a>
             <button
               type="button"
               onClick={() => window.print()}
@@ -192,6 +203,11 @@ export const ExamAcknowledgementModal: React.FC<ExamAcknowledgementModalProps> =
               <div className="font-mono text-[10px] text-slate-300 mt-0.5">
                 Token: {acknowledgement.verificationToken}
               </div>
+              {acknowledgement.replacesAckNo && (
+                <div className="font-mono text-[10px] text-[#c9a227] mt-0.5">
+                  Replaces: {acknowledgement.replacesAckNo}
+                </div>
+              )}
             </div>
           </header>
 

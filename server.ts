@@ -5508,8 +5508,23 @@ async function startServer(): Promise<void> {
     app.use(vite.middlewares);
   } else {
     const distDir = path.resolve(__dirname, 'dist');
-    app.use(express.static(distDir));
+    const setHtmlNoCacheHeaders = (res: Response) => {
+      res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate');
+      res.setHeader('Pragma', 'no-cache');
+      res.setHeader('Expires', '0');
+    };
+    app.use(
+      express.static(distDir, {
+        index: false,
+        setHeaders: (res, filePath) => {
+          if (filePath.endsWith('.html')) {
+            setHtmlNoCacheHeaders(res);
+          }
+        },
+      }),
+    );
     app.get('*', (_req: Request, res: Response) => {
+      setHtmlNoCacheHeaders(res);
       res.sendFile(path.join(distDir, 'index.html'));
     });
   }

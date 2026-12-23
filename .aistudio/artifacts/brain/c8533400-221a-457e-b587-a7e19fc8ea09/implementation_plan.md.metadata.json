@@ -1,0 +1,6 @@
+{
+  "summary":  "Two-stage implementation plan fixing the Examinations payment accounting bug (single source of truth in active fee allocations, idempotent startup cleanup migration with permanent Needs Attention report and dismissible Examinations banner, frontend cache busting, right-side Candidate Drawer with \"Why this status?\" receipt breakdown) followed by Stage 2 (fee receipt soft delete, tombstones on counter sync, acknowledgement voiding on receipt delete with /verify Voided status, and void/hide for draft or partial acknowledgements).",
+  "updatedAt":  "2026-12-22T16:48:07.648990163Z",
+  "requestFeedback":  true,
+  "userFacing":  true
+}

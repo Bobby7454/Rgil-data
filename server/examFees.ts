@@ -2,6 +2,7 @@ import crypto from 'node:crypto';
 import type { Express, NextFunction, Request, Response } from 'express';
 import { db, runInTransaction, writeAuditLog } from './db.ts';
 import {
+  recalculateNotificationRegistrationsFromAllocations,
   reconcileAllOpenNotificationsForExamFees,
   refreshExamFeeClassifications,
 } from './examNotifications.ts';
@@ -14,8 +15,13 @@ import type {
   ExamFeeAllocationSummary,
   ExamFeeCaptureMode,
   ExamFeeClassification,
+  ExamFeeDeletePreview,
+  ExamFeeDeletePreviewAcknowledgement,
+  ExamFeeDeletePreviewStudent,
+  ExamFeeDeleteResult,
   ExamFeeHead,
   ExamFeeRecord,
+  ExamFeeRestoreResult,
   ExamFeesSummaryBucket,
   ExamFeesSummaryResponse,
   ExamFeeTimingClassification,
@@ -29,6 +35,20 @@ const VALID_EXAM_FEE_HEAD_MAP = new Map<string, { head: ExamFeeHead; defaultType
   ['ug exam fee', { head: 'UG Exam Fee', defaultType: 'Regular' }],
   ['ug supply fee', { head: 'UG Supply Fee', defaultType: 'Supplementary' }],
 ]);
+
+type FeeAuthRequest = Request & {
+  authUser?: {
+    id: string | null;
+    username: string;
+    role: string;
+    permissions: {
+      canView: boolean;
+      canAdd: boolean;
+      canEdit: boolean;
+      canDelete: boolean;
+    };
+  };
+};
 
 interface DbExamFeeRow {
   id: string;
@@ -58,6 +78,11 @@ interface DbExamFeeRow {
   classification_reason: string;
   historical_override: number;
   cleanup_batch_id: string;
+  deleted_at: string | null;
+  deleted_by: string;
+  delete_reason: string;
+  restored_at: string;
+  restored_by: string;
   synced_at: string;
   created_at: string;
   updated_at: string;
@@ -113,7 +138,8 @@ function loadActiveAllocationsByFeeId(): Map<string, ExamFeeAllocationSummary[]>
               efa.status, efa.created_at
        FROM exam_fee_allocations efa
        INNER JOIN exam_notifications en ON en.id = efa.notification_id
-       WHERE efa.status = 'active' AND en.deleted_at IS NULL
+       INNER JOIN exam_fees ef ON ef.id = efa.exam_fee_id
+       WHERE efa.status = 'active' AND en.deleted_at IS NULL AND ef.deleted_at IS NULL
        ORDER BY efa.created_at ASC`,
     )
     .all() as unknown as Array<Record<string, unknown>>;
@@ -159,12 +185,12 @@ function mapDbExamFeeRow(
     : normalizeBatchLabel(row.batch, normCourse, row.roll_no);
 
   const amount = Number(row.amount) || 0;
-  const allocations = allocMap.get(row.id) || [];
+  const allocations = row.deleted_at ? [] : allocMap.get(row.id) || [];
   const allocatedAmount = Number(
     allocations.reduce((sum, a) => sum + (Number(a.allocatedAmount) || 0), 0).toFixed(2),
   );
   const unallocatedAmount = Math.max(0, Number((amount - allocatedAmount).toFixed(2)));
-  const isOverpaid = allocatedAmount > 0.009 && unallocatedAmount > 0.009;
+  const isOverpaid = !row.deleted_at && allocatedAmount > 0.009 && unallocatedAmount > 0.009;
   const capture: ExamFeeCaptureMode =
     String(row.capture || '').toLowerCase() === 'resync' ? 'resync' : 'live';
 
@@ -200,16 +226,33 @@ function mapDbExamFeeRow(
     unallocatedAmount,
     isOverpaid,
     allocations,
+    deletedAt: row.deleted_at ? String(row.deleted_at) : null,
+    deletedBy: row.deleted_by || '',
+    deleteReason: row.delete_reason || '',
+    restoredAt: row.restored_at || '',
+    restoredBy: row.restored_by || '',
     syncedAt: row.synced_at,
     createdAt: row.created_at,
     updatedAt: row.updated_at,
   };
 }
 
-export function listExamFeeRecords(): { items: ExamFeeRecord[]; lastSynced: string | null } {
+export function listExamFeeRecords(opts?: {
+  includeDeleted?: boolean;
+}): { items: ExamFeeRecord[]; deletedCount: number; lastSynced: string | null } {
+  const includeDeleted = opts?.includeDeleted === true;
   const rows = db
-    .prepare('SELECT * FROM exam_fees ORDER BY receipt_date DESC, updated_at DESC')
+    .prepare(
+      includeDeleted
+        ? 'SELECT * FROM exam_fees ORDER BY receipt_date DESC, updated_at DESC'
+        : 'SELECT * FROM exam_fees WHERE deleted_at IS NULL ORDER BY receipt_date DESC, updated_at DESC',
+    )
     .all() as unknown as DbExamFeeRow[];
+  const delCntRow = db
+    .prepare('SELECT COUNT(*) AS cnt FROM exam_fees WHERE deleted_at IS NOT NULL')
+    .get() as unknown as { cnt: number };
+  const deletedCount = Number(delCntRow?.cnt || 0);
+
   const studentMap = loadActiveStudentMatchMap();
   const allocMap = loadActiveAllocationsByFeeId();
   const items = rows.map((row) => mapDbExamFeeRow(row, studentMap, allocMap));
@@ -220,7 +263,682 @@ export function listExamFeeRecords(): { items: ExamFeeRecord[]; lastSynced: stri
       lastSynced = candidate;
     }
   }
-  return { items, lastSynced };
+  return { items, deletedCount, lastSynced };
+}
+
+function loadActiveTombstoneLookup(): {
+  receiptHeadKeys: Set<string>;
+  receiptNos: Set<string>;
+  paymentRefs: Set<string>;
+} {
+  const rows = db
+    .prepare(
+      `SELECT receipt_id, fee_head, receipt_no, payment_ref
+       FROM exam_fee_tombstones
+       WHERE active = 1`,
+    )
+    .all() as unknown as Array<{
+      receipt_id: string;
+      fee_head: string;
+      receipt_no: string;
+      payment_ref: string;
+    }>;
+  const receiptHeadKeys = new Set<string>();
+  const receiptNos = new Set<string>();
+  const paymentRefs = new Set<string>();
+  for (const r of rows) {
+    const rid = String(r.receipt_id || '').trim().toLowerCase();
+    const fhead = String(r.fee_head || '').trim().toLowerCase();
+    if (rid && fhead) receiptHeadKeys.add(`${rid}::${fhead}`);
+    const rno = String(r.receipt_no || '').trim().toLowerCase();
+    if (rno) receiptNos.add(rno);
+    const pref = String(r.payment_ref || '').trim().toLowerCase();
+    if (pref) paymentRefs.add(pref);
+  }
+  return { receiptHeadKeys, receiptNos, paymentRefs };
+}
+
+function computeStudentNotificationPaymentState(params: {
+  notificationId: string;
+  studentId: string;
+  excludeFeeIds?: Set<string>;
+  ignoreIssuedAck?: boolean;
+}): {
+  status: 'Paid' | 'Not Paid' | 'Acknowledged';
+  feePaid: number;
+  feeDue: number;
+} {
+  const { notificationId, studentId, excludeFeeIds, ignoreIssuedAck = false } = params;
+  const regRows = db
+    .prepare(
+      `SELECT id, fee_due, status
+       FROM exam_registrations
+       WHERE notification_id = ? AND student_id = ? AND status != 'Withdrawn'`,
+    )
+    .all(notificationId, studentId) as unknown as Array<{
+      id: string;
+      fee_due: number;
+      status: string;
+    }>;
+
+  if (regRows.length === 0) {
+    return { status: 'Not Paid', feePaid: 0, feeDue: 0 };
+  }
+
+  const activeAllocs = db
+    .prepare(
+      `SELECT efa.registration_id, efa.exam_fee_id, efa.allocated_amount
+       FROM exam_fee_allocations efa
+       INNER JOIN exam_fees ef ON ef.id = efa.exam_fee_id
+       WHERE efa.notification_id = ?
+         AND efa.student_id = ?
+         AND efa.status = 'active'
+         AND ef.deleted_at IS NULL
+         AND COALESCE(ef.classification, '') != 'Ignored'`,
+    )
+    .all(notificationId, studentId) as unknown as Array<{
+      registration_id: string;
+      exam_fee_id: string;
+      allocated_amount: number;
+    }>;
+
+  const paidByReg = new Map<string, number>();
+  for (const a of activeAllocs) {
+    if (excludeFeeIds && excludeFeeIds.has(String(a.exam_fee_id))) continue;
+    const rid = String(a.registration_id);
+    paidByReg.set(
+      rid,
+      Number(((paidByReg.get(rid) || 0) + (Number(a.allocated_amount) || 0)).toFixed(2)),
+    );
+  }
+
+  let totalDue = 0;
+  let totalPaid = 0;
+  let allPaid = true;
+  for (const r of regRows) {
+    const due = Number(r.fee_due) || 0;
+    const paid = paidByReg.get(String(r.id)) || 0;
+    totalDue += due;
+    totalPaid += paid;
+    if (String(r.status) !== 'Exempt') {
+      const regPaid = due > 0 ? paid >= due : paid > 0;
+      if (!regPaid) allPaid = false;
+    }
+  }
+
+  totalDue = Number(totalDue.toFixed(2));
+  totalPaid = Number(totalPaid.toFixed(2));
+
+  let status: 'Paid' | 'Not Paid' | 'Acknowledged' = allPaid ? 'Paid' : 'Not Paid';
+  if (!ignoreIssuedAck && allPaid) {
+    const activeAck = db
+      .prepare(
+        `SELECT id FROM exam_acknowledgements
+         WHERE notification_id = ? AND student_id = ? AND status = 'Issued'
+         LIMIT 1`,
+      )
+      .get(notificationId, studentId) as unknown as { id: string } | undefined;
+    if (activeAck) {
+      status = 'Acknowledged';
+    }
+  }
+  return { status, feePaid: totalPaid, feeDue: totalDue };
+}
+
+function buildDeletePreviewInternal(rawIds: string[]): {
+  preview: ExamFeeDeletePreview;
+  targetFeeRows: DbExamFeeRow[];
+  activeAllocRows: Array<Record<string, unknown>>;
+  impactedAckRows: Array<Record<string, unknown>>;
+  affectedPairs: Array<{
+    notificationId: string;
+    notificationTitle: string;
+    studentId: string;
+    rollNo: string;
+    fullName: string;
+  }>;
+} {
+  const uniqueIds = Array.from(
+    new Set(rawIds.map((id) => truncateStr(id, 120)).filter(Boolean)),
+  );
+  if (uniqueIds.length === 0) {
+    throw new Error('BAD_REQUEST: Select at least one fee receipt to delete.');
+  }
+
+  const placeholders = uniqueIds.map(() => '?').join(', ');
+  const targetFeeRows = db
+    .prepare(`SELECT * FROM exam_fees WHERE id IN (${placeholders})`)
+    .all(...uniqueIds) as unknown as DbExamFeeRow[];
+  if (targetFeeRows.length === 0) {
+    throw new Error('NOT_FOUND: Selected fee receipt(s) not found.');
+  }
+  const alreadyDeleted = targetFeeRows.filter((r) => Boolean(r.deleted_at));
+  if (alreadyDeleted.length > 0) {
+    throw new Error(
+      `BAD_REQUEST: Receipt ${alreadyDeleted[0].receipt_no || alreadyDeleted[0].receipt_id} is already deleted.`,
+    );
+  }
+
+  const feeIds = targetFeeRows.map((r) => String(r.id));
+  const feeIdSet = new Set(feeIds);
+  const feePlaceholders = feeIds.map(() => '?').join(', ');
+
+  const activeAllocRows = db
+    .prepare(
+      `SELECT efa.*, en.title AS notification_title
+       FROM exam_fee_allocations efa
+       INNER JOIN exam_notifications en ON en.id = efa.notification_id
+       WHERE efa.exam_fee_id IN (${feePlaceholders})
+         AND efa.status = 'active'
+         AND en.deleted_at IS NULL`,
+    )
+    .all(...feeIds) as unknown as Array<Record<string, unknown>>;
+
+  const pairMap = new Map<
+    string,
+    {
+      notificationId: string;
+      notificationTitle: string;
+      studentId: string;
+      rollNo: string;
+      fullName: string;
+    }
+  >();
+
+  const studentRows = db
+    .prepare('SELECT id, reg_no, data_json FROM students WHERE deleted = 0')
+    .all() as unknown as Array<{ id: string; reg_no: string; data_json: string }>;
+  const studentMetaById = new Map<string, { regNo: string; fullName: string }>();
+  const studentIdByRoll = new Map<string, string>();
+  for (const sr of studentRows) {
+    let fullName = '';
+    try {
+      const parsed = JSON.parse(sr.data_json) as { fullName?: string };
+      fullName = String(parsed.fullName || '');
+    } catch {
+      fullName = '';
+    }
+    studentMetaById.set(String(sr.id), { regNo: String(sr.reg_no || ''), fullName });
+    const cr = cleanFeeRollNo(sr.reg_no);
+    if (cr) studentIdByRoll.set(cr, String(sr.id));
+  }
+
+  for (const a of activeAllocRows) {
+    const nid = String(a.notification_id);
+    const sid = String(a.student_id);
+    const meta = studentMetaById.get(sid);
+    pairMap.set(`${nid}|${sid}`, {
+      notificationId: nid,
+      notificationTitle: String(a.notification_title || nid),
+      studentId: sid,
+      rollNo: meta?.regNo || '',
+      fullName: meta?.fullName || '',
+    });
+  }
+
+  // Also check any Issued acknowledgement referencing deleted receipt numbers or matched students
+  const ackMap = new Map<string, Record<string, unknown>>();
+  for (const pair of pairMap.values()) {
+    const rows = db
+      .prepare(
+        `SELECT ack.*, en.title AS notification_title
+         FROM exam_acknowledgements ack
+         INNER JOIN exam_notifications en ON en.id = ack.notification_id
+         WHERE ack.notification_id = ? AND ack.student_id = ? AND ack.status = 'Issued' AND en.deleted_at IS NULL`,
+      )
+      .all(pair.notificationId, pair.studentId) as unknown as Array<Record<string, unknown>>;
+    for (const r of rows) {
+      ackMap.set(String(r.id), r);
+    }
+  }
+
+  // Secondary check: Issued ack mentioning deleted receipt_no for same student even if allocation wasn't listed
+  const allIssuedAcks = db
+    .prepare(
+      `SELECT ack.*, en.title AS notification_title
+       FROM exam_acknowledgements ack
+       INNER JOIN exam_notifications en ON en.id = ack.notification_id
+       WHERE ack.status = 'Issued' AND en.deleted_at IS NULL`,
+    )
+    .all() as unknown as Array<Record<string, unknown>>;
+
+  const deletedReceiptNos = new Set(
+    targetFeeRows.map((f) => String(f.receipt_no || '').trim()).filter(Boolean),
+  );
+  const deletedRefs = new Set(
+    targetFeeRows.map((f) => String(f.payment_ref || '').trim()).filter(Boolean),
+  );
+  const feeStudentIds = new Set(
+    targetFeeRows
+      .map((f) => f.matched_student_id || studentIdByRoll.get(cleanFeeRollNo(f.roll_no)) || '')
+      .filter(Boolean),
+  );
+
+  for (const ack of allIssuedAcks) {
+    const sid = String(ack.student_id || '');
+    if (!feeStudentIds.has(sid)) continue;
+    let ackRecs: string[] = [];
+    let ackTxs: string[] = [];
+    try {
+      ackRecs = JSON.parse(String(ack.receipt_nos_json || '[]')) as string[];
+    } catch {
+      ackRecs = [];
+    }
+    try {
+      ackTxs = JSON.parse(String(ack.transaction_ids_json || '[]')) as string[];
+    } catch {
+      ackTxs = [];
+    }
+    const touchesReceipt =
+      ackRecs.some((r) => deletedReceiptNos.has(String(r).trim())) ||
+      ackTxs.some((t) => deletedRefs.has(String(t).trim()));
+    if (touchesReceipt) {
+      ackMap.set(String(ack.id), ack);
+      const nid = String(ack.notification_id);
+      if (!pairMap.has(`${nid}|${sid}`)) {
+        const meta = studentMetaById.get(sid);
+        pairMap.set(`${nid}|${sid}`, {
+          notificationId: nid,
+          notificationTitle: String(ack.notification_title || nid),
+          studentId: sid,
+          rollNo: meta?.regNo || String(ack.roll_no || ''),
+          fullName: meta?.fullName || '',
+        });
+      }
+    }
+  }
+
+  const impactedAckRows = Array.from(ackMap.values());
+  const impactedAcknowledgements: ExamFeeDeletePreviewAcknowledgement[] = impactedAckRows.map((a) => {
+    const sid = String(a.student_id);
+    const meta = studentMetaById.get(sid);
+    return {
+      acknowledgementId: String(a.id),
+      acknowledgementNo: String(a.acknowledgement_no || ''),
+      notificationId: String(a.notification_id || ''),
+      notificationTitle: String(a.notification_title || ''),
+      studentId: sid,
+      rollNo: meta?.regNo || String(a.roll_no || ''),
+      fullName: meta?.fullName || '',
+      issuedAt: String(a.issued_at || ''),
+      isPartial: Number(a.is_partial) === 1,
+    };
+  });
+
+  const affectedPairs = Array.from(pairMap.values());
+  const affectedStudents: ExamFeeDeletePreviewStudent[] = affectedPairs.map((pair) => {
+    const beforeState = computeStudentNotificationPaymentState({
+      notificationId: pair.notificationId,
+      studentId: pair.studentId,
+    });
+    const afterState = computeStudentNotificationPaymentState({
+      notificationId: pair.notificationId,
+      studentId: pair.studentId,
+      excludeFeeIds: feeIdSet,
+      ignoreIssuedAck: true,
+    });
+    return {
+      studentId: pair.studentId,
+      rollNo: pair.rollNo,
+      fullName: pair.fullName,
+      notificationId: pair.notificationId,
+      notificationTitle: pair.notificationTitle,
+      beforeStatus: beforeState.status,
+      afterStatus: afterState.status,
+      beforeFeePaid: beforeState.feePaid,
+      afterFeePaid: afterState.feePaid,
+      feeDue: beforeState.feeDue,
+    };
+  });
+
+  const firstLabel =
+    String(targetFeeRows[0].receipt_no || '').trim() ||
+    String(targetFeeRows[0].receipt_id || '').trim() ||
+    String(targetFeeRows[0].id);
+  const requiresTypedReceiptNo = impactedAcknowledgements.length > 0;
+  const expectedConfirmValue =
+    targetFeeRows.length === 1 ? firstLabel : `DELETE ${targetFeeRows.length} RECEIPTS`;
+
+  const preview: ExamFeeDeletePreview = {
+    receiptCount: targetFeeRows.length,
+    receipts: targetFeeRows.map((r) => ({
+      id: r.id,
+      receiptId: r.receipt_id,
+      receiptNo: r.receipt_no,
+      receiptDate: r.receipt_date,
+      rollNo: r.roll_no,
+      studentName: r.student_name,
+      feeHead: r.fee_head,
+      amount: Number(r.amount) || 0,
+      paymentRef: r.payment_ref,
+      deletedAt: r.deleted_at ? String(r.deleted_at) : null,
+    })),
+    affectedAllocationsCount: activeAllocRows.length,
+    affectedStudents,
+    impactedAcknowledgements,
+    requiresTypedReceiptNo,
+    expectedConfirmValue,
+  };
+
+  return {
+    preview,
+    targetFeeRows,
+    activeAllocRows,
+    impactedAckRows,
+    affectedPairs,
+  };
+}
+
+export function previewDeleteExamFees(ids: string[]): ExamFeeDeletePreview {
+  return buildDeletePreviewInternal(ids).preview;
+}
+
+export function softDeleteExamFees(params: {
+  ids: string[];
+  reason: string;
+  confirmReceiptNo?: string;
+  confirmText?: string;
+  actor: { id: string | null; username: string; role: string };
+  ipAddress?: string | null;
+}): ExamFeeDeleteResult {
+  const cleanReason = truncateStr(params.reason, 250);
+  if (!cleanReason) {
+    throw new Error('BAD_REQUEST: A mandatory reason is required to delete fee receipt(s).');
+  }
+
+  const { preview, targetFeeRows, activeAllocRows, impactedAckRows, affectedPairs } =
+    buildDeletePreviewInternal(params.ids);
+
+  if (preview.requiresTypedReceiptNo) {
+    const typed = truncateStr(params.confirmReceiptNo ?? params.confirmText, 120);
+    if (typed.toUpperCase() !== preview.expectedConfirmValue.trim().toUpperCase()) {
+      throw new Error(
+        `BAD_REQUEST: Confirmation required because an Issued acknowledgement is linked. Type "${preview.expectedConfirmValue}" exactly to proceed.`,
+      );
+    }
+  }
+
+  const beforeStudentState = new Map<string, ExamFeeDeletePreviewStudent>();
+  for (const st of preview.affectedStudents) {
+    beforeStudentState.set(`${st.notificationId}|${st.studentId}`, st);
+  }
+
+  const nowIso = new Date().toISOString();
+  const receiptLabelsById = new Map<string, string>();
+  for (const f of targetFeeRows) {
+    receiptLabelsById.set(f.id, f.receipt_no || f.receipt_id || f.id);
+  }
+  const primaryReceiptLabel =
+    targetFeeRows.length === 1
+      ? targetFeeRows[0].receipt_no || targetFeeRows[0].receipt_id || targetFeeRows[0].id
+      : targetFeeRows.map((f) => f.receipt_no || f.receipt_id).join(', ');
+
+  const voidedAcknowledgements: ExamFeeDeleteResult['voidedAcknowledgements'] = [];
+  let unlinkedAllocationsCount = 0;
+
+  runInTransaction(() => {
+    const updFee = db.prepare(
+      `UPDATE exam_fees
+       SET deleted_at = ?, deleted_by = ?, delete_reason = ?, updated_at = ?
+       WHERE id = ? AND deleted_at IS NULL`,
+    );
+    const insTomb = db.prepare(
+      `INSERT INTO exam_fee_tombstones (
+        id, exam_fee_id, receipt_id, fee_head, receipt_no, payment_ref, roll_no, amount,
+        delete_reason, deleted_by, deleted_at, active, restored_at, restored_by, restore_reason
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, '', '', '')`,
+    );
+
+    for (const f of targetFeeRows) {
+      const info = updFee.run(nowIso, params.actor.username, cleanReason, nowIso, f.id);
+      if (Number(info.changes) > 0) {
+        insTomb.run(
+          `tomb_${crypto.randomUUID()}`,
+          f.id,
+          f.receipt_id,
+          f.fee_head,
+          f.receipt_no,
+          f.payment_ref,
+          f.roll_no,
+          Number(f.amount) || 0,
+          cleanReason,
+          params.actor.username,
+          nowIso,
+        );
+      }
+    }
+
+    const unlinkStmt = db.prepare(
+      `UPDATE exam_fee_allocations
+       SET status = 'unlinked',
+           unlink_reason = ?,
+           unlinked_by = ?,
+           unlinked_at = ?,
+           updated_at = ?
+       WHERE id = ? AND status = 'active'`,
+    );
+    for (const alloc of activeAllocRows) {
+      const rLabel = receiptLabelsById.get(String(alloc.exam_fee_id)) || String(alloc.exam_fee_id);
+      const unlinkReason = `Receipt ${rLabel} deleted: ${cleanReason}`.slice(0, 250);
+      const uInfo = unlinkStmt.run(
+        unlinkReason,
+        params.actor.username,
+        nowIso,
+        nowIso,
+        String(alloc.id),
+      );
+      if (Number(uInfo.changes) > 0) {
+        unlinkedAllocationsCount++;
+      }
+    }
+
+    const voidAckStmt = db.prepare(
+      `UPDATE exam_acknowledgements
+       SET status = 'Voided',
+           voided_by = ?,
+           voided_at = ?,
+           void_reason = ?
+       WHERE id = ? AND status = 'Issued'`,
+    );
+    const clearRegAckStmt = db.prepare(
+      `UPDATE exam_registrations
+       SET voided_at = ?,
+           voided_by = ?,
+           void_reason = ?,
+           acknowledgement_no = '',
+           verification_token = '',
+           updated_at = ?
+       WHERE notification_id = ? AND student_id = ?`,
+    );
+
+    for (const ack of impactedAckRows) {
+      const ackId = String(ack.id);
+      const nid = String(ack.notification_id);
+      const sid = String(ack.student_id);
+      const ackNo = String(ack.acknowledgement_no || '');
+      const linkedLabels = Array.from(
+        new Set(
+          activeAllocRows
+            .filter((a) => String(a.notification_id) === nid && String(a.student_id) === sid)
+            .map((a) => receiptLabelsById.get(String(a.exam_fee_id)) || String(a.exam_fee_id)),
+        ),
+      );
+      const rLabel = linkedLabels.length > 0 ? linkedLabels.join(', ') : primaryReceiptLabel;
+      const voidReason = `Receipt ${rLabel} deleted: ${cleanReason}`.slice(0, 250);
+
+      const vInfo = voidAckStmt.run(params.actor.username, nowIso, voidReason, ackId);
+      if (Number(vInfo.changes) > 0) {
+        clearRegAckStmt.run(nowIso, params.actor.username, voidReason, nowIso, nid, sid);
+        voidedAcknowledgements.push({
+          id: ackId,
+          acknowledgementNo: ackNo,
+          rollNo: String(ack.roll_no || ''),
+          studentId: sid,
+          notificationId: nid,
+          voidReason,
+        });
+      }
+    }
+
+    // Recompute affected exam_registrations strictly from remaining active allocations
+    const studentsByNotif = new Map<string, Set<string>>();
+    for (const pair of affectedPairs) {
+      const set = studentsByNotif.get(pair.notificationId) || new Set<string>();
+      set.add(pair.studentId);
+      studentsByNotif.set(pair.notificationId, set);
+    }
+    for (const [nid, sSet] of studentsByNotif.entries()) {
+      recalculateNotificationRegistrationsFromAllocations(nid, Array.from(sSet), nowIso);
+    }
+
+    writeAuditLog({
+      actorId: params.actor.id,
+      actorUsername: params.actor.username,
+      actorRole: params.actor.role,
+      action:
+        targetFeeRows.length === 1 ? 'EXAM_FEE_RECEIPT_DELETED' : 'EXAM_FEE_RECEIPTS_BULK_DELETED',
+      target:
+        targetFeeRows.length === 1
+          ? primaryReceiptLabel
+          : `${targetFeeRows.length} receipt(s)`,
+      details: `Soft-deleted ${targetFeeRows.length} receipt(s) [${primaryReceiptLabel}], unlinked ${unlinkedAllocationsCount} allocation(s), voided ${voidedAcknowledgements.length} acknowledgement(s)`,
+      before: {
+        receipts: preview.receipts,
+        affectedStudents: preview.affectedStudents.map((s) => ({
+          rollNo: s.rollNo,
+          beforeStatus: s.beforeStatus,
+          beforeFeePaid: s.beforeFeePaid,
+        })),
+      },
+      after: {
+        tombstonedCount: targetFeeRows.length,
+        unlinkedAllocationsCount,
+        voidedAcknowledgements,
+      },
+      reason: cleanReason,
+      ipAddress: params.ipAddress ?? null,
+    });
+  });
+
+  try {
+    refreshExamFeeClassifications();
+  } catch {
+    // Non-fatal
+  }
+
+  const affectedStudents: ExamFeeDeletePreviewStudent[] = affectedPairs.map((pair) => {
+    const prev = beforeStudentState.get(`${pair.notificationId}|${pair.studentId}`);
+    const nowState = computeStudentNotificationPaymentState({
+      notificationId: pair.notificationId,
+      studentId: pair.studentId,
+    });
+    return {
+      studentId: pair.studentId,
+      rollNo: pair.rollNo,
+      fullName: pair.fullName,
+      notificationId: pair.notificationId,
+      notificationTitle: pair.notificationTitle,
+      beforeStatus: prev?.beforeStatus ?? nowState.status,
+      afterStatus: nowState.status,
+      beforeFeePaid: prev?.beforeFeePaid ?? nowState.feePaid,
+      afterFeePaid: nowState.feePaid,
+      feeDue: nowState.feeDue,
+    };
+  });
+
+  return {
+    deletedCount: targetFeeRows.length,
+    tombstonedCount: targetFeeRows.length,
+    unlinkedAllocationsCount,
+    voidedAcknowledgements,
+    affectedStudents,
+  };
+}
+
+export function restoreExamFee(params: {
+  id: string;
+  reason: string;
+  actor: { id: string | null; username: string; role: string };
+  ipAddress?: string | null;
+}): ExamFeeRestoreResult {
+  const cleanId = truncateStr(params.id, 120);
+  const cleanReason = truncateStr(params.reason, 250);
+  if (!cleanReason) {
+    throw new Error('BAD_REQUEST: A mandatory reason is required to restore a deleted receipt.');
+  }
+
+  const row = db
+    .prepare('SELECT * FROM exam_fees WHERE id = ?')
+    .get(cleanId) as unknown as DbExamFeeRow | undefined;
+  if (!row) {
+    throw new Error('NOT_FOUND: Fee receipt not found.');
+  }
+  if (!row.deleted_at) {
+    throw new Error('BAD_REQUEST: This fee receipt is not deleted.');
+  }
+
+  const nowIso = new Date().toISOString();
+  let tombstonesDeactivated = 0;
+
+  runInTransaction(() => {
+    db.prepare(
+      `UPDATE exam_fees
+       SET deleted_at = NULL,
+           restored_at = ?,
+           restored_by = ?,
+           updated_at = ?
+       WHERE id = ?`,
+    ).run(nowIso, params.actor.username, nowIso, cleanId);
+
+    const tInfo = db
+      .prepare(
+        `UPDATE exam_fee_tombstones
+         SET active = 0,
+             restored_at = ?,
+             restored_by = ?,
+             restore_reason = ?
+         WHERE active = 1
+           AND (exam_fee_id = ? OR (receipt_id = ? AND fee_head = ?))`,
+      )
+      .run(nowIso, params.actor.username, cleanReason, cleanId, row.receipt_id, row.fee_head);
+    tombstonesDeactivated = Number(tInfo.changes) || 0;
+
+    writeAuditLog({
+      actorId: params.actor.id,
+      actorUsername: params.actor.username,
+      actorRole: params.actor.role,
+      action: 'EXAM_FEE_RECEIPT_RESTORED',
+      target: row.receipt_no || row.receipt_id || cleanId,
+      details: `Restored soft-deleted receipt ${row.receipt_no || row.receipt_id} (deactivated ${tombstonesDeactivated} tombstone(s)); previously voided acknowledgements remain Voided.`,
+      before: {
+        deletedAt: row.deleted_at,
+        deletedBy: row.deleted_by,
+        deleteReason: row.delete_reason,
+      },
+      after: {
+        restoredAt: nowIso,
+        restoredBy: params.actor.username,
+        tombstonesDeactivated,
+      },
+      reason: cleanReason,
+      ipAddress: params.ipAddress ?? null,
+    });
+  });
+
+  try {
+    const openCnt = reconcileAllOpenNotificationsForExamFees(params.actor.username);
+    if (openCnt === 0) {
+      refreshExamFeeClassifications();
+    }
+  } catch {
+    // Non-fatal
+  }
+
+  return {
+    restoredId: cleanId,
+    receiptNo: row.receipt_no || row.receipt_id,
+    tombstonesDeactivated,
+  };
 }
 
 export interface RegisterExamFeeRoutesOptions {
@@ -242,6 +960,23 @@ export function registerExamFeeRoutes({
   extractClientIp,
   verifyExamFeeApiKey,
 }: RegisterExamFeeRoutesOptions): void {
+  const requireDeleteOrEdit = (req: Request, res: Response, next: NextFunction): void => {
+    const actor = (req as FeeAuthRequest).authUser;
+    if (!actor) {
+      res.status(401).json({ ok: false, error: 'Authentication required.' });
+      return;
+    }
+    if (
+      actor.role === 'super_admin' ||
+      actor.permissions.canDelete ||
+      actor.permissions.canEdit
+    ) {
+      next();
+      return;
+    }
+    res.status(403).json({ ok: false, error: 'Delete or edit permission required for receipt deletion.' });
+  };
+
   app.post('/api/exam-fees', (req: Request, res: Response) => {
     const authCheck = verifyExamFeeApiKey(req);
     if (!authCheck.ok) {
@@ -269,8 +1004,10 @@ export function registerExamFeeRoutes({
 
     try {
       const studentMap = loadActiveStudentMatchMap();
+      const tombstones = loadActiveTombstoneLookup();
       const nowIso = new Date().toISOString();
       let ignored = 0;
+      let tombstoneIgnored = 0;
       let invalid = 0;
       let unmatched = 0;
 
@@ -318,6 +1055,18 @@ export function registerExamFeeRoutes({
         const rollNo = truncateStr(item.roll_no, 32).replace(/\s+/g, '');
         if (!receiptId || !rollNo) {
           invalid++;
+          continue;
+        }
+        const paymentRef = truncateStr(item.payment_ref, 120);
+
+        const tombComposite = `${receiptId.toLowerCase()}::${headSpec.head.toLowerCase()}`;
+        if (
+          tombstones.receiptHeadKeys.has(tombComposite) ||
+          (receiptNo && tombstones.receiptNos.has(receiptNo.toLowerCase())) ||
+          (paymentRef && tombstones.paymentRefs.has(paymentRef.toLowerCase()))
+        ) {
+          ignored++;
+          tombstoneIgnored++;
           continue;
         }
 
@@ -371,7 +1120,7 @@ export function registerExamFeeRoutes({
           feeType,
           amount,
           paymentMode: truncateStr(item.payment_mode, 40),
-          paymentRef: truncateStr(item.payment_ref, 120),
+          paymentRef,
           counter: truncateStr(item.counter, 60),
           rollNo,
           studentName: truncateStr(item.student_name, 120),
@@ -385,9 +1134,7 @@ export function registerExamFeeRoutes({
         });
       }
 
-      if (toUpsert.size > 0) {
-        // Re-sending the same receipt updates metadata & synced_at without touching existing allocations.
-        // received_at keeps the original server receipt timestamp once recorded.
+      if (toUpsert.size > 0 || tombstoneIgnored > 0) {
         const upsertStmt = db.prepare(`
           INSERT INTO exam_fees (
             id, receipt_id, receipt_no, receipt_date, academic_year,
@@ -463,7 +1210,7 @@ export function registerExamFeeRoutes({
             actorRole: 'integration',
             action: 'EXAM_FEES_SYNCED',
             target: `${toUpsert.size} receipt item(s)`,
-            details: `Synced ${toUpsert.size} exam fee item(s) [capture=${defaultCapture}] from ${source} (${unmatched} unmatched, ${ignored} ignored).`,
+            details: `Synced ${toUpsert.size} exam fee item(s) [capture=${defaultCapture}] from ${source} (${unmatched} unmatched, ${ignored} ignored, ${tombstoneIgnored} tombstoned).`,
             ipAddress: extractClientIp(req),
           });
         });
@@ -486,6 +1233,7 @@ export function registerExamFeeRoutes({
         received: body.items.length,
         upserted: toUpsert.size,
         ignored,
+        tombstoneIgnored,
         invalid,
         unmatched,
         reconciledNotifications,
@@ -502,7 +1250,9 @@ export function registerExamFeeRoutes({
 
   app.get('/api/exam-fees', requireAuth, requirePermission('canView'), (req: Request, res: Response) => {
     try {
-      const { items, lastSynced } = listExamFeeRecords();
+      const includeDeleted =
+        req.query.include_deleted === '1' || req.query.include_deleted === 'true';
+      const { items, deletedCount, lastSynced } = listExamFeeRecords({ includeDeleted });
       const qRoll = cleanFeeRollNo(req.query.roll_no);
       const qCourseRaw = truncateStr(req.query.course, 80);
       const qCourseKey = qCourseRaw && qCourseRaw.toLowerCase() !== 'all' && qCourseRaw.toLowerCase() !== 'all courses'
@@ -540,6 +1290,7 @@ export function registerExamFeeRoutes({
         ok: true,
         items: filtered,
         total: filtered.length,
+        deletedCount,
         lastSynced,
       });
     } catch (err) {
@@ -552,7 +1303,7 @@ export function registerExamFeeRoutes({
 
   app.get('/api/exam-fees/summary', requireAuth, requirePermission('canView'), (_req: Request, res: Response) => {
     try {
-      const { items, lastSynced } = listExamFeeRecords();
+      const { items, lastSynced } = listExamFeeRecords({ includeDeleted: false });
       let totalAmount = 0;
       let regularAmount = 0;
       let regularCount = 0;
@@ -633,4 +1384,105 @@ export function registerExamFeeRoutes({
       });
     }
   });
+
+  app.post(
+    '/api/exam-fees/delete-preview',
+    requireAuth,
+    requireDeleteOrEdit,
+    (req: Request, res: Response) => {
+      try {
+        const body = (req.body || {}) as Record<string, unknown>;
+        const ids = Array.isArray(body.ids)
+          ? body.ids.map((x) => truncateStr(x, 120)).filter(Boolean)
+          : body.id
+            ? [truncateStr(body.id, 120)]
+            : [];
+        const preview = previewDeleteExamFees(ids);
+        res.json({ ok: true, preview });
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : 'Failed to preview receipt deletion.';
+        const status = msg.startsWith('NOT_FOUND:') ? 404 : 400;
+        res.status(status).json({ ok: false, error: msg.replace(/^(NOT_FOUND|CONFLICT|BAD_REQUEST):\s*/, '') });
+      }
+    },
+  );
+
+  app.post(
+    '/api/exam-fees/bulk-soft-delete',
+    requireAuth,
+    requireDeleteOrEdit,
+    (req: Request, res: Response) => {
+      const actor = (req as FeeAuthRequest).authUser!;
+      try {
+        const body = (req.body || {}) as Record<string, unknown>;
+        const ids = Array.isArray(body.ids)
+          ? body.ids.map((x) => truncateStr(x, 120)).filter(Boolean)
+          : [];
+        const result = softDeleteExamFees({
+          ids,
+          reason: typeof body.reason === 'string' ? body.reason : '',
+          confirmReceiptNo: typeof body.confirmReceiptNo === 'string' ? body.confirmReceiptNo : undefined,
+          confirmText: typeof body.confirmText === 'string' ? body.confirmText : undefined,
+          actor,
+          ipAddress: extractClientIp(req),
+        });
+        res.json({ ok: true, ...result });
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : 'Failed to delete selected fee receipts.';
+        const status = msg.startsWith('NOT_FOUND:') ? 404 : 400;
+        res.status(status).json({ ok: false, error: msg.replace(/^(NOT_FOUND|CONFLICT|BAD_REQUEST):\s*/, '') });
+      }
+    },
+  );
+
+  app.post(
+    '/api/exam-fees/:id/soft-delete',
+    requireAuth,
+    requireDeleteOrEdit,
+    (req: Request, res: Response) => {
+      const actor = (req as FeeAuthRequest).authUser!;
+      try {
+        const id = truncateStr(req.params.id, 120);
+        const body = (req.body || {}) as Record<string, unknown>;
+        const result = softDeleteExamFees({
+          ids: [id],
+          reason: typeof body.reason === 'string' ? body.reason : '',
+          confirmReceiptNo: typeof body.confirmReceiptNo === 'string' ? body.confirmReceiptNo : undefined,
+          confirmText: typeof body.confirmText === 'string' ? body.confirmText : undefined,
+          actor,
+          ipAddress: extractClientIp(req),
+        });
+        res.json({ ok: true, ...result });
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : 'Failed to delete fee receipt.';
+        const status = msg.startsWith('NOT_FOUND:') ? 404 : 400;
+        res.status(status).json({ ok: false, error: msg.replace(/^(NOT_FOUND|CONFLICT|BAD_REQUEST):\s*/, '') });
+      }
+    },
+  );
+
+  app.post(
+    '/api/exam-fees/:id/restore',
+    requireAuth,
+    requireDeleteOrEdit,
+    (req: Request, res: Response) => {
+      const actor = (req as FeeAuthRequest).authUser!;
+      try {
+        const id = truncateStr(req.params.id, 120);
+        const body = (req.body || {}) as Record<string, unknown>;
+        const result = restoreExamFee({
+          id,
+          reason: typeof body.reason === 'string' ? body.reason : '',
+          actor,
+          ipAddress: extractClientIp(req),
+        });
+        res.json({ ok: true, ...result });
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : 'Failed to restore fee receipt.';
+        const status = msg.startsWith('NOT_FOUND:') ? 404 : 400;
+        res.status(status).json({ ok: false, error: msg.replace(/^(NOT_FOUND|CONFLICT|BAD_REQUEST):\s*/, '') });
+      }
+    },
+  );
 }
+
