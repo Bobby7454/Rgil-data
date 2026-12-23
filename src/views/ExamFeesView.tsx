@@ -17,6 +17,7 @@ import type {
   FeeAllocationTargetOption,
 } from '../types/academic';
 import { exportExamFeesCsv, exportExamFeesExcel } from '../utils/spreadsheet';
+import { stripBbaFromText } from '../utils/acknowledgementFormat';
 
 const PAGE_SIZE = 15;
 const VALID_FEE_TYPES = ['All', 'Regular', 'Supplementary'] as const;
@@ -38,6 +39,7 @@ const VALID_SORT_FIELDS = [
   'course',
   'batch',
   'academicYear',
+  'semester',
   'feeHead',
   'feeType',
   'amount',
@@ -59,6 +61,7 @@ type ExamFeeSortField =
   | 'course'
   | 'batch'
   | 'academicYear'
+  | 'semester'
   | 'feeHead'
   | 'feeType'
   | 'amount'
@@ -106,6 +109,7 @@ export const ExamFeesView: React.FC<{ embedded?: boolean }> = () => {
     examFeesLastSynced,
     examFeesError,
     examNotifications,
+    batchSemesterProgress,
     refreshExamFees,
     fetchExamFeesLedger,
     previewDeleteExamFees,
@@ -147,6 +151,8 @@ export const ExamFeesView: React.FC<{ embedded?: boolean }> = () => {
   const course = qObj.course || 'All courses';
   const batch = qObj.batch || 'All batches';
   const academicYear = qObj.ay || 'All years';
+  const semFilter =
+    qObj.sem === 'ALL' || (qObj.sem && /^\d+$/.test(qObj.sem)) ? qObj.sem : 'CURRENT';
   const feeType: 'All' | ExamFeeType = parseEnumParam(qObj.type, VALID_FEE_TYPES, 'All');
   const feeHead: 'All' | ExamFeeHead = parseEnumParam(qObj.head, VALID_FEE_HEADS, 'All');
   const matchFilter: 'All' | 'Matched' | 'Unmatched' = parseEnumParam(
@@ -331,7 +337,43 @@ export const ExamFeesView: React.FC<{ embedded?: boolean }> = () => {
     return Array.from(set).sort().reverse();
   }, [activeLedgerItems]);
 
-  const matchesLedgerFilters = useCallback(
+  const { currentSemesters, openNotificationIds } = useMemo(() => {
+    const sems = new Set<number>();
+    const openIds = new Set<string>();
+    for (const n of examNotifications) {
+      if (n.status !== 'open') continue;
+      openIds.add(n.id);
+      for (const s of n.semestersByProgramme?.LLB || []) if (s > 0) sems.add(s);
+      for (const s of n.semestersByProgramme?.BALLB || []) if (s > 0) sems.add(s);
+      for (const s of n.extraSupplementaryByProgramme?.LLB || []) if (s > 0) sems.add(s);
+      for (const s of n.extraSupplementaryByProgramme?.BALLB || []) if (s > 0) sems.add(s);
+    }
+    if (sems.size === 0) {
+      for (const bp of batchSemesterProgress) {
+        if (bp.currentSemester > 0) sems.add(bp.currentSemester);
+      }
+    }
+    return { currentSemesters: sems, openNotificationIds: openIds };
+  }, [batchSemesterProgress, examNotifications]);
+
+  const semesterOptions = useMemo(() => {
+    let maxSem = 6;
+    for (const s of currentSemesters) {
+      if (s > maxSem) maxSem = s;
+    }
+    for (const item of activeLedgerItems) {
+      if (item.semester && item.semester > maxSem) maxSem = item.semester;
+      for (const s of item.semesters || []) {
+        if (s > maxSem) maxSem = s;
+      }
+    }
+    maxSem = Math.min(10, maxSem);
+    const out: number[] = [];
+    for (let i = 1; i <= maxSem; i++) out.push(i);
+    return out;
+  }, [activeLedgerItems, currentSemesters]);
+
+  const matchesNonSemesterFilters = useCallback(
     (item: ExamFeeRecord) => {
       const itemCourse = normProgramme(item.course, item.rollNo);
       const itemBatch = normalizeBatchLabel(item.batch, itemCourse, item.rollNo);
@@ -382,10 +424,48 @@ export const ExamFeesView: React.FC<{ embedded?: boolean }> = () => {
     ],
   );
 
+  const matchesSemesterFilter = useCallback(
+    (item: ExamFeeRecord) => {
+      if (semFilter === 'ALL') return true;
+      const itemSems =
+        item.semesters && item.semesters.length > 0
+          ? item.semesters
+          : item.semester
+            ? [item.semester]
+            : [];
+      if (/^\d+$/.test(semFilter)) {
+        return itemSems.includes(Number(semFilter));
+      }
+      // semFilter === 'CURRENT'
+      const allocatedToOpen = (item.allocations || []).some((a) =>
+        openNotificationIds.has(a.notificationId),
+      );
+      if (allocatedToOpen) return true;
+      if (item.timingClassification === 'Historical') return false;
+      if (currentSemesters.size === 0) return true;
+      if (itemSems.length === 0) return true;
+      return itemSems.some((s) => currentSemesters.has(s));
+    },
+    [currentSemesters, openNotificationIds, semFilter],
+  );
+
+  const matchesLedgerFilters = useCallback(
+    (item: ExamFeeRecord) => matchesNonSemesterFilters(item) && matchesSemesterFilter(item),
+    [matchesNonSemesterFilters, matchesSemesterFilter],
+  );
+
+  const nonSemesterFilteredCount = useMemo(
+    () => activeLedgerItems.filter(matchesNonSemesterFilters).length,
+    [activeLedgerItems, matchesNonSemesterFilters],
+  );
+
   const filtered = useMemo(
     () => activeLedgerItems.filter(matchesLedgerFilters),
     [activeLedgerItems, matchesLedgerFilters],
   );
+
+  const hiddenByCurrentCount =
+    semFilter === 'CURRENT' ? Math.max(0, nonSemesterFilteredCount - filtered.length) : 0;
 
   const sortLedgerList = useCallback(
     (source: ExamFeeRecord[]) => {
@@ -395,6 +475,11 @@ export const ExamFeesView: React.FC<{ embedded?: boolean }> = () => {
         switch (sortField) {
           case 'amount':
             return (Number(a.amount || 0) - Number(b.amount || 0)) * dir;
+          case 'semester': {
+            const sa = a.semester ?? a.semesters?.[0] ?? 0;
+            const sb = b.semester ?? b.semesters?.[0] ?? 0;
+            return (sa - sb) * dir;
+          }
           case 'receiptDate':
             return (
               String(a.receiptDate || '').localeCompare(String(b.receiptDate || '')) * dir ||
@@ -474,6 +559,7 @@ export const ExamFeesView: React.FC<{ embedded?: boolean }> = () => {
       course !== 'All courses' ||
       batch !== 'All batches' ||
       academicYear !== 'All years' ||
+      semFilter !== 'CURRENT' ||
       feeType !== 'All' ||
       feeHead !== 'All' ||
       matchFilter !== 'All' ||
@@ -738,6 +824,7 @@ export const ExamFeesView: React.FC<{ embedded?: boolean }> = () => {
     { field: 'course', label: 'Course' },
     { field: 'batch', label: 'Batch' },
     { field: 'academicYear', label: 'Academic Year' },
+    { field: 'semester', label: 'Semester' },
     { field: 'feeHead', label: 'Fee Head' },
     { field: 'feeType', label: 'Type' },
     { field: 'amount', label: 'Amount', align: 'right' },
@@ -970,7 +1057,7 @@ export const ExamFeesView: React.FC<{ embedded?: boolean }> = () => {
         aria-label="Exam fee filters"
         className="bg-light-surface-container-lowest border border-light-outline-variant rounded p-gutter-md flex flex-col gap-gutter-sm"
       >
-        <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-gutter-sm items-end">
+        <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-6 gap-gutter-sm items-end">
           <label className="sm:col-span-2 lg:col-span-1 flex flex-col gap-gutter-xs">
             <span className="font-label text-label-md text-light-on-surface-variant">Search</span>
             <div className="relative flex items-center">
@@ -992,6 +1079,37 @@ export const ExamFeesView: React.FC<{ embedded?: boolean }> = () => {
                 className="w-full pl-9 pr-3 py-2 rounded-sm bg-light-surface-container-lowest border border-light-outline-variant text-light-on-surface font-body text-body-md focus:border-light-primary focus:ring-1 focus:ring-light-primary"
               />
             </div>
+          </label>
+
+          <label className="flex flex-col gap-gutter-xs">
+            <span className="font-label text-label-md text-light-on-surface-variant">Semester</span>
+            <select
+              value={semFilter}
+              onChange={(e) => {
+                const v = e.target.value;
+                updateLedgerQuery({
+                  sem: v === 'CURRENT' ? undefined : v,
+                  page: undefined,
+                });
+              }}
+              aria-label="Filter by semester"
+              className="w-full px-3 py-2 rounded-sm bg-light-surface-container-lowest border border-light-outline-variant text-light-on-surface font-body text-body-md"
+            >
+              <option value="CURRENT">
+                {currentSemesters.size > 0
+                  ? `Current Semester(s) (${Array.from(currentSemesters)
+                      .sort((a, b) => a - b)
+                      .map((s) => `Sem ${s}`)
+                      .join(', ')})`
+                  : 'Current Semester'}
+              </option>
+              {semesterOptions.map((s) => (
+                <option key={s} value={String(s)}>
+                  Semester {s}
+                </option>
+              ))}
+              <option value="ALL">All Semesters</option>
+            </select>
           </label>
 
           <label className="flex flex-col gap-gutter-xs">
@@ -1238,6 +1356,29 @@ export const ExamFeesView: React.FC<{ embedded?: boolean }> = () => {
         </div>
       </section>
 
+      {semFilter === 'CURRENT' && hiddenByCurrentCount > 0 && (
+        <div className="px-4 py-2 rounded-sm bg-light-surface-container-low border border-light-outline-variant flex flex-wrap items-center justify-between gap-2">
+          <span className="font-body text-body-sm text-light-on-surface-variant tabular-nums">
+            Showing current cycle receipts
+            {currentSemesters.size > 0
+              ? ` (${Array.from(currentSemesters)
+                  .sort((a, b) => a - b)
+                  .map((s) => `Sem ${s}`)
+                  .join(', ')})`
+              : ''}
+            . <strong>{hiddenByCurrentCount}</strong> past-semester or historical receipt
+            {hiddenByCurrentCount === 1 ? '' : 's'} not shown.
+          </span>
+          <button
+            type="button"
+            onClick={() => updateLedgerQuery({ sem: 'ALL', page: undefined })}
+            className="px-2.5 py-1 rounded-sm border border-light-outline-variant bg-white text-light-primary hover:bg-light-surface-container font-label text-label-sm cursor-pointer"
+          >
+            Show All Semesters
+          </button>
+        </div>
+      )}
+
       {/* Unmatched Notice Strip */}
       {summary.unmatchedCount > 0 && (
         <div className="px-4 py-2.5 rounded-sm bg-warning-container border border-warning/40 text-on-warning-container flex flex-wrap items-center justify-between gap-gutter-sm">
@@ -1347,13 +1488,13 @@ export const ExamFeesView: React.FC<{ embedded?: boolean }> = () => {
               {isLoadingRecords && activeLedgerItems.length === 0 ? (
                 <TableSkeletonRows
                   rows={6}
-                  cols={canManageFees ? 17 : 16}
+                  cols={canManageFees ? 18 : 17}
                   label="Loading exam fee records..."
                 />
               ) : pageSlice.length === 0 ? (
                 <tr>
                   <td
-                    colSpan={canManageFees ? 17 : 16}
+                    colSpan={canManageFees ? 18 : 17}
                     className="px-4 py-10 text-center font-body text-body-md text-light-on-surface-variant"
                   >
                     {activeLedgerItems.length === 0
@@ -1451,6 +1592,13 @@ export const ExamFeesView: React.FC<{ embedded?: boolean }> = () => {
                       <td className="px-3 py-2.5 font-mono text-mono-md text-light-on-surface tabular-nums whitespace-nowrap">
                         {item.academicYear || '—'}
                       </td>
+                      <td className="px-3 py-2.5 font-mono text-mono-md text-light-primary tabular-nums whitespace-nowrap">
+                        {item.semesters && item.semesters.length > 0
+                          ? item.semesters.map((s) => `Sem ${s}`).join(', ')
+                          : item.semester
+                            ? `Sem ${item.semester}`
+                            : '—'}
+                      </td>
                       <td className="px-3 py-2.5 font-body text-body-md text-light-on-surface whitespace-nowrap">
                         {item.feeHead}
                       </td>
@@ -1547,7 +1695,7 @@ export const ExamFeesView: React.FC<{ embedded?: boolean }> = () => {
                                 className="text-[12px] leading-snug"
                               >
                                 <span className="font-medium text-light-primary">
-                                  {alloc.notificationTitle}
+                                  {stripBbaFromText(alloc.notificationTitle)}
                                 </span>{' '}
                                 · {alloc.kind} Sem {alloc.semester} ·{' '}
                                 <span className="font-mono tabular-nums">

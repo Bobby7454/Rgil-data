@@ -284,15 +284,45 @@ test('Candidates endpoint caches unchanged state, serves known_version fast-path
             }),
           });
 
-          // 5. Polling with old known_version returns FULL refreshed payload (not unchanged)
+          // 5. Polling with old known_version + since_seq returns delta payload for changed student only
+          const candsDelta = await j(
+            '/api/exam-notifications/' + notifId + '/candidates?known_version=' + encodeURIComponent(cands1.body.cacheVersion) + '&since_seq=' + encodeURIComponent(String(cands1.body.deltaSeq || 0)),
+          );
+
+          // 6. Polling with old known_version without since_seq returns FULL refreshed payload (not unchanged)
           const candsAfterLive = await j(
             '/api/exam-notifications/' + notifId + '/candidates?known_version=' + encodeURIComponent(cands1.body.cacheVersion),
           );
 
-          // 6. Polling with new cacheVersion hits unchanged: true again
+          // 7. Polling with new cacheVersion + new deltaSeq hits unchanged: true again
           const candsUnchanged2 = await j(
-            '/api/exam-notifications/' + notifId + '/candidates?known_version=' + encodeURIComponent(candsAfterLive.body.cacheVersion),
+            '/api/exam-notifications/' + notifId + '/candidates?known_version=' + encodeURIComponent(candsAfterLive.body.cacheVersion) + '&since_seq=' + encodeURIComponent(String(candsAfterLive.body.deltaSeq || 0)),
           );
+
+          // 8. Exam fee records include semester resolution (allocated live receipt + unallocated historical receipt)
+          const { db } = await import('./server/db.ts');
+          const { listExamFeeRecords } = await import('./server/examFees.ts');
+          const { cleanupBbaFromNotifications } = await import('./server/examNotifications.ts');
+          const pastIso = '2025-11-10';
+          const nowIso = new Date().toISOString();
+          db.prepare(
+            "INSERT INTO exam_fees (" +
+              "id, receipt_id, receipt_no, receipt_date, academic_year, " +
+              "fee_head, fee_type, amount, payment_mode, payment_ref, " +
+              "counter, roll_no, student_name, father_name, course, batch, " +
+              "fee_student_id, matched_student_id, matched, source, " +
+              "capture, received_at, timing_classification, classification, " +
+              "classification_reason, historical_override, synced_at, created_at, updated_at" +
+            ") VALUES ('ef_hist_1', '9000', 'OTH-9000', ?, '2025-26', 'UG Exam Fee', 'Regular', 1000, 'Cash', '', 'C1', '249029700066', 'Student Six Six', 'Father Test', 'LL.B. (3-Year)', '2024–27', '9001', 'stu_0066', 1, 'fee-counter', 'manual', ?, 'Historical', 'Historical', 'Historical date', 1, ?, ?, ?)",
+          ).run(pastIso, nowIso, nowIso, nowIso, nowIso);
+          const feeList = listExamFeeRecords({ includeDeleted: false });
+
+          // 9. cleanupBbaFromNotifications strips BBA from existing notification rows
+          db.prepare(
+            "UPDATE exam_notifications SET title = 'AKNU 3 Years of L.L.B/ 5 Years of B.A.L.L.B and BBA/LLB III & V Semester' WHERE id = ?",
+          ).run(notifId);
+          const cleanedBbaCount = cleanupBbaFromNotifications();
+          const cleanedNotif = getExamNotificationById(notifId);
 
           console.log(JSON.stringify({
             cands1,
@@ -302,8 +332,12 @@ test('Candidates endpoint caches unchanged state, serves known_version fast-path
             optAllowPrivate: optRes.headers.get('access-control-allow-private-network'),
             optAllowOrigin: optRes.headers.get('access-control-allow-origin'),
             pushLive,
+            candsDelta,
             candsAfterLive,
             candsUnchanged2,
+            feeListItems: feeList.items,
+            cleanedBbaCount,
+            cleanedNotifTitle: cleanedNotif?.title || '',
           }));
         } finally {
           srv.close();
@@ -324,6 +358,7 @@ test('Candidates endpoint caches unchanged state, serves known_version fast-path
 
     assert.equal(data.cands1.status, 200);
     assert.ok(data.cands1.body.cacheVersion);
+    assert.equal(typeof data.cands1.body.deltaSeq, 'number');
     assert.equal(data.cands1.body.regular[0].registrationStatus, 'Eligible');
     assert.equal(data.cands1.body.regular[0].feePaid, 0);
 
@@ -343,6 +378,14 @@ test('Candidates endpoint caches unchanged state, serves known_version fast-path
     assert.equal(data.pushLive.body.capture, 'live');
     assert.equal(data.pushLive.body.reconciledNotifications, 1);
 
+    // Delta response check
+    assert.equal(data.candsDelta.status, 200);
+    assert.equal(data.candsDelta.body.mode, 'delta');
+    assert.deepEqual(data.candsDelta.body.changedStudentIds, ['stu_0066']);
+    assert.equal(data.candsDelta.body.changedRegular[0].studentId, 'stu_0066');
+    assert.equal(data.candsDelta.body.changedRegular[0].registrationStatus, 'Paid');
+    assert.equal(data.candsDelta.body.changedRegular[0].feePaid, 1000);
+
     assert.equal(data.candsAfterLive.status, 200);
     assert.equal(data.candsAfterLive.body.unchanged, undefined);
     assert.notEqual(data.candsAfterLive.body.cacheVersion, data.cands1.body.cacheVersion);
@@ -353,7 +396,56 @@ test('Candidates endpoint caches unchanged state, serves known_version fast-path
     assert.equal(data.candsUnchanged2.status, 200);
     assert.equal(data.candsUnchanged2.body.unchanged, true);
     assert.equal(data.candsUnchanged2.body.version, data.candsAfterLive.body.cacheVersion);
+
+    // Semester metadata enrichment on fee records
+    const liveFee = data.feeListItems.find((f: { receiptId: string }) => f.receiptId === '9101');
+    const histFee = data.feeListItems.find((f: { receiptId: string }) => f.receiptId === '9000');
+    assert.ok(liveFee);
+    assert.equal(liveFee.semester, 5);
+    assert.deepEqual(liveFee.semesters, [5]);
+    assert.equal(liveFee.semesterSource, 'allocation');
+    assert.ok(histFee);
+    assert.equal(histFee.semester, 3);
+    assert.deepEqual(histFee.semesters, [3]);
+    assert.equal(histFee.semesterSource, 'inferred');
+
+    // BBA cleanup on existing notifications
+    assert.equal(data.cleanedBbaCount, 1);
+    assert.ok(!/bba/i.test(data.cleanedNotifTitle));
+    assert.ok(data.cleanedNotifTitle.includes('B.A.L.L.B'));
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
+});
+
+test('Acknowledgement formatting helpers format Indian words, dynamic non-Combined titles, and strip BBA', async () => {
+  const {
+    amountToIndianWords,
+    getAcknowledgementReceiptTitle,
+    stripBbaFromText,
+  } = await import('../src/utils/acknowledgementFormat.ts');
+
+  assert.equal(amountToIndianWords(1000), 'Rupees One Thousand Only');
+  assert.equal(amountToIndianWords(1500.5), 'Rupees One Thousand Five Hundred and Fifty Paise Only');
+  assert.equal(amountToIndianWords(0), 'Rupees Zero Only');
+
+  assert.equal(
+    getAcknowledgementReceiptTitle([{ semester: 3 }], []),
+    'Semester 3 Examination Fee Receipt',
+  );
+  assert.ok(
+    !getAcknowledgementReceiptTitle([{ semester: 3 }], []).includes('Combined'),
+    'Single semester receipt must not say Combined',
+  );
+  assert.equal(
+    getAcknowledgementReceiptTitle([{ semester: 5 }], [{ semester: 3 }]),
+    'Regular & Supplementary Examination Fee Receipt',
+  );
+
+  const cleaned = stripBbaFromText(
+    'AKNU UG Professional Courses — 3 Years of L.L.B/ 5 Years of B.A.L.L.B and BBA/LLB III & V Semester End Examinations',
+  );
+  assert.ok(!/bba/i.test(cleaned));
+  assert.ok(cleaned.includes('B.A.L.L.B'));
+  assert.ok(cleaned.includes('III & V Semester'));
 });

@@ -486,6 +486,9 @@ export interface ExamFeeRecord {
   unallocatedAmount?: number;
   isOverpaid?: boolean;
   allocations?: ExamFeeAllocationSummary[];
+  semester?: number | null;
+  semesters?: number[];
+  semesterSource?: 'allocation' | 'schedule' | 'inferred' | 'unknown';
   deletedAt?: string | null;
   deletedBy?: string;
   deleteReason?: string;
@@ -1350,6 +1353,7 @@ export interface ExamNotificationCandidatesResponse {
   missingApplyFromWarning?: boolean;
   latestReconcileBatch?: ReconcileBatchSummary | null;
   cacheVersion?: string;
+  deltaSeq?: number;
   summary: {
     regularCount: number;
     arrearsCount: number;

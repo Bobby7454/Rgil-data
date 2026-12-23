@@ -26,16 +26,18 @@ import {
 } from '../utils/examLogic';
 import { ExamAcknowledgementModal } from './ExamAcknowledgementModal';
 import { ExamCandidateDrawer } from './ExamCandidateDrawer';
+import { stripBbaFromText } from '../utils/acknowledgementFormat';
 
 interface ExamCandidatesPanelProps {
   selectedNotificationId: string;
   onSelectNotification: (id: string) => void;
   onNavigateToNotifications: () => void;
+  isActive?: boolean;
 }
 
 const PAGE_SIZE = 25;
 const VALID_KIND_TABS = ['reg', 'supp'] as const;
-const VALID_PROGRAMMES = ['ALL', 'BALLB', 'BBALLB', 'LLB'] as const;
+const VALID_PROGRAMMES = ['ALL', 'BALLB', 'LLB'] as const;
 const VALID_STATUS_FILTERS = ['ALL', 'PAID', 'NOT_PAID', 'ACKNOWLEDGED'] as const;
 const VALID_ATTENTION_FILTERS = [
   'ALL',
@@ -94,13 +96,11 @@ function loadSavedOpenKeys(notifId: string): Set<string> {
 
 function programmeSortRank(prog: NotificationProgrammeKey | string): number {
   if (prog === 'BALLB' || prog === 'B.A. LL.B. (5-Year)') return 1;
-  if (prog === 'BBALLB' || prog === 'B.B.A. LL.B. (5-Year)') return 2;
-  return 3;
+  return 2;
 }
 
 function programmeDisplayLabel(progKey: NotificationProgrammeKey): string {
   if (progKey === 'BALLB') return 'B.A. LL.B. (5-Year)';
-  if (progKey === 'BBALLB') return 'B.B.A. LL.B. (5-Year)';
   return 'LL.B. (3-Year)';
 }
 
@@ -123,6 +123,7 @@ export const ExamCandidatesPanel: React.FC<ExamCandidatesPanelProps> = ({
   selectedNotificationId,
   onSelectNotification,
   onNavigateToNotifications,
+  isActive = true,
 }) => {
   const {
     examNotifications,
@@ -222,6 +223,8 @@ export const ExamCandidatesPanel: React.FC<ExamCandidatesPanelProps> = ({
   );
   const [savingSelStuId, setSavingSelStuId] = useState<string | null>(null);
   const lastRevalidateAtRef = useRef<number>(0);
+  const savedScrollYRef = useRef<number>(0);
+  const wasActiveRef = useRef<boolean>(isActive);
 
   const updateCandidateQuery = useCallback(
     (
@@ -387,28 +390,48 @@ export const ExamCandidatesPanel: React.FC<ExamCandidatesPanelProps> = ({
     void loadCandidates();
   }, [activeNotifId, getCachedNotificationCandidates, loadCandidates]);
 
+  useEffect(() => {
+    const wasActive = wasActiveRef.current;
+    wasActiveRef.current = isActive;
+    if (typeof window === 'undefined') return;
+    if (wasActive && !isActive) {
+      savedScrollYRef.current = window.scrollY;
+    } else if (!wasActive && isActive) {
+      const targetY = savedScrollYRef.current;
+      if (targetY > 0 && !historyState?.scrollY) {
+        window.requestAnimationFrame(() => {
+          window.scrollTo({ top: targetY, behavior: 'auto' });
+        });
+      }
+      if (activeNotifId) {
+        lastRevalidateAtRef.current = Date.now();
+        void loadCandidates({ silent: true });
+      }
+    }
+  }, [activeNotifId, historyState?.scrollY, isActive, loadCandidates]);
+
   // Keep candidate fee status synced with live fee-counter pushes without reloading on every tab open
   useEffect(() => {
-    if (!activeNotifId) return;
-    const silentCheck = () => {
+    if (!activeNotifId || !isActive) return;
+    const silentCheck = (minIntervalMs: number) => {
       if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return;
       const now = Date.now();
-      if (now - lastRevalidateAtRef.current < 4000) return;
+      if (now - lastRevalidateAtRef.current < minIntervalMs) return;
       void loadCandidates({ silent: true });
     };
-    const onFocus = () => silentCheck();
+    const onFocus = () => silentCheck(800);
     const onVisibility = () => {
-      if (document.visibilityState === 'visible') silentCheck();
+      if (document.visibilityState === 'visible') silentCheck(800);
     };
     window.addEventListener('focus', onFocus);
     document.addEventListener('visibilitychange', onVisibility);
-    const timer = window.setInterval(silentCheck, 15000);
+    const timer = window.setInterval(() => silentCheck(2800), 3000);
     return () => {
       window.removeEventListener('focus', onFocus);
       document.removeEventListener('visibilitychange', onVisibility);
       window.clearInterval(timer);
     };
-  }, [activeNotifId, examFeesLastSynced, loadCandidates]);
+  }, [activeNotifId, examFeesLastSynced, isActive, loadCandidates]);
 
   useEffect(() => {
     let cancelled = false;
@@ -479,14 +502,14 @@ export const ExamCandidatesPanel: React.FC<ExamCandidatesPanelProps> = ({
 
   useRouteRestoration({
     routeKey: 'exams/candidates',
-    ready: !loading && payload !== null,
+    ready: isActive && !loading && payload !== null,
     historyState,
     navigationNonce,
     onConsumeHighlight: consumeRowHighlight,
   });
 
   useEffect(() => {
-    if (!activeAckModal && !activeCandId && !cleanupReportOpen) return;
+    if (!isActive || (!activeAckModal && !activeCandId && !cleanupReportOpen)) return;
     if (
       overrideModal ||
       addArrearModal ||
@@ -519,6 +542,7 @@ export const ExamCandidatesPanel: React.FC<ExamCandidatesPanelProps> = ({
     closeCleanupReport,
     exceptionModal,
     goBack,
+    isActive,
     overrideModal,
     partialAckModal,
     reconcilePreview,
@@ -531,11 +555,6 @@ export const ExamCandidatesPanel: React.FC<ExamCandidatesPanelProps> = ({
     if (!payload) return [];
     return kindTab === 'Regular' ? payload.regular : payload.arrears;
   }, [kindTab, payload]);
-
-  const hasBballbCandidates = useMemo(
-    () => activeList.some((c) => c.notificationProgrammeKey === 'BBALLB'),
-    [activeList],
-  );
 
   const batchOptions = useMemo(() => {
     const set = new Set<string>();
@@ -1272,7 +1291,7 @@ export const ExamCandidatesPanel: React.FC<ExamCandidatesPanelProps> = ({
             >
               {examNotifications.map((n) => (
                 <option key={n.id} value={n.id}>
-                  [{n.status.toUpperCase()}] {n.title}
+                  [{n.status.toUpperCase()}] {stripBbaFromText(n.title)}
                   {n.sessionLabel ? ` (${n.sessionLabel})` : ''}
                 </option>
               ))}
@@ -1428,7 +1447,6 @@ export const ExamCandidatesPanel: React.FC<ExamCandidatesPanelProps> = ({
             >
               <option value="ALL">All Programmes</option>
               <option value="BALLB">B.A. LL.B. (5-Year)</option>
-              {hasBballbCandidates && <option value="BBALLB">B.B.A. LL.B. (5-Year)</option>}
               <option value="LLB">LL.B. (3-Year)</option>
             </select>
 
@@ -3417,7 +3435,8 @@ export const ExamCandidatesPanel: React.FC<ExamCandidatesPanelProps> = ({
         canAddOrEdit={canAddOrEdit}
         issuingAck={Boolean(activeCandId && issuingAckStuId === activeCandId)}
         suppressKeyboard={Boolean(
-          activeAckModal ||
+          !isActive ||
+            activeAckModal ||
             overrideModal ||
             addArrearModal ||
             removeArrearModal ||

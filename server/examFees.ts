@@ -2,9 +2,9 @@ import crypto from 'node:crypto';
 import type { Express, NextFunction, Request, Response } from 'express';
 import { db, runInTransaction, writeAuditLog } from './db.ts';
 import {
-  invalidateNotificationCandidatesCache,
+  recordNotificationPaymentDelta,
+  recordNotificationPaymentDeltaAll,
   recalculateNotificationRegistrationsFromAllocations,
-  reconcileAllOpenNotificationsForExamFees,
   reconcileOpenNotificationsForFeePush,
   refreshExamFeeClassifications,
 } from './examNotifications.ts';
@@ -170,10 +170,152 @@ function loadActiveAllocationsByFeeId(): Map<string, ExamFeeAllocationSummary[]>
   return map;
 }
 
+interface ScheduleWindowRow {
+  courseKey: string;
+  batch: string;
+  semester: number;
+  firstExamDate: string;
+  lastExamDate: string;
+  academicYear: string;
+}
+
+function addDaysToIsoDate(iso: string, deltaDays: number): string {
+  const m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(String(iso || '').trim());
+  if (!m) return '';
+  const dt = new Date(Date.UTC(Number(m[1]), Number(m[2]) - 1, Number(m[3])));
+  if (Number.isNaN(dt.getTime())) return '';
+  dt.setUTCDate(dt.getUTCDate() + deltaDays);
+  return dt.toISOString().slice(0, 10);
+}
+
+function loadScheduleWindows(): ScheduleWindowRow[] {
+  try {
+    const rows = db
+      .prepare(
+        `SELECT course, batch, semester, first_exam_date, last_exam_date, academic_year
+         FROM exam_schedules`,
+      )
+      .all() as unknown as Array<{
+      course: string;
+      batch: string;
+      semester: number;
+      first_exam_date: string;
+      last_exam_date: string;
+      academic_year: string;
+    }>;
+    return rows
+      .map((r) => {
+        const cNorm = normProgramme(String(r.course || ''));
+        return {
+          courseKey: courseKeyOf(cNorm),
+          batch: normalizeBatchLabel(String(r.batch || ''), cNorm),
+          semester: Number(r.semester) || 0,
+          firstExamDate: String(r.first_exam_date || '').trim(),
+          lastExamDate: String(r.last_exam_date || '').trim(),
+          academicYear: normalizeAcademicYear(String(r.academic_year || '')),
+        };
+      })
+      .filter((s) => s.semester > 0);
+  } catch {
+    return [];
+  }
+}
+
+function resolveFeeSemesters(params: {
+  row: DbExamFeeRow;
+  normCourse: string;
+  normBatch: string;
+  academicYear: string;
+  allocations: ExamFeeAllocationSummary[];
+  schedules: ScheduleWindowRow[];
+}): {
+  semester: number | null;
+  semesters: number[];
+  semesterSource: 'allocation' | 'schedule' | 'inferred' | 'unknown';
+} {
+  const { row, normCourse, normBatch, academicYear, allocations, schedules } = params;
+
+  // 1. Direct allocation(s) on this receipt take highest priority
+  const allocSems = Array.from(
+    new Set(allocations.map((a) => Number(a.semester) || 0).filter((s) => s > 0)),
+  ).sort((a, b) => a - b);
+  if (allocSems.length > 0) {
+    return {
+      semester: allocSems[0],
+      semesters: allocSems,
+      semesterSource: 'allocation',
+    };
+  }
+
+  // 2. Match exam timetable schedule windows for the same programme & batch
+  const cKey = courseKeyOf(normCourse, row.roll_no);
+  const receiptDate = String(row.receipt_date || '').trim();
+  if (cKey && normBatch) {
+    const matchedScheduleSems = new Set<number>();
+    for (const s of schedules) {
+      if (s.courseKey !== cKey || !s.batch || s.batch !== normBatch) continue;
+      if (receiptDate && s.firstExamDate && s.lastExamDate) {
+        const winStart = addDaysToIsoDate(s.firstExamDate, -90);
+        const winEnd = addDaysToIsoDate(s.lastExamDate, 15);
+        if (winStart && winEnd && receiptDate >= winStart && receiptDate <= winEnd) {
+          matchedScheduleSems.add(s.semester);
+        }
+      } else if (academicYear && s.academicYear && s.academicYear === academicYear) {
+        matchedScheduleSems.add(s.semester);
+      }
+    }
+    if (matchedScheduleSems.size > 0) {
+      const sems = Array.from(matchedScheduleSems).sort((a, b) => a - b);
+      return {
+        semester: sems[0],
+        semesters: sems,
+        semesterSource: 'schedule',
+      };
+    }
+  }
+
+  // 3. Infer semester from admission year of batch & receipt date / academic year
+  const batchYearMatch = /^(\d{4})/.exec(normBatch);
+  if (batchYearMatch) {
+    const startYear = Number(batchYearMatch[1]);
+    const maxSem = cKey === 'BALLB' ? 10 : 6;
+    const dateMatch = /^(\d{4})-(\d{2})/.exec(receiptDate);
+    if (dateMatch) {
+      const y = Number(dateMatch[1]);
+      const m = Number(dateMatch[2]);
+      const rawSem = m >= 7 ? (y - startYear) * 2 + 1 : (y - startYear) * 2;
+      const clamped = Math.max(1, Math.min(maxSem, rawSem));
+      return {
+        semester: clamped,
+        semesters: [clamped],
+        semesterSource: 'inferred',
+      };
+    }
+    const ayMatch = /^(\d{4})/.exec(academicYear);
+    if (ayMatch) {
+      const ayStart = Number(ayMatch[1]);
+      const rawSem = (ayStart - startYear) * 2 + 1;
+      const clamped = Math.max(1, Math.min(maxSem, rawSem));
+      return {
+        semester: clamped,
+        semesters: [clamped],
+        semesterSource: 'inferred',
+      };
+    }
+  }
+
+  return {
+    semester: null,
+    semesters: [],
+    semesterSource: 'unknown',
+  };
+}
+
 function mapDbExamFeeRow(
   row: DbExamFeeRow,
   studentMap: Map<string, { id: string; regNo: string; course: string; batch: string }>,
   allocMap: Map<string, ExamFeeAllocationSummary[]>,
+  schedules: ScheduleWindowRow[],
 ): ExamFeeRecord {
   const stuMatch = studentMap.get(cleanFeeRollNo(row.roll_no));
   const isMatched = Boolean(stuMatch);
@@ -195,13 +337,22 @@ function mapDbExamFeeRow(
   const isOverpaid = !row.deleted_at && allocatedAmount > 0.009 && unallocatedAmount > 0.009;
   const capture: ExamFeeCaptureMode =
     String(row.capture || '').toLowerCase() === 'resync' ? 'resync' : 'live';
+  const academicYear = normalizeAcademicYear(row.academic_year, row.receipt_date);
+  const semMeta = resolveFeeSemesters({
+    row,
+    normCourse,
+    normBatch,
+    academicYear,
+    allocations,
+    schedules,
+  });
 
   return {
     id: row.id,
     receiptId: row.receipt_id,
     receiptNo: row.receipt_no,
     receiptDate: row.receipt_date,
-    academicYear: normalizeAcademicYear(row.academic_year, row.receipt_date),
+    academicYear,
     feeHead: row.fee_head,
     feeType: row.fee_type,
     amount,
@@ -228,6 +379,9 @@ function mapDbExamFeeRow(
     unallocatedAmount,
     isOverpaid,
     allocations,
+    semester: semMeta.semester,
+    semesters: semMeta.semesters,
+    semesterSource: semMeta.semesterSource,
     deletedAt: row.deleted_at ? String(row.deleted_at) : null,
     deletedBy: row.deleted_by || '',
     deleteReason: row.delete_reason || '',
@@ -257,7 +411,8 @@ export function listExamFeeRecords(opts?: {
 
   const studentMap = loadActiveStudentMatchMap();
   const allocMap = loadActiveAllocationsByFeeId();
-  const items = rows.map((row) => mapDbExamFeeRow(row, studentMap, allocMap));
+  const schedules = loadScheduleWindows();
+  const items = rows.map((row) => mapDbExamFeeRow(row, studentMap, allocMap, schedules));
   let lastSynced: string | null = null;
   for (const item of items) {
     const candidate = item.syncedAt || item.updatedAt;
@@ -823,11 +978,25 @@ export function softDeleteExamFees(params: {
   });
 
   try {
-    refreshExamFeeClassifications();
+    refreshExamFeeClassifications(targetFeeRows.map((f) => f.id));
   } catch {
     // Non-fatal
   }
-  invalidateNotificationCandidatesCache();
+  const affectedByNotif = new Map<string, Set<string>>();
+  for (const pair of affectedPairs) {
+    const set = affectedByNotif.get(pair.notificationId) || new Set<string>();
+    set.add(pair.studentId);
+    affectedByNotif.set(pair.notificationId, set);
+  }
+  for (const [nid, sSet] of affectedByNotif.entries()) {
+    recordNotificationPaymentDelta(nid, Array.from(sSet));
+  }
+  const deletedStudentIds = targetFeeRows
+    .map((f) => f.matched_student_id)
+    .filter(Boolean);
+  if (deletedStudentIds.length > 0) {
+    recordNotificationPaymentDeltaAll(deletedStudentIds);
+  }
 
   const affectedStudents: ExamFeeDeletePreviewStudent[] = affectedPairs.map((pair) => {
     const prev = beforeStudentState.get(`${pair.notificationId}|${pair.studentId}`);
@@ -929,14 +1098,23 @@ export function restoreExamFee(params: {
   });
 
   try {
-    const openCnt = reconcileAllOpenNotificationsForExamFees(params.actor.username);
+    const stuMatch = loadActiveStudentMatchMap().get(cleanFeeRollNo(row.roll_no));
+    const matchedStudentIds = stuMatch
+      ? [stuMatch.id]
+      : row.matched_student_id
+        ? [row.matched_student_id]
+        : [];
+    const openCnt = reconcileOpenNotificationsForFeePush({
+      feeIds: [cleanId],
+      matchedStudentIds,
+      actorUsername: params.actor.username,
+    });
     if (openCnt === 0) {
-      refreshExamFeeClassifications();
+      refreshExamFeeClassifications([cleanId]);
     }
   } catch {
     // Non-fatal
   }
-  invalidateNotificationCandidatesCache();
 
   return {
     restoredId: cleanId,
@@ -1260,7 +1438,6 @@ export function registerExamFeeRoutes({
         } catch {
           // Non-fatal: receipts are saved and can be reconciled manually
         }
-        invalidateNotificationCandidatesCache();
       }
 
       res.json({

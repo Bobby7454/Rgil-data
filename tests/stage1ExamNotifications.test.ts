@@ -158,7 +158,8 @@ test('Real AKNU PDF parser extracts programmes, semesters, dual fees, last chanc
     parsed.fields.reference.value,
     'No.ANUR./UG Prof. Courses/Notification/III & V Semester/2026',
   );
-  assert.deepEqual(parsed.fields.programmes.value, ['BALLB', 'BBALLB', 'LLB']);
+  assert.deepEqual(parsed.fields.programmes.value, ['BALLB', 'LLB']);
+  assert.ok(!/bba/i.test(parsed.fields.title.value), 'Notification title must strip BBA');
   assert.deepEqual(parsed.fields.semesters.value, [3, 5]);
   assert.ok(parsed.fields.sessionLabel.value.toLowerCase().includes('dec'));
 
@@ -178,7 +179,7 @@ test('Real AKNU PDF parser extracts programmes, semesters, dual fees, last chanc
   const rules = parsed.fields.lastChanceRules.value;
   assert.ok(rules.some((r) => r.year === 2022 && r.programme === 'LLB'));
   assert.ok(rules.some((r) => r.year === 2020 && r.programme === 'BALLB'));
-  assert.ok(rules.some((r) => r.year === 2020 && r.programme === 'BBALLB'));
+  assert.ok(!rules.some((r) => r.programme === 'BBALLB'));
 
   // CRITICAL: dateHints are populated strictly as hints; never returned as pre-filled saved form fields
   assert.equal(parsed.dateHints.notificationDateHint, '13.10.2026');

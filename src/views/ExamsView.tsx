@@ -7,6 +7,12 @@ import { useRecords } from '../context/RecordsContext';
 import { useRouteRestoration } from '../hooks/useRouteRestoration';
 import { parseEnumParam } from '../utils/navigationState';
 import {
+  formatAckDateTime,
+  loadPrintedAckIds,
+  stripBbaFromText,
+  subscribePrintedAcks,
+} from '../utils/acknowledgementFormat';
+import {
   defaultBatchForCourse,
   generateBatchOptionsForCourse,
   isBatchValidForCourse,
@@ -205,9 +211,35 @@ export const ExamsView: React.FC<{ initialSection?: ExamHubSection }> = ({
     }
   };
 
+  // Keep Candidates tab mounted once visited + remember its active filters across tab switches
+  const [candidatesMounted, setCandidatesMounted] = useState(
+    () => hubSection === 'candidates',
+  );
+  const lastCandidatesQueryRef = useRef<Record<string, string>>({});
+  useEffect(() => {
+    if (hubSection === 'candidates') {
+      setCandidatesMounted(true);
+      const saved: Record<string, string> = {};
+      for (const key of ['notif', 'tab', 'prog', 'batch', 'status', 'show', 'q', 'sp']) {
+        const val = qObj[key];
+        if (val) saved[key] = val;
+      }
+      lastCandidatesQueryRef.current = saved;
+    }
+  }, [hubSection, qObj]);
+
   // Acknowledgements sub-tab state (URL-synced)
   const [ackPayload, setAckPayload] = useState<ExamNotificationCandidatesResponse | null>(null);
   const [loadingAcks, setLoadingAcks] = useState(false);
+  const [printedAckIds, setPrintedAckIds] = useState<Set<string>>(() => loadPrintedAckIds());
+  const lastAckSilentAtRef = useRef<number>(0);
+
+  useEffect(() => {
+    return subscribePrintedAcks(() => {
+      setPrintedAckIds(loadPrintedAckIds());
+    });
+  }, []);
+
   const ackStatusFilter =
     hubSection === 'acknowledgements'
       ? parseEnumParam(qObj.status, VALID_ACK_STATUSES, 'ALL')
@@ -258,28 +290,53 @@ export const ExamsView: React.FC<{ initialSection?: ExamHubSection }> = ({
     ],
   );
 
-  const loadAcknowledgementsForSelected = useCallback(async () => {
-    if (!selectedNotificationId) {
-      setAckPayload(null);
-      return;
-    }
-    setLoadingAcks(true);
-    try {
-      const resp = await fetchNotificationCandidates(selectedNotificationId, {
-        includeHidden: showHiddenAcks,
-      });
-      setAckPayload(resp);
-    } catch {
-      // toast handled in context
-    } finally {
-      setLoadingAcks(false);
-    }
-  }, [fetchNotificationCandidates, selectedNotificationId, showHiddenAcks]);
+  const loadAcknowledgementsForSelected = useCallback(
+    async (opts?: { silent?: boolean }) => {
+      if (!selectedNotificationId) {
+        setAckPayload(null);
+        return;
+      }
+      if (!opts?.silent) setLoadingAcks(true);
+      try {
+        lastAckSilentAtRef.current = Date.now();
+        const resp = await fetchNotificationCandidates(selectedNotificationId, {
+          includeHidden: showHiddenAcks,
+        });
+        setAckPayload((prev) => (prev === resp ? prev : resp));
+      } catch {
+        // toast handled in context
+      } finally {
+        if (!opts?.silent) setLoadingAcks(false);
+      }
+    },
+    [fetchNotificationCandidates, selectedNotificationId, showHiddenAcks],
+  );
 
   useEffect(() => {
     if (hubSection === 'acknowledgements' && selectedNotificationId) {
       void loadAcknowledgementsForSelected();
     }
+  }, [hubSection, loadAcknowledgementsForSelected, selectedNotificationId]);
+
+  useEffect(() => {
+    if (hubSection !== 'acknowledgements' || !selectedNotificationId) return;
+    const silentCheck = (minIntervalMs: number) => {
+      if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return;
+      if (Date.now() - lastAckSilentAtRef.current < minIntervalMs) return;
+      void loadAcknowledgementsForSelected({ silent: true });
+    };
+    const onFocus = () => silentCheck(1000);
+    const onVisibility = () => {
+      if (document.visibilityState === 'visible') silentCheck(1000);
+    };
+    window.addEventListener('focus', onFocus);
+    document.addEventListener('visibilitychange', onVisibility);
+    const timer = window.setInterval(() => silentCheck(4500), 5000);
+    return () => {
+      window.removeEventListener('focus', onFocus);
+      document.removeEventListener('visibilitychange', onVisibility);
+      window.clearInterval(timer);
+    };
   }, [hubSection, loadAcknowledgementsForSelected, selectedNotificationId]);
 
   useRouteRestoration({
@@ -301,17 +358,23 @@ export const ExamsView: React.FC<{ initialSection?: ExamHubSection }> = ({
   const filteredAcknowledgements = useMemo(() => {
     const list = ackPayload?.acknowledgements || [];
     const q = ackSearch.trim().toLowerCase();
-    return list.filter((a) => {
-      if (ackStatusFilter === 'Issued' && a.status !== 'Issued') return false;
-      if (ackStatusFilter === 'Voided' && a.status !== 'Voided') return false;
-      if (ackStatusFilter === 'Partial' && !a.isPartial) return false;
-      if (q) {
-        const stu = studentLookupById.get(a.studentId);
-        const hay = `${a.acknowledgementNo} ${a.rollNo} ${stu?.fullName || ''} ${a.transactionIds.join(' ')}`.toLowerCase();
-        if (!hay.includes(q)) return false;
-      }
-      return true;
-    });
+    return list
+      .filter((a) => {
+        if (ackStatusFilter === 'Issued' && a.status !== 'Issued') return false;
+        if (ackStatusFilter === 'Voided' && a.status !== 'Voided') return false;
+        if (ackStatusFilter === 'Partial' && !a.isPartial) return false;
+        if (q) {
+          const stu = studentLookupById.get(a.studentId);
+          const hay = `${a.acknowledgementNo} ${a.rollNo} ${stu?.fullName || ''} ${a.receiptNos.join(' ')} ${a.transactionIds.join(' ')}`.toLowerCase();
+          if (!hay.includes(q)) return false;
+        }
+        return true;
+      })
+      .sort((a, b) => {
+        const cmp = String(b.issuedAt || '').localeCompare(String(a.issuedAt || ''));
+        if (cmp !== 0) return cmp;
+        return String(b.acknowledgementNo || '').localeCompare(String(a.acknowledgementNo || ''));
+      });
   }, [ackPayload?.acknowledgements, ackSearch, ackStatusFilter, studentLookupById]);
 
   const readyToIssueCandidates = useMemo(() => {
@@ -1256,7 +1319,15 @@ export const ExamsView: React.FC<{ initialSection?: ExamHubSection }> = ({
               <button
                 key={tab.id}
                 type="button"
-                onClick={() => navigate('exams', { examSection: tab.id })}
+                onClick={() =>
+                  navigate('exams', {
+                    examSection: tab.id,
+                    query:
+                      tab.id === 'candidates' && Object.keys(lastCandidatesQueryRef.current).length > 0
+                        ? lastCandidatesQueryRef.current
+                        : undefined,
+                  })
+                }
                 className={`inline-flex items-center gap-1.5 px-3.5 py-2 rounded-sm font-label text-label-md border cursor-pointer transition-colors ${
                   active
                     ? 'bg-light-primary text-light-on-primary border-light-primary'
@@ -1364,14 +1435,17 @@ export const ExamsView: React.FC<{ initialSection?: ExamHubSection }> = ({
         />
       )}
 
-      {hubSection === 'candidates' && (
-        <ExamCandidatesPanel
-          selectedNotificationId={selectedNotificationId}
-          onSelectNotification={handleSelectNotification}
-          onNavigateToNotifications={() =>
-            navigate('exams', { examSection: 'notifications' })
-          }
-        />
+      {candidatesMounted && (
+        <div className={hubSection === 'candidates' ? '' : 'hidden'}>
+          <ExamCandidatesPanel
+            isActive={hubSection === 'candidates'}
+            selectedNotificationId={selectedNotificationId}
+            onSelectNotification={handleSelectNotification}
+            onNavigateToNotifications={() =>
+              navigate('exams', { examSection: 'notifications' })
+            }
+          />
+        </div>
       )}
 
       {hubSection === 'fee-ledger' && <ExamFeesView embedded />}
@@ -1394,7 +1468,7 @@ export const ExamsView: React.FC<{ initialSection?: ExamHubSection }> = ({
                   ) : (
                     examNotifications.map((n) => (
                       <option key={n.id} value={n.id}>
-                        [{n.status.toUpperCase()}] {n.title}
+                        [{n.status.toUpperCase()}] {stripBbaFromText(n.title)}
                       </option>
                     ))
                   )}
@@ -1451,8 +1525,8 @@ export const ExamsView: React.FC<{ initialSection?: ExamHubSection }> = ({
                     setAckSearchInput(nextVal);
                     commitAckQuery({ q: nextVal.trim() || undefined });
                   }}
-                  placeholder="Search ack no, roll no, name..."
-                  className="px-3 py-1.5 rounded-sm border border-light-outline-variant bg-white font-body text-body-sm w-56"
+                  placeholder="Search roll no, name, receipt no, tx ref, ack no..."
+                  className="px-3 py-1.5 rounded-sm border border-light-outline-variant bg-white font-body text-body-sm w-72"
                 />
                 <label className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-sm border border-light-outline-variant bg-white font-label text-label-sm cursor-pointer select-none">
                   <input
@@ -1523,7 +1597,7 @@ export const ExamsView: React.FC<{ initialSection?: ExamHubSection }> = ({
           {readyToIssueCandidates.length > 0 && canManage && (
             <div className="p-3.5 rounded-sm bg-emerald-50 border border-emerald-300 flex flex-col gap-2">
               <div className="font-label text-label-md text-emerald-950">
-                Students Fully Paid &amp; Ready for Combined Acknowledgement ({readyToIssueCandidates.length})
+                Students Fully Paid &amp; Ready for Acknowledgement ({readyToIssueCandidates.length})
               </div>
               <div className="flex flex-wrap gap-2">
                 {readyToIssueCandidates.slice(0, 10).map((cand) => (
@@ -1580,10 +1654,10 @@ export const ExamsView: React.FC<{ initialSection?: ExamHubSection }> = ({
                 <thead className="bg-light-surface-container-low border-b border-light-outline-variant font-label text-label-sm text-light-on-surface-variant uppercase">
                   <tr>
                     <th className="px-3 py-2">Ack No</th>
+                    <th className="px-3 py-2">Issued</th>
                     <th className="px-3 py-2">Student</th>
                     <th className="px-3 py-2">Components &amp; Optionals</th>
-                    <th className="px-3 py-2 text-right">Total Due</th>
-                    <th className="px-3 py-2 text-right">Total Paid</th>
+                    <th className="px-3 py-2 text-right">Amount Paid</th>
                     <th className="px-3 py-2">Status</th>
                     <th className="px-3 py-2 text-right">Actions</th>
                   </tr>
@@ -1592,14 +1666,26 @@ export const ExamsView: React.FC<{ initialSection?: ExamHubSection }> = ({
                   {filteredAcknowledgements.map((ack) => {
                     const stu = studentLookupById.get(ack.studentId);
                     const peerStudentIds = filteredAcknowledgements.map((a) => a.studentId);
+                    const isUnprintedNew = ack.status === 'Issued' && !printedAckIds.has(ack.id);
                     return (
                       <tr
                         key={ack.id}
                         data-nav-row-id={ack.id}
-                        className="hover:bg-light-surface-container-low/40"
+                        className={
+                          isUnprintedNew
+                            ? 'bg-[#fdf8e6] hover:bg-[#faf0d2]'
+                            : 'hover:bg-light-surface-container-low/40'
+                        }
                       >
                         <td className="px-3 py-2.5 font-mono text-label-sm text-light-primary whitespace-nowrap">
-                          <div>{ack.acknowledgementNo}</div>
+                          <div className="flex items-center gap-2">
+                            <span>{ack.acknowledgementNo}</span>
+                            {isUnprintedNew && (
+                              <span className="font-label text-[11px] font-semibold text-[#8A5A00]">
+                                New · Not printed
+                              </span>
+                            )}
+                          </div>
                           <div className="text-[11px] text-light-on-surface-variant">
                             {ack.receiptNos.length > 0 ? ack.receiptNos.join(', ') : '—'}
                           </div>
@@ -1608,6 +1694,9 @@ export const ExamsView: React.FC<{ initialSection?: ExamHubSection }> = ({
                               Replaces {ack.replacesAckNo}
                             </div>
                           )}
+                        </td>
+                        <td className="px-3 py-2.5 text-label-sm text-light-on-surface whitespace-nowrap tabular-nums">
+                          {formatAckDateTime(ack.issuedAt)}
                         </td>
                         <td className="px-3 py-2.5">
                           <button
@@ -1655,9 +1744,6 @@ export const ExamsView: React.FC<{ initialSection?: ExamHubSection }> = ({
                               </span>
                             ))}
                           </div>
-                        </td>
-                        <td className="px-3 py-2.5 text-right tabular-nums">
-                          ₹{ack.totalFeeDue.toLocaleString('en-IN')}
                         </td>
                         <td className="px-3 py-2.5 text-right tabular-nums font-label">
                           ₹{ack.totalFeePaid.toLocaleString('en-IN')}

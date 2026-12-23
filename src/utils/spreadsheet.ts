@@ -409,11 +409,18 @@ export function exportFilteredResults(results: PaperResultRecord[]): void {
 function examFeeExportRows(items: ExamFeeRecord[], includeDeleted = false) {
   const source = includeDeleted ? items : items.filter((f) => !f.deletedAt);
   return source.map((f) => {
+    const semLabel =
+      f.semesters && f.semesters.length > 0
+        ? f.semesters.map((s) => `Sem ${s}`).join(', ')
+        : f.semester
+          ? `Sem ${f.semester}`
+          : '';
     const base: Record<string, string | number> = {
       'Roll No': f.rollNo,
       'Student Name': f.studentName,
       Course: f.course,
       Batch: f.batch,
+      Semester: semLabel,
       'Academic Year': f.academicYear,
       'Fee Head': f.feeHead,
       Type: f.feeType,
@@ -469,6 +476,7 @@ export function exportExamFeesCsv(
     'Student Name',
     'Course',
     'Batch',
+    'Semester',
     'Academic Year',
     'Fee Head',
     'Type',

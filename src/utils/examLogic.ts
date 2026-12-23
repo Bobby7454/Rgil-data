@@ -918,8 +918,7 @@ function defaultCatalogRecords(): PaperCatalogRecord[] {
 }
 
 function progLabelForKey(progKey: NotificationProgrammeKey): string {
-  if (progKey === 'BALLB') return 'B.A. LL.B. (5-Year)';
-  if (progKey === 'BBALLB') return 'B.B.A. LL.B. (5-Year)';
+  if (progKey === 'BALLB' || progKey === 'BBALLB') return 'B.A. LL.B. (5-Year)';
   return 'LL.B. (3-Year)';
 }
 
@@ -929,7 +928,7 @@ export function getRequiredOptionalTargetsForNotification(
   catalogInput?: PaperCatalogRecord[],
 ): NotificationOptionalTargetSpec[] {
   const catalog = catalogInput && catalogInput.length > 0 ? catalogInput : defaultCatalogRecords();
-  const progs: NotificationProgrammeKey[] = ['BALLB', 'BBALLB', 'LLB'];
+  const progs: NotificationProgrammeKey[] = ['BALLB', 'LLB'];
   const specs: NotificationOptionalTargetSpec[] = [];
 
   for (const progKey of progs) {
@@ -2427,9 +2426,6 @@ export function buildNotificationPreview(params: {
 
   const programmeList: Array<{ key: NotificationProgrammeKey; label: string }> = [
     { key: 'BALLB', label: 'B.A. LL.B. (5-Year)' },
-    ...(semestersByProgramme.BBALLB?.length || extraSupplementaryByProgramme.BBALLB?.length || detectedBatches.some((b) => b.notificationProgrammeKey === 'BBALLB')
-      ? [{ key: 'BBALLB' as const, label: 'B.B.A. LL.B. (5-Year)' }]
-      : []),
     { key: 'LLB', label: 'LL.B. (3-Year)' },
   ];
 

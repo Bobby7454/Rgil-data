@@ -519,8 +519,9 @@ export function notificationProgrammeKeyOf(
   const c = String(course || '')
     .toUpperCase()
     .replace(/[^A-Z0-9]/g, '');
-  if (c.includes('BBALLB')) return 'BBALLB';
-  if (c.includes('BALLB') || c.includes('5Y') || c.includes('FIVE')) return 'BALLB';
+  if (c.includes('BALLB') || c.includes('BBALLB') || c.includes('5Y') || c.includes('FIVE')) {
+    return 'BALLB';
+  }
   if (c.includes('LLB') || c.includes('3Y') || c.includes('THREE')) return 'LLB';
   if (regNo) {
     const decoded = decodeRegNo(regNo);
@@ -535,8 +536,7 @@ export function normProgramme(
 ): string {
   const raw = String(course || '').trim();
   const c = raw.toUpperCase().replace(/[^A-Z0-9]/g, '');
-  if (c.includes('BBALLB')) return 'B.B.A. LL.B. (5-Year)';
-  if (c.includes('BALLB') || c.includes('5Y') || c.includes('FIVE')) {
+  if (c.includes('BALLB') || c.includes('BBALLB') || c.includes('5Y') || c.includes('FIVE')) {
     return 'B.A. LL.B. (5-Year)';
   }
   if (c.includes('LLB') || c.includes('3Y') || c.includes('THREE')) {

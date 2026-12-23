@@ -21,6 +21,7 @@ import {
   getPrefilledOptionalPapers,
   getRequiredOptionalTargetsForNotification,
 } from '../utils/examLogic';
+import { stripBbaFromText } from '../utils/acknowledgementFormat';
 
 interface ExamNotificationsPanelProps {
   selectedNotificationId: string;
@@ -137,11 +138,9 @@ export const ExamNotificationsPanel: React.FC<ExamNotificationsPanelProps> = ({
   const [sessionLabel, setSessionLabel] = useState('');
   const [llbSems, setLlbSems] = useState<number[]>([]);
   const [ballbSems, setBallbSems] = useState<number[]>([]);
-  const [bballbSems, setBballbSems] = useState<number[]>([]);
   const [showExtraSupp, setShowExtraSupp] = useState(false);
   const [extraLlbSems, setExtraLlbSems] = useState<number[]>([]);
   const [extraBallbSems, setExtraBallbSems] = useState<number[]>([]);
-  const [extraBballbSems, setExtraBballbSems] = useState<number[]>([]);
   const [maxArrearYears, setMaxArrearYears] = useState(0);
   const [maxArrearAttempts, setMaxArrearAttempts] = useState(0);
 
@@ -347,11 +346,9 @@ export const ExamNotificationsPanel: React.FC<ExamNotificationsPanelProps> = ({
     setSessionLabel('');
     setLlbSems([]);
     setBallbSems([]);
-    setBballbSems([]);
     setShowExtraSupp(false);
     setExtraLlbSems([]);
     setExtraBallbSems([]);
-    setExtraBballbSems([]);
     setMaxArrearYears(0);
     setMaxArrearAttempts(0);
     setApplyFrom('');
@@ -382,19 +379,16 @@ export const ExamNotificationsPanel: React.FC<ExamNotificationsPanelProps> = ({
     setPdfParseResult(null);
     setPreviewData(null);
     setReference(n.reference || '');
-    setTitle(n.title);
+    setTitle(stripBbaFromText(n.title));
     setSessionLabel(n.sessionLabel);
     setLlbSems(n.semestersByProgramme.LLB || []);
     setBallbSems(n.semestersByProgramme.BALLB || []);
-    setBballbSems(n.semestersByProgramme.BBALLB || []);
     const hasExtra =
       (n.extraSupplementaryByProgramme.LLB?.length || 0) > 0 ||
-      (n.extraSupplementaryByProgramme.BALLB?.length || 0) > 0 ||
-      (n.extraSupplementaryByProgramme.BBALLB?.length || 0) > 0;
+      (n.extraSupplementaryByProgramme.BALLB?.length || 0) > 0;
     setShowExtraSupp(hasExtra);
     setExtraLlbSems(n.extraSupplementaryByProgramme.LLB || []);
     setExtraBallbSems(n.extraSupplementaryByProgramme.BALLB || []);
-    setExtraBballbSems(n.extraSupplementaryByProgramme.BBALLB || []);
     setMaxArrearYears(n.maxArrearYears);
     setMaxArrearAttempts(n.maxArrearAttempts);
     setApplyFrom(n.applyFrom || '');
@@ -466,7 +460,7 @@ export const ExamNotificationsPanel: React.FC<ExamNotificationsPanelProps> = ({
         setReference(parsed.fields.reference.value);
       }
       if (parsed.fields.title.value) {
-        setTitle(parsed.fields.title.value);
+        setTitle(stripBbaFromText(parsed.fields.title.value));
       }
       if (parsed.fields.sessionLabel.value) {
         setSessionLabel(parsed.fields.sessionLabel.value);
@@ -480,9 +474,6 @@ export const ExamNotificationsPanel: React.FC<ExamNotificationsPanelProps> = ({
         }
         if (detectedProgs.includes('BALLB') || detectedProgs.length === 0) {
           setBallbSems(detectedSems.filter((s) => s >= 1 && s <= 10));
-        }
-        if (detectedProgs.includes('BBALLB')) {
-          setBballbSems(detectedSems.filter((s) => s >= 1 && s <= 10));
         }
       }
 
@@ -523,29 +514,27 @@ export const ExamNotificationsPanel: React.FC<ExamNotificationsPanelProps> = ({
   const hasAnySelectedSemester =
     llbSems.length > 0 ||
     ballbSems.length > 0 ||
-    bballbSems.length > 0 ||
     extraLlbSems.length > 0 ||
-    extraBallbSems.length > 0 ||
-    extraBballbSems.length > 0;
+    extraBallbSems.length > 0;
 
   const requiredOptionalTargets = useMemo(
     () =>
       getRequiredOptionalTargetsForNotification(
-        { LLB: llbSems, BALLB: ballbSems, BBALLB: bballbSems },
+        { LLB: llbSems, BALLB: ballbSems },
         {},
         paperCatalog,
       ).filter((t) => t.hasRegularSemester),
-    [ballbSems, bballbSems, llbSems, paperCatalog],
+    [ballbSems, llbSems, paperCatalog],
   );
 
   const missingWizardOptionalTargets = useMemo(
     () =>
       findMissingNotificationOptionalTargets(
-        { LLB: llbSems, BALLB: ballbSems, BBALLB: bballbSems },
+        { LLB: llbSems, BALLB: ballbSems },
         optionalPapersByTarget,
         paperCatalog,
       ),
-    [ballbSems, bballbSems, llbSems, optionalPapersByTarget, paperCatalog],
+    [ballbSems, llbSems, optionalPapersByTarget, paperCatalog],
   );
 
   const handleGoToStep2 = () => {
@@ -554,7 +543,7 @@ export const ExamNotificationsPanel: React.FC<ExamNotificationsPanelProps> = ({
       return;
     }
     if (!hasAnySelectedSemester) {
-      showToast('Select at least one semester for LL.B., B.A. LL.B., or BBA.LL.B.');
+      showToast('Select at least one semester for LL.B. or B.A. LL.B.');
       return;
     }
     setWizardStep(2);
@@ -566,7 +555,7 @@ export const ExamNotificationsPanel: React.FC<ExamNotificationsPanelProps> = ({
       return;
     }
     if (!hasAnySelectedSemester) {
-      showToast('Select at least one semester for LL.B., B.A. LL.B., or BBA.LL.B.');
+      showToast('Select at least one semester for LL.B. or B.A. LL.B.');
       return;
     }
     const { optionalPapersByTarget: prefilled, prefillSourceByTarget: sources } =
@@ -606,7 +595,7 @@ export const ExamNotificationsPanel: React.FC<ExamNotificationsPanelProps> = ({
       return;
     }
     if (!hasAnySelectedSemester) {
-      showToast('Select at least one semester for LL.B., B.A. LL.B., or BBA.LL.B.');
+      showToast('Select at least one semester for LL.B. or B.A. LL.B.');
       return;
     }
     if (missingWizardOptionalTargets.length > 0) {
@@ -624,11 +613,10 @@ export const ExamNotificationsPanel: React.FC<ExamNotificationsPanelProps> = ({
     setLoadingPreview(true);
     try {
       const preview = await previewExamNotification({
-        semestersByProgramme: { LLB: llbSems, BALLB: ballbSems, BBALLB: bballbSems },
+        semestersByProgramme: { LLB: llbSems, BALLB: ballbSems },
         extraSupplementaryByProgramme: {
           LLB: extraLlbSems,
           BALLB: extraBallbSems,
-          BBALLB: extraBballbSems,
         },
         lastChanceRules,
         sessionLabel: sessionLabel.trim(),
@@ -649,7 +637,7 @@ export const ExamNotificationsPanel: React.FC<ExamNotificationsPanelProps> = ({
       return;
     }
     if (!hasAnySelectedSemester) {
-      showToast('Select at least one semester for LL.B., B.A. LL.B., or BBA.LL.B.');
+      showToast('Select at least one semester for LL.B. or B.A. LL.B.');
       return;
     }
     if (missingWizardOptionalTargets.length > 0) {
@@ -668,13 +656,12 @@ export const ExamNotificationsPanel: React.FC<ExamNotificationsPanelProps> = ({
       if (editingId) {
         saved = await updateExamNotification(editingId, {
           reference: reference.trim(),
-          title: title.trim(),
+          title: stripBbaFromText(title.trim()) || title.trim(),
           sessionLabel: sessionLabel.trim(),
-          semestersByProgramme: { LLB: llbSems, BALLB: ballbSems, BBALLB: bballbSems },
+          semestersByProgramme: { LLB: llbSems, BALLB: ballbSems },
           extraSupplementaryByProgramme: {
             LLB: extraLlbSems,
             BALLB: extraBallbSems,
-            BBALLB: extraBballbSems,
           },
           optionalPapersByTarget,
           confirmOptionalPapers: true,
@@ -694,13 +681,12 @@ export const ExamNotificationsPanel: React.FC<ExamNotificationsPanelProps> = ({
       } else {
         saved = await createExamNotification({
           reference: reference.trim(),
-          title: title.trim(),
+          title: stripBbaFromText(title.trim()) || title.trim(),
           sessionLabel: sessionLabel.trim(),
-          semestersByProgramme: { LLB: llbSems, BALLB: ballbSems, BBALLB: bballbSems },
+          semestersByProgramme: { LLB: llbSems, BALLB: ballbSems },
           extraSupplementaryByProgramme: {
             LLB: extraLlbSems,
             BALLB: extraBallbSems,
-            BBALLB: extraBballbSems,
           },
           optionalPapersByTarget,
           confirmOptionalPapers: true,
@@ -1021,11 +1007,10 @@ export const ExamNotificationsPanel: React.FC<ExamNotificationsPanelProps> = ({
         reason: `Adjusted during notification Step 4 review (${title.trim() || batchLabel})`,
       });
       const updatedPreview = await previewExamNotification({
-        semestersByProgramme: { LLB: llbSems, BALLB: ballbSems, BBALLB: bballbSems },
+        semestersByProgramme: { LLB: llbSems, BALLB: ballbSems },
         extraSupplementaryByProgramme: {
           LLB: extraLlbSems,
           BALLB: extraBallbSems,
-          BBALLB: extraBballbSems,
         },
         lastChanceRules,
         sessionLabel: sessionLabel.trim(),
@@ -1346,8 +1331,6 @@ export const ExamNotificationsPanel: React.FC<ExamNotificationsPanelProps> = ({
             const isSelected = n.id === selectedNotificationId;
             const fs = n.feeSchedule;
             const ufs = n.universityFeeSchedule;
-            const bballbSems = n.semestersByProgramme.BBALLB || [];
-            const extraBballb = n.extraSupplementaryByProgramme.BBALLB || [];
             const statusStyle =
               n.status === 'open'
                 ? 'bg-emerald-50 text-emerald-800 border-emerald-300'
@@ -1412,22 +1395,21 @@ export const ExamNotificationsPanel: React.FC<ExamNotificationsPanelProps> = ({
                       )}
                     </div>
 
-                    <h3 className="font-title text-title-md text-light-primary">{n.title}</h3>
+                    <h3 className="font-title text-title-md text-light-primary">
+                      {stripBbaFromText(n.title) || n.title}
+                    </h3>
 
                     <div className="flex flex-wrap gap-x-5 gap-y-1 font-body text-body-sm text-light-on-surface-variant">
                       <span>
                         <strong>Covered Semesters (Regular &amp; Supp):</strong>{' '}
-                        B.A. LL.B. [{n.semestersByProgramme.BALLB.join(', ') || 'None'}]
-                        {bballbSems.length > 0 ? ` · BBA.LL.B. [${bballbSems.join(', ')}]` : ''} ·
-                        LL.B. [{n.semestersByProgramme.LLB.join(', ') || 'None'}]
+                        B.A. LL.B. [{n.semestersByProgramme.BALLB.join(', ') || 'None'}] · LL.B. [
+                        {n.semestersByProgramme.LLB.join(', ') || 'None'}]
                       </span>
                       {(n.extraSupplementaryByProgramme.BALLB.length > 0 ||
-                        extraBballb.length > 0 ||
                         n.extraSupplementaryByProgramme.LLB.length > 0) && (
                         <span>
                           <strong>Extra Supp-Only Semesters:</strong>{' '}
-                          B.A. LL.B. [{n.extraSupplementaryByProgramme.BALLB.join(', ') || '—'}]
-                          {extraBballb.length > 0 ? ` · BBA.LL.B. [${extraBballb.join(', ')}]` : ''} ·
+                          B.A. LL.B. [{n.extraSupplementaryByProgramme.BALLB.join(', ') || '—'}] ·
                           LL.B. [{n.extraSupplementaryByProgramme.LLB.join(', ') || '—'}]
                         </span>
                       )}
@@ -1804,25 +1786,6 @@ export const ExamNotificationsPanel: React.FC<ExamNotificationsPanelProps> = ({
                     </div>
                     <div className="flex flex-wrap items-center gap-1.5">
                       <span className="w-32 font-label text-label-sm text-light-on-surface-variant">
-                        BBA.LL.B. (5Y):
-                      </span>
-                      {BALLB_SEMS.map((s) => (
-                        <button
-                          key={`cov-bballb-${s}`}
-                          type="button"
-                          onClick={() => toggleSem(setBballbSems, s)}
-                          className={`px-2.5 py-1 rounded-xs border font-label text-label-sm cursor-pointer ${
-                            bballbSems.includes(s)
-                              ? 'bg-light-primary text-light-on-primary border-light-primary'
-                              : 'bg-white text-light-on-surface border-light-outline-variant'
-                          }`}
-                        >
-                          S{s}
-                        </button>
-                      ))}
-                    </div>
-                    <div className="flex flex-wrap items-center gap-1.5">
-                      <span className="w-32 font-label text-label-sm text-light-on-surface-variant">
                         LL.B. (3Y):
                       </span>
                       {LLB_SEMS.map((s) => (
@@ -1867,25 +1830,6 @@ export const ExamNotificationsPanel: React.FC<ExamNotificationsPanelProps> = ({
                               onClick={() => toggleSem(setExtraBallbSems, s)}
                               className={`px-2.5 py-1 rounded-xs border font-label text-label-sm cursor-pointer ${
                                 extraBallbSems.includes(s)
-                                  ? 'bg-light-tertiary-container text-light-on-tertiary-container border-light-tertiary'
-                                  : 'bg-white text-light-on-surface border-light-outline-variant'
-                              }`}
-                            >
-                              S{s}
-                            </button>
-                          ))}
-                        </div>
-                        <div className="flex flex-wrap items-center gap-1.5">
-                          <span className="w-32 font-label text-label-sm text-light-on-surface-variant">
-                            BBA.LL.B. Supp:
-                          </span>
-                          {BALLB_SEMS.map((s) => (
-                            <button
-                              key={`extra-bballb-${s}`}
-                              type="button"
-                              onClick={() => toggleSem(setExtraBballbSems, s)}
-                              className={`px-2.5 py-1 rounded-xs border font-label text-label-sm cursor-pointer ${
-                                extraBballbSems.includes(s)
                                   ? 'bg-light-tertiary-container text-light-on-tertiary-container border-light-tertiary'
                                   : 'bg-white text-light-on-surface border-light-outline-variant'
                               }`}
@@ -2153,7 +2097,6 @@ export const ExamNotificationsPanel: React.FC<ExamNotificationsPanelProps> = ({
                             label: 'Programmes',
                             val: [
                               ballbSems.length > 0 && 'BALLB',
-                              bballbSems.length > 0 && 'BBALLB',
                               llbSems.length > 0 && 'LLB',
                             ]
                               .filter(Boolean)
@@ -2163,7 +2106,7 @@ export const ExamNotificationsPanel: React.FC<ExamNotificationsPanelProps> = ({
                           },
                           {
                             label: 'Semesters',
-                            val: `BALLB [${ballbSems.join(', ') || '—'}] · BBALLB [${bballbSems.join(', ') || '—'}] · LLB [${llbSems.join(', ') || '—'}]`,
+                            val: `BALLB [${ballbSems.join(', ') || '—'}] · LLB [${llbSems.join(', ') || '—'}]`,
                             snippet: pdfParseResult.fields.semesters.snippet,
                             uncertain: pdfParseResult.fields.semesters.uncertain,
                           },
@@ -2520,7 +2463,6 @@ export const ExamNotificationsPanel: React.FC<ExamNotificationsPanelProps> = ({
                           >
                             <option value="LLB">LL.B. (3Y)</option>
                             <option value="BALLB">B.A. LL.B. (5Y)</option>
-                            <option value="BBALLB">BBA.LL.B. (5Y)</option>
                           </select>
                           <input
                             type="text"
@@ -2574,8 +2516,8 @@ export const ExamNotificationsPanel: React.FC<ExamNotificationsPanelProps> = ({
               <div className="flex flex-col gap-4">
                 {requiredOptionalTargets.length === 0 ? (
                   <div className="p-4 rounded-sm bg-emerald-50 border border-emerald-300 font-body text-body-md text-emerald-950">
-                    No optional-group semesters selected for Regular candidates (B.A. LL.B. /
-                    BBA.LL.B. Sem 9–10 or LL.B. Sem 5–6). You can proceed directly to batch and
+                    No optional-group semesters selected for Regular candidates (B.A. LL.B. Sem
+                    9–10 or LL.B. Sem 5–6). You can proceed directly to batch and
                     candidate confirmation.
                   </div>
                 ) : (
@@ -2803,11 +2745,7 @@ export const ExamNotificationsPanel: React.FC<ExamNotificationsPanelProps> = ({
                             const maxSem = b.courseKey === 'BALLB' ? 10 : 6;
                             const draftSem = bp ? (step4BatchDrafts[bp.id] ?? currentSem) : currentSem;
                             const coveredRegSems =
-                              b.notificationProgrammeKey === 'BBALLB'
-                                ? bballbSems
-                                : b.courseKey === 'BALLB'
-                                  ? ballbSems
-                                  : llbSems;
+                              b.courseKey === 'BALLB' ? ballbSems : llbSems;
                             const isOutsideNotif =
                               currentSem > 0 &&
                               coveredRegSems.length > 0 &&

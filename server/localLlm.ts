@@ -1838,13 +1838,13 @@ export interface NotificationLlmPatch {
   reference?: string;
   title?: string;
   sessionLabel?: string;
-  programmes?: Array<'LLB' | 'BALLB' | 'BBALLB'>;
+  programmes?: Array<'LLB' | 'BALLB'>;
   semesters?: number[];
   regularFee?: number | null;
   backlogPerPaperFee?: number | null;
   backlogMaxFee?: number | null;
   registrationFee?: number | null;
-  lastChanceRules?: Array<{ year: number; programme: 'LLB' | 'BALLB' | 'BBALLB'; note: string }>;
+  lastChanceRules?: Array<{ year: number; programme: 'LLB' | 'BALLB'; note: string }>;
 }
 
 export async function enhanceNotificationParseWithLocalLlm(options: {
@@ -1881,13 +1881,13 @@ Return ONLY valid JSON with keys:
   "reference": "string or empty",
   "title": "concise notification title or empty",
   "sessionLabel": "e.g. Dec 2026 or empty",
-  "programmes": ["LLB" | "BALLB" | "BBALLB"],
+  "programmes": ["LLB" | "BALLB"],
   "semesters": [1..10 integers],
   "regularFee": number or null,
   "backlogPerPaperFee": number or null,
   "backlogMaxFee": number or null,
   "registrationFee": number or null,
-  "lastChanceRules": [{ "year": 2022, "programme": "LLB"|"BALLB"|"BBALLB", "note": "string" }]
+  "lastChanceRules": [{ "year": 2022, "programme": "LLB"|"BALLB", "note": "string" }]
 }
 Do NOT return any dates for form inputs. Only include values actually found in the text.`,
       },
@@ -1916,7 +1916,7 @@ Do NOT return any dates for form inputs. Only include values actually found in t
 
   const programmes = Array.isArray(parsed.programmes)
     ? parsed.programmes.filter(
-        (p): p is 'LLB' | 'BALLB' | 'BBALLB' => p === 'LLB' || p === 'BALLB' || p === 'BBALLB',
+        (p): p is 'LLB' | 'BALLB' => p === 'LLB' || p === 'BALLB',
       )
     : undefined;
 
@@ -1929,12 +1929,12 @@ Do NOT return any dates for form inputs. Only include values actually found in t
   const lastChanceRules = Array.isArray(parsed.lastChanceRules)
     ? parsed.lastChanceRules
         .filter(
-          (r): r is { year: number; programme: 'LLB' | 'BALLB' | 'BBALLB'; note: string } =>
+          (r): r is { year: number; programme: 'LLB' | 'BALLB'; note: string } =>
             Boolean(r) &&
             typeof r === 'object' &&
             Number.isInteger(Number((r as Record<string, unknown>).year)) &&
-            (['LLB', 'BALLB', 'BBALLB'] as const).includes(
-              String((r as Record<string, unknown>).programme) as 'LLB' | 'BALLB' | 'BBALLB',
+            (['LLB', 'BALLB'] as const).includes(
+              String((r as Record<string, unknown>).programme) as 'LLB' | 'BALLB',
             ),
         )
         .map((r) => ({

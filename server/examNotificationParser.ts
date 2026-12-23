@@ -1,5 +1,6 @@
 import { extractPdfTextWithOcrFallback } from './localPdfExtractor.ts';
 import { enhanceNotificationParseWithLocalLlm } from './localLlm.ts';
+import { stripBbaFromText } from '../src/utils/acknowledgementFormat.ts';
 import type {
   DetectedFieldWithEvidence,
   LastChanceRule,
@@ -43,12 +44,8 @@ function detectProgrammesFromText(text: string, lines: string[]): DetectedFieldW
   const found = new Set<NotificationProgrammeKey>();
   const snippets: string[] = [];
 
-  // Detect BBALLB first, then strip it from a copy before checking BALLB/LLB so "BBA.LLB" never false-positives "LLB" alone
-  if (/B\.?\s*B\.?\s*A\.?\s*[./&\s]*L\.?\s*L\.?\s*B/i.test(text)) {
-    found.add('BBALLB');
-    const sn = findSnippet(lines, /B\.?\s*B\.?\s*A\.?\s*[./&\s]*L\.?\s*L\.?\s*B/i);
-    if (sn) snippets.push(sn);
-  }
+  // Strip BBA/LLB tokens before checking BALLB/LLB so "BBA.LLB" never false-positives "LLB" alone
+  // (College offers only B.A. LL.B. and LL.B.)
   if (/B\.?\s*A\.?\s*[./\s]*L\.?\s*L\.?\s*B/i.test(text)) {
     found.add('BALLB');
     const sn = findSnippet(lines, /B\.?\s*A\.?\s*[./\s]*L\.?\s*L\.?\s*B/i);
@@ -63,7 +60,7 @@ function detectProgrammesFromText(text: string, lines: string[]): DetectedFieldW
     if (sn && !snippets.includes(sn)) snippets.push(sn);
   }
 
-  const order: NotificationProgrammeKey[] = ['BALLB', 'BBALLB', 'LLB'];
+  const order: NotificationProgrammeKey[] = ['BALLB', 'LLB'];
   const list = order.filter((k) => found.has(k));
   return {
     value: list,
@@ -130,9 +127,6 @@ function detectLastChanceRules(text: string, lines: string[]): DetectedFieldWith
     if (snippetLine && !snippets.includes(snippetLine)) snippets.push(snippetLine);
 
     const matchedProgs: NotificationProgrammeKey[] = [];
-    if (/B\.?\s*B\.?\s*A\.?\s*[./&\s]*L\.?\s*L\.?\s*B/i.test(progText)) {
-      matchedProgs.push('BBALLB');
-    }
     if (/B\.?\s*A\.?\s*[./\s]*L\.?\s*L\.?\s*B/i.test(progText)) {
       matchedProgs.push('BALLB');
     }
@@ -143,6 +137,7 @@ function detectLastChanceRules(text: string, lines: string[]): DetectedFieldWith
       matchedProgs.push('LLB');
     }
 
+    const cleanedNote = stripBbaFromText(fullNote) || fullNote;
     for (const programme of matchedProgs) {
       const key = `${year}|${programme}`;
       if (seen.has(key)) continue;
@@ -150,8 +145,8 @@ function detectLastChanceRules(text: string, lines: string[]): DetectedFieldWith
       rules.push({
         year,
         programme,
-        note: fullNote,
-        snippet: snippetLine,
+        note: cleanedNote,
+        snippet: stripBbaFromText(snippetLine) || snippetLine,
       });
     }
   }
@@ -389,6 +384,7 @@ export function parseNotificationText(
     const progPart = programmes.value.length > 0 ? programmes.value.join(' / ') : 'Law';
     titleVal = `AKNU ${progPart} ${semPart}Examinations${sessionVal ? ` (${sessionVal})` : ''}`.slice(0, 180);
   }
+  titleVal = stripBbaFromText(titleVal).slice(0, 180);
 
   return {
     fileName: meta.fileName || 'notification.pdf',
@@ -463,7 +459,7 @@ export async function parseNotificationPdfBuffer(
         f.reference.snippet = f.reference.snippet || '[Refined by local LLM]';
       }
       if (f.title.uncertain && llmPatch.title) {
-        f.title.value = llmPatch.title.slice(0, 180);
+        f.title.value = stripBbaFromText(llmPatch.title).slice(0, 180);
         f.title.snippet = f.title.snippet || '[Refined by local LLM]';
       }
       if (f.sessionLabel.uncertain && llmPatch.sessionLabel) {
@@ -471,8 +467,11 @@ export async function parseNotificationPdfBuffer(
         f.sessionLabel.snippet = f.sessionLabel.snippet || '[Refined by local LLM]';
       }
       if (f.programmes.uncertain && llmPatch.programmes && llmPatch.programmes.length > 0) {
-        f.programmes.value = llmPatch.programmes;
-        f.programmes.snippet = f.programmes.snippet || '[Refined by local LLM]';
+        const cleanedProgs = llmPatch.programmes.filter((p) => p === 'LLB' || p === 'BALLB');
+        if (cleanedProgs.length > 0) {
+          f.programmes.value = cleanedProgs;
+          f.programmes.snippet = f.programmes.snippet || '[Refined by local LLM]';
+        }
       }
       if (f.semesters.uncertain && llmPatch.semesters && llmPatch.semesters.length > 0) {
         f.semesters.value = Array.from(new Set(llmPatch.semesters)).sort((a, b) => a - b);

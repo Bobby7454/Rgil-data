@@ -9,6 +9,7 @@ import {
   notificationProgrammeKeyOf,
   normKey,
 } from '../src/data/aknuCatalog.ts';
+import { stripBbaFromText } from '../src/utils/acknowledgementFormat.ts';
 import type {
   BatchAdvanceCandidate,
   BatchSemesterHistoryEntry,
@@ -104,25 +105,95 @@ const ALLOWED_NOTIFICATION_MIME_EXT: Record<string, string> = {
 };
 
 let candidatesCacheEpoch = 0;
-const candidatesPayloadCache = new Map<
-  string,
-  { version: string; payload: ExamNotificationCandidatesResponse }
->();
+let candidatesDeltaSeq = 0;
+let candidatesStructuralResetSeq = 0;
+const candidatesDeltaLog: Array<{ seq: number; notificationId: string; studentIds: string[] }> = [];
+const MAX_DELTA_LOG_ENTRIES = 300;
+
+interface CandidatesCacheEntry {
+  version: string;
+  structuralVersion: string;
+  deltaSeq: number;
+  dirtyStudentIds: Set<string>;
+  payload: ExamNotificationCandidatesResponse;
+}
+
+const candidatesPayloadCache = new Map<string, CandidatesCacheEntry>();
 
 export function invalidateNotificationCandidatesCache(notificationId?: string): void {
   candidatesCacheEpoch += 1;
+  candidatesDeltaSeq += 1;
+  candidatesStructuralResetSeq = candidatesDeltaSeq;
   if (notificationId) {
     candidatesPayloadCache.delete(`${notificationId}:0`);
     candidatesPayloadCache.delete(`${notificationId}:1`);
+    for (let i = candidatesDeltaLog.length - 1; i >= 0; i--) {
+      if (candidatesDeltaLog[i].notificationId === notificationId) {
+        candidatesDeltaLog.splice(i, 1);
+      }
+    }
     return;
   }
+  candidatesDeltaLog.length = 0;
   candidatesPayloadCache.clear();
 }
 
-export function computeCandidatesStateVersion(
+export function recordNotificationPaymentDelta(
+  notificationId: string,
+  studentIds: string[],
+): void {
+  const cleanNotifId = String(notificationId || '').trim();
+  const cleanStudentIds = Array.from(
+    new Set(studentIds.map((id) => String(id || '').trim()).filter(Boolean)),
+  );
+  if (!cleanNotifId || cleanStudentIds.length === 0) return;
+
+  candidatesDeltaSeq += 1;
+  candidatesDeltaLog.push({
+    seq: candidatesDeltaSeq,
+    notificationId: cleanNotifId,
+    studentIds: cleanStudentIds,
+  });
+  if (candidatesDeltaLog.length > MAX_DELTA_LOG_ENTRIES) {
+    candidatesDeltaLog.splice(0, candidatesDeltaLog.length - MAX_DELTA_LOG_ENTRIES);
+  }
+
+  for (const suffix of ['0', '1']) {
+    const entry = candidatesPayloadCache.get(`${cleanNotifId}:${suffix}`);
+    if (entry) {
+      for (const sid of cleanStudentIds) {
+        entry.dirtyStudentIds.add(sid);
+      }
+    }
+  }
+}
+
+export function recordNotificationPaymentDeltaAll(studentIds: string[]): void {
+  const cleanStudentIds = Array.from(
+    new Set(studentIds.map((id) => String(id || '').trim()).filter(Boolean)),
+  );
+  if (cleanStudentIds.length === 0) return;
+  const openIds = new Set<string>();
+  for (const entry of candidatesPayloadCache.values()) {
+    openIds.add(entry.payload.notification.id);
+  }
+  try {
+    const rows = db
+      .prepare("SELECT id FROM exam_notifications WHERE status = 'open' AND deleted_at IS NULL")
+      .all() as unknown as Array<{ id: string }>;
+    for (const r of rows) openIds.add(String(r.id));
+  } catch {
+    // Non-fatal
+  }
+  for (const nid of openIds) {
+    recordNotificationPaymentDelta(nid, cleanStudentIds);
+  }
+}
+
+export function computeCandidatesStateParts(
   notificationId: string,
   includeHidden = false,
-): string {
+): { version: string; structuralVersion: string; paymentVersion: string } {
   const row = db
     .prepare(
       `SELECT
@@ -156,13 +227,47 @@ export function computeCandidatesStateVersion(
       notificationId,
     ) as unknown as Record<string, string | null> | undefined;
 
-  const raw = JSON.stringify({
+  const r = row || {};
+  const structuralRaw = JSON.stringify({
     e: candidatesCacheEpoch,
     h: includeHidden ? 1 : 0,
     n: notificationId,
-    r: row || {},
+    notif: r.notif || '',
+    fee_sched: r.fee_sched || '',
+    stu: r.stu || '',
+    res: r.res || '',
+    readm: r.readm || '',
+    cat: r.cat || '',
+    bsp: r.bsp || '',
+    reg_oth: r.reg_oth || '',
+    opt: r.opt || '',
+    ovr: r.ovr || '',
+    adj: r.adj || '',
+    ssel: r.ssel || '',
+    lcb: r.lcb || '',
+    pcr: r.pcr || '',
   });
-  return crypto.createHash('sha256').update(raw).digest('hex').slice(0, 16);
+  const paymentRaw = JSON.stringify({
+    reg_cur: r.reg_cur || '',
+    fees: r.fees || '',
+    allocs: r.allocs || '',
+    acks: r.acks || '',
+  });
+  const structuralVersion = crypto.createHash('sha256').update(structuralRaw).digest('hex').slice(0, 16);
+  const paymentVersion = crypto.createHash('sha256').update(paymentRaw).digest('hex').slice(0, 16);
+  const version = crypto
+    .createHash('sha256')
+    .update(`${structuralVersion}|${paymentVersion}`)
+    .digest('hex')
+    .slice(0, 16);
+  return { version, structuralVersion, paymentVersion };
+}
+
+export function computeCandidatesStateVersion(
+  notificationId: string,
+  includeHidden = false,
+): string {
+  return computeCandidatesStateParts(notificationId, includeHidden).version;
 }
 
 function safeTruncate(value: unknown, maxLen = 250): string {
@@ -323,16 +428,17 @@ function sanitizeLastChanceRules(input: unknown): LastChanceRule[] {
     const year = Math.trunc(Number(r.year));
     const progRaw = String(r.programme || '').toUpperCase();
     const programme =
-      progRaw === 'BBALLB' ? 'BBALLB' : progRaw === 'BALLB' ? 'BALLB' : progRaw === 'LLB' ? 'LLB' : null;
+      progRaw === 'BALLB' ? 'BALLB' : progRaw === 'LLB' ? 'LLB' : null;
     if (!programme || !Number.isInteger(year) || year < 1990 || year > 2100) continue;
     const key = `${year}|${programme}`;
     if (seen.has(key)) continue;
     seen.add(key);
+    const cleanedNote = stripBbaFromText(safeTruncate(r.note, 220));
     out.push({
       year,
       programme,
-      note: safeTruncate(r.note, 220) || `Last chance for ${year} admitted ${programme} batch`,
-      snippet: safeTruncate(r.snippet, 240) || undefined,
+      note: cleanedNote || `Last chance for ${year} admitted ${programme} batch`,
+      snippet: stripBbaFromText(safeTruncate(r.snippet, 240)) || undefined,
     });
   }
   return out;
@@ -345,7 +451,7 @@ function sanitizeOptionalPapersMap(input: unknown): Record<string, string> {
     const key = safeTruncate(rawKey, 30).toUpperCase();
     const val = safeTruncate(rawVal, 40).toUpperCase();
     if (!key || !val) continue;
-    if (/^(LLB|BALLB|BBALLB):\d{1,2}$/.test(key)) {
+    if (/^(LLB|BALLB):\d{1,2}$/.test(key)) {
       out[key] = val;
     }
   }
@@ -374,20 +480,21 @@ function serializeNotificationRow(
   const lastChanceRules = sanitizeLastChanceRules(
     safeJsonParse<unknown[]>(row.last_chance_rules_json, []),
   );
+  const rawTitle = String(row.title || '');
   return {
     id: String(row.id),
     reference: String(row.reference_no || ''),
-    title: String(row.title || ''),
+    title: stripBbaFromText(rawTitle) || rawTitle,
     sessionLabel: String(row.session_label || row.exam_session || ''),
     semestersByProgramme: {
       LLB: sanitizeSemesterArray(semsRaw.LLB, 6),
       BALLB: sanitizeSemesterArray(semsRaw.BALLB, 10),
-      BBALLB: sanitizeSemesterArray(semsRaw.BBALLB, 10),
+      BBALLB: [],
     },
     extraSupplementaryByProgramme: {
       LLB: sanitizeSemesterArray(extraRaw.LLB, 6),
       BALLB: sanitizeSemesterArray(extraRaw.BALLB, 10),
-      BBALLB: sanitizeSemesterArray(extraRaw.BBALLB, 10),
+      BBALLB: [],
     },
     optionalPapersByTarget,
     maxArrearYears: Math.max(0, Number(row.max_arrear_years) || 0),
@@ -1206,7 +1313,7 @@ function loadAcknowledgementsForNotification(notificationId: string): {
   latestVoidedByStudent: Map<string, ExamAcknowledgementRecord>;
 } {
   const rows = db
-    .prepare('SELECT * FROM exam_acknowledgements WHERE notification_id = ? ORDER BY issued_at DESC')
+    .prepare('SELECT * FROM exam_acknowledgements WHERE notification_id = ? ORDER BY issued_at DESC, rowid DESC')
     .all(notificationId) as unknown as Array<Record<string, unknown>>;
   const all = rows.map(serializeAcknowledgementRow);
   const visible = all.filter((a) => !a.hiddenAt);
@@ -1988,7 +2095,8 @@ export function attachExamFeeToRegistration(params: {
     if (nextReg) regResult = nextReg;
   });
 
-  refreshExamFeeClassifications();
+  refreshExamFeeClassifications([params.examFeeId]);
+  recordNotificationPaymentDelta(String(reg.notification_id), [String(reg.student_id)]);
 
   const savedAllocRaw = db
     .prepare('SELECT * FROM exam_fee_allocations WHERE id = ?')
@@ -2099,7 +2207,8 @@ export function unlinkExamFeeAllocation(params: {
     if (nextReg) regResult = nextReg;
   });
 
-  refreshExamFeeClassifications();
+  refreshExamFeeClassifications([String(before.exam_fee_id)]);
+  recordNotificationPaymentDelta(String(before.notification_id), [String(before.student_id)]);
 
   const afterRaw = db
     .prepare('SELECT * FROM exam_fee_allocations WHERE id = ?')
@@ -4094,9 +4203,15 @@ export function reconcileOpenNotificationsForFeePush(params: {
   actorUsername?: string;
 }): number {
   const actorUsername = params.actorUsername || 'fee-counter';
+  const cleanMatchedIds = Array.from(
+    new Set((params.matchedStudentIds || []).map((id) => String(id || '').trim()).filter(Boolean)),
+  );
   const openNotifications = getAllExamNotifications('active').filter((n) => n.status === 'open');
   if (openNotifications.length === 0) {
     refreshExamFeeClassifications(params.feeIds);
+    if (cleanMatchedIds.length > 0) {
+      recordNotificationPaymentDeltaAll(cleanMatchedIds);
+    }
     return 0;
   }
 
@@ -4122,11 +4237,14 @@ export function reconcileOpenNotificationsForFeePush(params: {
     } else {
       const extraTouched = matchFeesFastIntoExistingRegistrations({
         notification: notif,
-        studentIds: params.matchedStudentIds,
+        studentIds: cleanMatchedIds,
         actorUsername,
       });
       for (const fid of extraTouched) {
         touchedFeeIds.add(fid);
+      }
+      if (cleanMatchedIds.length > 0) {
+        recordNotificationPaymentDelta(notif.id, cleanMatchedIds);
       }
     }
   }
@@ -4134,7 +4252,6 @@ export function reconcileOpenNotificationsForFeePush(params: {
   refreshExamFeeClassifications(
     lazyBase ? undefined : Array.from(touchedFeeIds),
   );
-  invalidateNotificationCandidatesCache();
   return openNotifications.length;
 }
 
@@ -4163,6 +4280,770 @@ export function reconcileAllOpenNotificationsForExamFees(
   return rows.length;
 }
 
+function computeCandidatesSummaryFromLists(params: {
+  freshNotif: ExamNotificationRecord;
+  regular: ExamCandidateItem[];
+  arrears: ExamCandidateItem[];
+  combined: CombinedExamCandidate[];
+  allAcknowledgements: ExamAcknowledgementRecord[];
+  visibleAcknowledgements: ExamAcknowledgementRecord[];
+  activeByStudent: Map<string, ExamAcknowledgementRecord>;
+  paymentWindow: ReturnType<typeof computeNotificationPaymentWindow>;
+}): ExamNotificationCandidatesResponse['summary'] {
+  const {
+    freshNotif,
+    regular,
+    arrears,
+    combined,
+    allAcknowledgements,
+    visibleAcknowledgements,
+    activeByStudent,
+  } = params;
+  return {
+    regularCount: regular.length,
+    arrearsCount: arrears.length,
+    missingOptionalCount: regular.filter((c) => c.missingOptionalGroups.length > 0).length,
+    feeConfigured: Boolean(freshNotif.feeSchedule),
+    needsAttentionCount: combined.filter((c) => c.needsAttention).length,
+    regPaidSuppPendingCount: combined.filter((c) => c.pendingBadge === 'Supplementary pending').length,
+    suppPaidRegPendingCount: combined.filter((c) => c.pendingBadge === 'Regular pending').length,
+    acknowledgementCount: activeByStudent.size,
+    needsVerificationCount: combined.filter((c) => c.needsVerification).length,
+    overpaidCount: combined.filter((c) => c.hasOverpaymentWarning).length,
+    ackConflictCount: combined.filter((c) => c.hasAckConflict).length,
+    voidedAckMissingPaymentCount: combined.filter((c) => c.hasVoidedAckMissingPayment).length,
+    hiddenAcknowledgementCount: Math.max(0, allAcknowledgements.length - visibleAcknowledgements.length),
+    outOfWindowMatchCount: combined.filter((c) => c.hasOutOfWindowMatch).length,
+  };
+}
+
+function patchNotificationCandidatesPayloadStudents(params: {
+  entry: CandidatesCacheEntry;
+  notification: ExamNotificationRecord;
+  studentIds: string[];
+  includeHidden: boolean;
+  nextVersion: string;
+}): {
+  payload: ExamNotificationCandidatesResponse;
+  changedStudentIds: string[];
+  changedRegular: ExamCandidateItem[];
+  changedArrears: ExamCandidateItem[];
+  changedCombined: CombinedExamCandidate[];
+} {
+  const { entry, notification, studentIds, includeHidden, nextVersion } = params;
+  const cleanIds = Array.from(new Set(studentIds.filter(Boolean)));
+  const targetSet = new Set(cleanIds);
+  const prevPayload = entry.payload;
+  const freshNotif = getExamNotificationById(notification.id) || prevPayload.notification || notification;
+  const paymentWindow = computeNotificationPaymentWindow(freshNotif);
+
+  const {
+    all: allAcknowledgements,
+    visible: visibleAcknowledgements,
+    activeByStudent,
+    latestVoidedByStudent,
+  } = loadAcknowledgementsForNotification(freshNotif.id);
+  const acknowledgements = includeHidden ? allAcknowledgements : visibleAcknowledgements;
+  const latestReconcileBatch = getLatestReconcileBatchForNotification(freshNotif.id);
+
+  if (cleanIds.length === 0) {
+    const updatedPayload: ExamNotificationCandidatesResponse = {
+      ...prevPayload,
+      notification: freshNotif,
+      acknowledgements,
+      latestReconcileBatch,
+      cacheVersion: nextVersion,
+      deltaSeq: candidatesDeltaSeq,
+      summary: computeCandidatesSummaryFromLists({
+        freshNotif,
+        regular: prevPayload.regular,
+        arrears: prevPayload.arrears,
+        combined: prevPayload.combined || [],
+        allAcknowledgements,
+        visibleAcknowledgements,
+        activeByStudent,
+        paymentWindow,
+      }),
+    };
+    entry.version = nextVersion;
+    entry.deltaSeq = candidatesDeltaSeq;
+    entry.dirtyStudentIds.clear();
+    entry.payload = updatedPayload;
+    return {
+      payload: updatedPayload,
+      changedStudentIds: [],
+      changedRegular: [],
+      changedArrears: [],
+      changedCombined: [],
+    };
+  }
+
+  const placeholders = cleanIds.map(() => '?').join(', ');
+  const regRows = db
+    .prepare(
+      `SELECT * FROM exam_registrations
+       WHERE notification_id = ? AND student_id IN (${placeholders})`,
+    )
+    .all(freshNotif.id, ...cleanIds) as unknown as Array<Record<string, unknown>>;
+
+  const payRows = db
+    .prepare(
+      `SELECT efa.id AS allocation_id, efa.registration_id, efa.exam_fee_id, efa.student_id,
+              efa.allocated_amount, efa.match_mode,
+              ef.payment_ref, ef.receipt_no, ef.receipt_date, ef.fee_head, ef.fee_type,
+              ef.amount AS total_amount, ef.classification AS fee_classification
+       FROM exam_fee_allocations efa
+       INNER JOIN exam_fees ef ON ef.id = efa.exam_fee_id
+       WHERE efa.notification_id = ?
+         AND efa.student_id IN (${placeholders})
+         AND efa.status = 'active'
+         AND ef.deleted_at IS NULL
+         AND COALESCE(ef.classification, '') != 'Ignored'
+       ORDER BY ef.receipt_date ASC, efa.created_at ASC`,
+    )
+    .all(freshNotif.id, ...cleanIds) as unknown as Array<{
+      allocation_id: string;
+      registration_id: string;
+      exam_fee_id: string;
+      student_id: string;
+      allocated_amount: number;
+      match_mode: 'auto' | 'manual';
+      payment_ref: string;
+      receipt_no: string;
+      receipt_date: string;
+      fee_head: ExamFeeHead;
+      fee_type: string;
+      total_amount: number;
+      fee_classification: string;
+    }>;
+
+  const regByKey = new Map<string, Record<string, unknown>>();
+  for (const reg of regRows) {
+    const semKey = Number(reg.semester) || 0;
+    regByKey.set(`${String(reg.student_id)}|${String(reg.kind)}|${semKey}`, reg);
+    if (!regByKey.has(`${String(reg.student_id)}|${String(reg.kind)}`)) {
+      regByKey.set(`${String(reg.student_id)}|${String(reg.kind)}`, reg);
+    }
+  }
+
+  const txByReg = new Map<string, string[]>();
+  const recByReg = new Map<string, string[]>();
+  const allocReceiptsByReg = new Map<string, CandidateAllocatedReceiptItem[]>();
+  const paidByReg = new Map<string, number>();
+  const feeIdsAllocatedHereByStu = new Map<string, Set<string>>();
+
+  for (const p of payRows) {
+    const sid = String(p.student_id);
+    const fSet = feeIdsAllocatedHereByStu.get(sid) || new Set<string>();
+    fSet.add(String(p.exam_fee_id));
+    feeIdsAllocatedHereByStu.set(sid, fSet);
+
+    const allocAmt = Number(p.allocated_amount) || 0;
+    paidByReg.set(
+      p.registration_id,
+      Number(((paidByReg.get(p.registration_id) || 0) + allocAmt).toFixed(2)),
+    );
+    if (p.payment_ref) {
+      const list = txByReg.get(p.registration_id) || [];
+      if (!list.includes(p.payment_ref)) list.push(p.payment_ref);
+      txByReg.set(p.registration_id, list);
+    }
+    if (p.receipt_no) {
+      const list = recByReg.get(p.registration_id) || [];
+      if (!list.includes(p.receipt_no)) list.push(p.receipt_no);
+      recByReg.set(p.registration_id, list);
+    }
+    const rList = allocReceiptsByReg.get(p.registration_id) || [];
+    rList.push({
+      allocationId: String(p.allocation_id),
+      examFeeId: String(p.exam_fee_id),
+      receiptNo: String(p.receipt_no || ''),
+      receiptDate: String(p.receipt_date || ''),
+      paymentRef: String(p.payment_ref || ''),
+      feeHead: p.fee_head,
+      amount: Number(p.total_amount) || 0,
+      allocatedAmount: allocAmt,
+      matchMode: p.match_mode === 'manual' ? 'manual' : 'auto',
+    });
+    allocReceiptsByReg.set(p.registration_id, rList);
+  }
+
+  // Surplus & out-of-window computation strictly for target studentIds
+  const rollsByStuId = new Map<string, string>();
+  const stuIdByRoll = new Map<string, string>();
+  for (const c of prevPayload.combined || []) {
+    if (targetSet.has(c.studentId)) {
+      rollsByStuId.set(c.studentId, c.regNo);
+      const cr = cleanRollMatch(c.regNo);
+      if (cr) stuIdByRoll.set(cr, c.studentId);
+    }
+  }
+  const candDueCheck = new Map<string, { hasRegZeroBalance: boolean; hasSuppZeroBalance: boolean }>();
+  for (const r of regRows) {
+    const sid = String(r.student_id);
+    const due = Number(r.fee_due) || 0;
+    const paid = paidByReg.get(String(r.id)) || 0;
+    const cur = candDueCheck.get(sid) || { hasRegZeroBalance: false, hasSuppZeroBalance: false };
+    if (String(r.kind) === 'Regular' && due - paid <= 0.009) cur.hasRegZeroBalance = true;
+    if (String(r.kind) === 'Supplementary' && due > 0 && due - paid <= 0.009) {
+      cur.hasSuppZeroBalance = true;
+    }
+    candDueCheck.set(sid, cur);
+  }
+
+  const targetRolls = Array.from(stuIdByRoll.keys());
+  const rollPlaceholders = targetRolls.map(() => '?').join(', ');
+  const stuFeeRows = (
+    targetRolls.length > 0
+      ? db
+          .prepare(
+            `SELECT id, matched_student_id, roll_no, fee_head, fee_type, amount, receipt_date
+             FROM exam_fees
+             WHERE deleted_at IS NULL
+               AND classification != 'Ignored'
+               AND (matched_student_id IN (${placeholders})
+                 OR UPPER(REPLACE(roll_no, ' ', '')) IN (${rollPlaceholders}))`,
+          )
+          .all(...cleanIds, ...targetRolls)
+      : db
+          .prepare(
+            `SELECT id, matched_student_id, roll_no, fee_head, fee_type, amount, receipt_date
+             FROM exam_fees
+             WHERE deleted_at IS NULL
+               AND classification != 'Ignored'
+               AND matched_student_id IN (${placeholders})`,
+          )
+          .all(...cleanIds)
+  ) as unknown as Array<{
+    id: string;
+    matched_student_id: string;
+    roll_no: string;
+    fee_head: string;
+    fee_type: string;
+    amount: number;
+    receipt_date: string;
+  }>;
+
+  const usedAllByFee = new Map<string, number>();
+  if (stuFeeRows.length > 0) {
+    const fIds = stuFeeRows.map((f) => String(f.id));
+    const fPh = fIds.map(() => '?').join(', ');
+    const usedRows = db
+      .prepare(
+        `SELECT efa.exam_fee_id, COALESCE(SUM(efa.allocated_amount), 0) AS used_amount
+         FROM exam_fee_allocations efa
+         INNER JOIN exam_notifications en ON en.id = efa.notification_id
+         INNER JOIN exam_fees ef ON ef.id = efa.exam_fee_id
+         WHERE efa.status = 'active' AND en.deleted_at IS NULL AND ef.deleted_at IS NULL
+           AND efa.exam_fee_id IN (${fPh})
+         GROUP BY efa.exam_fee_id`,
+      )
+      .all(...fIds) as unknown as Array<{ exam_fee_id: string; used_amount: number }>;
+    for (const u of usedRows) {
+      usedAllByFee.set(String(u.exam_fee_id), Number(u.used_amount) || 0);
+    }
+  }
+
+  const surplusByStudent = new Map<string, number>();
+  for (const fee of stuFeeRows) {
+    const stuId =
+      (fee.matched_student_id && targetSet.has(fee.matched_student_id)
+        ? fee.matched_student_id
+        : '') || stuIdByRoll.get(cleanRollMatch(fee.roll_no)) || '';
+    if (!stuId || !targetSet.has(stuId)) continue;
+    const totalAmt = Number(fee.amount) || 0;
+    const usedAmt = usedAllByFee.get(fee.id) || 0;
+    const unalloc = Number((totalAmt - usedAmt).toFixed(2));
+    if (unalloc <= 0.009) continue;
+
+    const allocatedHere = feeIdsAllocatedHereByStu.get(stuId)?.has(fee.id) ?? false;
+    const inThisWindow =
+      paymentWindow.isConfigured && isDateInPaymentWindow(fee.receipt_date, paymentWindow);
+    const isSuppReceipt =
+      String(fee.fee_type || '').toLowerCase() === 'supplementary' ||
+      String(fee.fee_head || '').toLowerCase() === 'ug supply fee';
+    const dueInfo = candDueCheck.get(stuId);
+    const matchesSatisfiedKind = isSuppReceipt
+      ? Boolean(dueInfo?.hasSuppZeroBalance)
+      : Boolean(dueInfo?.hasRegZeroBalance);
+
+    if (allocatedHere || (inThisWindow && matchesSatisfiedKind)) {
+      surplusByStudent.set(
+        stuId,
+        Number(((surplusByStudent.get(stuId) || 0) + unalloc).toFixed(2)),
+      );
+    }
+  }
+
+  const latestCleanup = getLatestPaymentCleanupReport();
+  const persistedCleanupConflictMap = new Map<string, string>();
+  if (latestCleanup) {
+    for (const c of latestCleanup.issuedAckConflicts) {
+      if (
+        c.notificationId === freshNotif.id &&
+        targetSet.has(c.studentId) &&
+        activeByStudent.has(c.studentId)
+      ) {
+        const msg = `Issued acknowledgement affected by payment cleanup: ${c.receiptNo || c.allocationId} (${c.reason})`;
+        const prev = persistedCleanupConflictMap.get(c.studentId);
+        persistedCleanupConflictMap.set(c.studentId, prev ? `${prev}; ${msg}` : msg);
+      }
+    }
+  }
+
+  const regByIdMap = new Map<string, Record<string, unknown>>();
+  for (const r of regRows) regByIdMap.set(String(r.id), r);
+
+  const studentOutOfWindow = new Map<string, boolean>();
+  const studentAckConflict = new Map<string, string>();
+  for (const p of payRows) {
+    if (p.match_mode === 'manual') continue;
+    const sid = String(p.student_id);
+    const isProtected = activeByStudent.has(sid);
+    let invalidReason = '';
+    if (String(p.fee_classification || '') === 'Ignored') {
+      invalidReason = 'Receipt is marked Ignored';
+    } else if (!paymentWindow.isConfigured) {
+      invalidReason = 'Notification Apply From payment window is not configured';
+    } else if (!isDateInPaymentWindow(String(p.receipt_date || ''), paymentWindow)) {
+      invalidReason = `Receipt date ${p.receipt_date || 'missing'} is outside Payment Window (${paymentWindow.applyFrom} to ${paymentWindow.endDate})`;
+    }
+    if (invalidReason) {
+      if (isProtected) {
+        if (!studentAckConflict.has(sid)) {
+          studentAckConflict.set(sid, `${p.receipt_no || p.exam_fee_id}: ${invalidReason}`);
+        }
+      } else {
+        studentOutOfWindow.set(sid, true);
+      }
+    }
+  }
+
+  const hydrateCandidate = (item: ExamCandidateItem): ExamCandidateItem => {
+    const activeAck = activeByStudent.get(item.studentId);
+    if (item.kind === 'Regular') {
+      const semKey = item.regularSemester || 0;
+      const reg =
+        regByKey.get(`${item.studentId}|Regular|${semKey}`) ||
+        regByKey.get(`${item.studentId}|Regular`);
+      if (!reg) return item;
+      const regId = String(reg.id);
+      const activePaid = paidByReg.get(regId) || 0;
+      const derivedStatus = deriveComponentStatusFromAllocations({
+        storedStatus: String(reg.status || 'Eligible'),
+        feeDue: item.feeDue ?? (Number(reg.fee_due) || 0),
+        activePaid,
+        hasActiveAck: Boolean(activeAck),
+        isPartialAck: Boolean(activeAck?.isPartial),
+      });
+      return {
+        ...item,
+        registrationId: regId,
+        registrationStatus: derivedStatus,
+        feePaid: activePaid,
+        acknowledgementNo: activeAck?.acknowledgementNo || '',
+        transactionIds: txByReg.get(regId) || [],
+        receiptNos: recByReg.get(regId) || [],
+      };
+    }
+
+    const stuSuppRegs = regRows.filter(
+      (r) => String(r.student_id) === item.studentId && String(r.kind) === 'Supplementary',
+    );
+    if (stuSuppRegs.length === 0) return item;
+    const firstReg = stuSuppRegs[0];
+    const totalPaid = Number(
+      stuSuppRegs.reduce((s, r) => s + (paidByReg.get(String(r.id)) || 0), 0).toFixed(2),
+    );
+    const totalDueSupp = Number(
+      stuSuppRegs.reduce((s, r) => s + (Number(r.fee_due) || 0), 0).toFixed(2),
+    );
+    const allExempt = stuSuppRegs.every((r) => String(r.status) === 'Exempt');
+    const allPaid = stuSuppRegs.every((r) => {
+      const sStatus = deriveComponentStatusFromAllocations({
+        storedStatus: String(r.status || 'Eligible'),
+        feeDue: Number(r.fee_due) || 0,
+        activePaid: paidByReg.get(String(r.id)) || 0,
+        hasActiveAck: Boolean(activeAck),
+        isPartialAck: Boolean(activeAck?.isPartial),
+      });
+      return sStatus === 'Paid' || sStatus === 'Acknowledged' || sStatus === 'Exempt';
+    });
+    const derivedSuppStatus: ExamRegistrationStatus =
+      activeAck && (!activeAck.isPartial || allPaid)
+        ? 'Acknowledged'
+        : allExempt
+          ? 'Exempt'
+          : allPaid && totalDueSupp > 0
+            ? 'Paid'
+            : totalPaid > 0
+              ? 'Partially Paid'
+              : 'Eligible';
+
+    const txSet = new Set<string>();
+    const recSet = new Set<string>();
+    for (const sr of stuSuppRegs) {
+      const rid = String(sr.id);
+      (txByReg.get(rid) || []).forEach((t) => txSet.add(t));
+      (recByReg.get(rid) || []).forEach((rn) => recSet.add(rn));
+    }
+    return {
+      ...item,
+      registrationId: String(firstReg.id),
+      registrationStatus: derivedSuppStatus,
+      feePaid: totalPaid,
+      acknowledgementNo: activeAck?.acknowledgementNo || '',
+      transactionIds: Array.from(txSet),
+      receiptNos: Array.from(recSet),
+    };
+  };
+
+  const changedRegular: ExamCandidateItem[] = [];
+  const nextRegular = prevPayload.regular.map((item) => {
+    if (!targetSet.has(item.studentId)) return item;
+    const nextItem = hydrateCandidate(item);
+    changedRegular.push(nextItem);
+    return nextItem;
+  });
+
+  const changedArrears: ExamCandidateItem[] = [];
+  const nextArrears = prevPayload.arrears.map((item) => {
+    if (!targetSet.has(item.studentId)) return item;
+    const nextItem = hydrateCandidate(item);
+    changedArrears.push(nextItem);
+    return nextItem;
+  });
+
+  const regAllocatedReceiptsByStudentSem = new Map<string, CandidateAllocatedReceiptItem[]>();
+  const suppHydrationByStudentSem = new Map<
+    string,
+    {
+      registrationId: string | null;
+      feePaid: number;
+      status: ExamRegistrationStatus;
+      transactionIds: string[];
+      receiptNos: string[];
+      allocatedReceipts: CandidateAllocatedReceiptItem[];
+    }
+  >();
+
+  for (const reg of regRows) {
+    const regId = String(reg.id);
+    const stuId = String(reg.student_id);
+    const semKey = Number(reg.semester) || 0;
+    if (String(reg.kind) === 'Regular') {
+      regAllocatedReceiptsByStudentSem.set(`${stuId}|${semKey}`, allocReceiptsByReg.get(regId) || []);
+    } else if (String(reg.kind) === 'Supplementary') {
+      const activePaid = paidByReg.get(regId) || 0;
+      const activeAck = activeByStudent.get(stuId);
+      const derivedStatus = deriveComponentStatusFromAllocations({
+        storedStatus: String(reg.status || 'Eligible'),
+        feeDue: Number(reg.fee_due) || 0,
+        activePaid,
+        hasActiveAck: Boolean(activeAck),
+        isPartialAck: Boolean(activeAck?.isPartial),
+      });
+      suppHydrationByStudentSem.set(`${stuId}|${semKey}`, {
+        registrationId: regId,
+        feePaid: activePaid,
+        status: derivedStatus,
+        transactionIds: txByReg.get(regId) || [],
+        receiptNos: recByReg.get(regId) || [],
+        allocatedReceipts: allocReceiptsByReg.get(regId) || [],
+      });
+    }
+  }
+
+  const changedCombined: CombinedExamCandidate[] = [];
+  const nextCombined = (prevPayload.combined || []).map((item) => {
+    if (!targetSet.has(item.studentId)) return item;
+    const sid = item.studentId;
+    const ack = activeByStudent.get(sid) || null;
+    const voidedAck = !ack ? latestVoidedByStudent.get(sid) || null : null;
+
+    const regularComponents = item.regularComponents.map((rc) => {
+      const reg =
+        regByKey.get(`${sid}|Regular|${rc.semester}`) || regByKey.get(`${sid}|Regular`);
+      const regId = reg ? String(reg.id) : rc.registrationId;
+      const feeDue = rc.feeDue;
+      const feePaid = regId ? paidByReg.get(regId) || 0 : 0;
+      const balance = Math.max(0, Number((feeDue - feePaid).toFixed(2)));
+      let compStatus: ExamRegistrationStatus = reg
+        ? deriveComponentStatusFromAllocations({
+            storedStatus: String(reg.status || 'Eligible'),
+            feeDue,
+            activePaid: feePaid,
+            hasActiveAck: Boolean(ack),
+            isPartialAck: Boolean(ack?.isPartial),
+          })
+        : rc.registrationStatus;
+      if (compStatus !== 'Exempt' && compStatus !== 'Withdrawn' && compStatus !== 'Acknowledged') {
+        compStatus = feeDue > 0 && feePaid >= feeDue ? 'Paid' : feePaid > 0 ? 'Partially Paid' : 'Eligible';
+      }
+      return {
+        ...rc,
+        registrationId: regId,
+        feePaid,
+        balance,
+        registrationStatus: compStatus,
+        transactionIds: regId ? txByReg.get(regId) || [] : [],
+        receiptNos: regId ? recByReg.get(regId) || [] : [],
+        allocatedReceipts: regAllocatedReceiptsByStudentSem.get(`${sid}|${rc.semester}`) || [],
+      };
+    });
+
+    const supplementaryComponents = item.supplementaryComponents.map((sc) => {
+      const hyd = suppHydrationByStudentSem.get(`${sid}|${sc.semester}`);
+      const selectedCount = sc.selectedPaperCodes.length;
+      const feeDue = sc.feeDue;
+      const feePaid = Number(hyd?.feePaid ?? 0);
+      const balance = Math.max(0, Number((feeDue - feePaid).toFixed(2)));
+      let compStatus: ExamRegistrationStatus = hyd?.status || 'Eligible';
+      if (compStatus !== 'Exempt' && compStatus !== 'Withdrawn' && compStatus !== 'Acknowledged') {
+        if (selectedCount === 0) {
+          compStatus = feePaid > 0 ? 'Paid' : 'Exempt';
+        } else {
+          compStatus =
+            feeDue > 0 && feePaid >= feeDue ? 'Paid' : feePaid > 0 ? 'Partially Paid' : 'Eligible';
+        }
+      }
+      return {
+        ...sc,
+        registrationId: hyd?.registrationId ?? sc.registrationId,
+        feePaid,
+        balance,
+        registrationStatus: compStatus,
+        transactionIds: hyd?.transactionIds || [],
+        receiptNos: hyd?.receiptNos || [],
+        allocatedReceipts: hyd?.allocatedReceipts || [],
+      };
+    });
+
+    const totalDue = Number(
+      (
+        regularComponents.reduce((s, c) => s + c.feeDue, 0) +
+        supplementaryComponents.reduce((s, c) => s + c.feeDue, 0)
+      ).toFixed(2),
+    );
+    const totalPaid = Number(
+      (
+        regularComponents.reduce((s, c) => s + c.feePaid, 0) +
+        supplementaryComponents.reduce((s, c) => s + c.feePaid, 0)
+      ).toFixed(2),
+    );
+    const totalBalance = Math.max(0, Number((totalDue - totalPaid).toFixed(2)));
+
+    const activeRegComps = regularComponents.filter((c) => c.registrationStatus !== 'Withdrawn');
+    const activeSuppComps = supplementaryComponents.filter(
+      (c) =>
+        c.registrationStatus !== 'Withdrawn' &&
+        (c.selectedPaperCodes.length > 0 || c.feeDue > 0 || c.feePaid > 0),
+    );
+    const hasRegular = activeRegComps.length > 0;
+    const hasSupplementary = activeSuppComps.length > 0;
+    const regPaid =
+      hasRegular && activeRegComps.every((c) => isComponentPaidStatus(c.registrationStatus));
+    const regPending =
+      hasRegular && activeRegComps.some((c) => !isComponentPaidStatus(c.registrationStatus));
+    const suppPaid =
+      hasSupplementary && activeSuppComps.every((c) => isComponentPaidStatus(c.registrationStatus));
+    const suppPending =
+      hasSupplementary && activeSuppComps.some((c) => !isComponentPaidStatus(c.registrationStatus));
+
+    let pendingBadge: CombinedExamCandidate['pendingBadge'] = null;
+    if (regPaid && suppPending) pendingBadge = 'Supplementary pending';
+    else if (suppPaid && regPending) pendingBadge = 'Regular pending';
+    else if (regPending && suppPending) pendingBadge = 'Both pending';
+    else if (totalPaid > 0 && totalBalance > 0) pendingBadge = 'Partially paid';
+
+    const everyActiveCompPaid = (!hasRegular || regPaid) && (!hasSupplementary || suppPaid);
+    const overallStatus: CombinedExamCandidate['overallStatus'] = everyActiveCompPaid
+      ? ack && ack.status === 'Issued'
+        ? 'Acknowledged'
+        : 'Paid'
+      : 'Not Paid';
+
+    const txSet = new Set<string>();
+    const recSet = new Set<string>();
+    for (const rc of regularComponents) {
+      rc.transactionIds.forEach((t) => txSet.add(t));
+      rc.receiptNos.forEach((r) => recSet.add(r));
+    }
+    for (const sc of supplementaryComponents) {
+      sc.transactionIds.forEach((t) => txSet.add(t));
+      sc.receiptNos.forEach((r) => recSet.add(r));
+    }
+
+    const unallocatedSurplusAmount = Number((surplusByStudent.get(sid) || 0).toFixed(2));
+    const hasOverpaymentWarning = unallocatedSurplusAmount > 0.009;
+    const ackConflictReason =
+      studentAckConflict.get(sid) || persistedCleanupConflictMap.get(sid) || '';
+    const hasAckConflict = Boolean(ackConflictReason);
+    const hasOutOfWindowMatch = Boolean(studentOutOfWindow.get(sid));
+    const hasVoidedAckMissingPayment = Boolean(!ack && voidedAck && !everyActiveCompPaid);
+
+    const needsAttentionReasons: string[] = [];
+    if (pendingBadge) needsAttentionReasons.push(pendingBadge);
+    if (item.needsVerification) needsAttentionReasons.push('Verify optional paper');
+    if (regularComponents.some((rc) => rc.missingOptionalGroups.length > 0)) {
+      needsAttentionReasons.push('Missing optional paper choice');
+    }
+    if (hasOverpaymentWarning) needsAttentionReasons.push('Unallocated / Overpaid');
+    if (hasAckConflict) needsAttentionReasons.push('Issued Ack Conflict');
+    if (hasVoidedAckMissingPayment) {
+      needsAttentionReasons.push('Acknowledgement voided - payment missing');
+    }
+    if (hasOutOfWindowMatch) {
+      needsAttentionReasons.push('Out-of-Window Match (Reconcile needed)');
+    }
+
+    const nextCombinedItem: CombinedExamCandidate = {
+      ...item,
+      hasRegular,
+      hasSupplementary,
+      regularComponents,
+      regularComponent: regularComponents[0] || null,
+      supplementaryComponents,
+      feeDue: totalDue,
+      feePaid: totalPaid,
+      balance: totalBalance,
+      overallStatus,
+      pendingBadge,
+      needsAttention: needsAttentionReasons.length > 0,
+      hasOverpaymentWarning,
+      unallocatedSurplusAmount,
+      hasAckConflict,
+      ackConflictReason,
+      hasVoidedAckMissingPayment,
+      hasOutOfWindowMatch,
+      needsAttentionReasons,
+      acknowledgement: ack,
+      voidedAcknowledgement: voidedAck,
+      acknowledgementNo: ack?.acknowledgementNo || '',
+      transactionIds: Array.from(txSet),
+      receiptNos: Array.from(recSet),
+    };
+    changedCombined.push(nextCombinedItem);
+    return nextCombinedItem;
+  });
+
+  const updatedPayload: ExamNotificationCandidatesResponse = {
+    ...prevPayload,
+    notification: freshNotif,
+    regular: nextRegular,
+    arrears: nextArrears,
+    combined: nextCombined,
+    acknowledgements,
+    latestReconcileBatch,
+    cacheVersion: nextVersion,
+    deltaSeq: candidatesDeltaSeq,
+    summary: computeCandidatesSummaryFromLists({
+      freshNotif,
+      regular: nextRegular,
+      arrears: nextArrears,
+      combined: nextCombined,
+      allAcknowledgements,
+      visibleAcknowledgements,
+      activeByStudent,
+      paymentWindow,
+    }),
+  };
+
+  entry.version = nextVersion;
+  entry.deltaSeq = candidatesDeltaSeq;
+  entry.dirtyStudentIds.clear();
+  entry.payload = updatedPayload;
+
+  return {
+    payload: updatedPayload,
+    changedStudentIds: cleanIds,
+    changedRegular,
+    changedArrears,
+    changedCombined,
+  };
+}
+
+export function getCandidatesDeltaOrFullResponse(
+  notification: ExamNotificationRecord,
+  opts: {
+    knownVersion?: string;
+    sinceSeq?: number;
+    includeHiddenAcknowledgements?: boolean;
+    forceSync?: boolean;
+  },
+):
+  | { kind: 'unchanged'; version: string; deltaSeq: number }
+  | {
+      kind: 'delta';
+      cacheVersion: string;
+      deltaSeq: number;
+      changedStudentIds: string[];
+      changedRegular: ExamCandidateItem[];
+      changedArrears: ExamCandidateItem[];
+      changedCombined: CombinedExamCandidate[];
+      acknowledgements: ExamAcknowledgementRecord[];
+      summary: ExamNotificationCandidatesResponse['summary'];
+      latestReconcileBatch: ReconcileBatchSummary | null;
+    }
+  | { kind: 'full'; payload: ExamNotificationCandidatesResponse } {
+  const includeHidden = Boolean(opts.includeHiddenAcknowledgements);
+  const state = computeCandidatesStateParts(notification.id, includeHidden);
+
+  if (!opts.forceSync && opts.knownVersion && opts.knownVersion === state.version) {
+    return { kind: 'unchanged', version: state.version, deltaSeq: candidatesDeltaSeq };
+  }
+
+  const cacheKey = `${notification.id}:${includeHidden ? '1' : '0'}`;
+  const cached = candidatesPayloadCache.get(cacheKey);
+  const sinceSeq = Number(opts.sinceSeq || 0);
+
+  if (
+    !opts.forceSync &&
+    sinceSeq > 0 &&
+    sinceSeq >= candidatesStructuralResetSeq &&
+    cached &&
+    cached.structuralVersion === state.structuralVersion
+  ) {
+    const clientChangedIds = new Set<string>();
+    for (const d of candidatesDeltaLog) {
+      if (d.seq > sinceSeq && d.notificationId === notification.id) {
+        for (const sid of d.studentIds) clientChangedIds.add(sid);
+      }
+    }
+    const serverDirtyIds = Array.from(
+      new Set([...cached.dirtyStudentIds, ...clientChangedIds]),
+    );
+    if (serverDirtyIds.length > 0 && serverDirtyIds.length <= 60) {
+      const patched = patchNotificationCandidatesPayloadStudents({
+        entry: cached,
+        notification,
+        studentIds: serverDirtyIds,
+        includeHidden,
+        nextVersion: state.version,
+      });
+      const wanted = new Set(clientChangedIds.size > 0 ? clientChangedIds : serverDirtyIds);
+      return {
+        kind: 'delta',
+        cacheVersion: patched.payload.cacheVersion || state.version,
+        deltaSeq: candidatesDeltaSeq,
+        changedStudentIds: Array.from(wanted),
+        changedRegular: patched.payload.regular.filter((r) => wanted.has(r.studentId)),
+        changedArrears: patched.payload.arrears.filter((a) => wanted.has(a.studentId)),
+        changedCombined: (patched.payload.combined || []).filter((c) => wanted.has(c.studentId)),
+        acknowledgements: patched.payload.acknowledgements || [],
+        summary: patched.payload.summary,
+        latestReconcileBatch: patched.payload.latestReconcileBatch ?? null,
+      };
+    }
+  }
+
+  const payload = buildNotificationCandidatesPayload(notification, {
+    includeHiddenAcknowledgements: includeHidden,
+    forceRefresh: opts.forceSync,
+  });
+  return { kind: 'full', payload };
+}
+
 export function buildNotificationCandidatesPayload(
   notification: ExamNotificationRecord,
   opts?: {
@@ -4175,10 +5056,25 @@ export function buildNotificationCandidatesPayload(
   const cacheKey = `${notification.id}:${includeHidden ? '1' : '0'}`;
 
   if (!opts?.forceRefresh) {
-    const versionBefore = computeCandidatesStateVersion(notification.id, includeHidden);
+    const stateBefore = computeCandidatesStateParts(notification.id, includeHidden);
     const cached = candidatesPayloadCache.get(cacheKey);
-    if (cached && cached.version === versionBefore) {
-      return cached.payload;
+    if (cached) {
+      if (cached.version === stateBefore.version && cached.dirtyStudentIds.size === 0) {
+        return cached.payload;
+      }
+      if (
+        cached.structuralVersion === stateBefore.structuralVersion &&
+        cached.dirtyStudentIds.size > 0 &&
+        cached.dirtyStudentIds.size <= 60
+      ) {
+        return patchNotificationCandidatesPayloadStudents({
+          entry: cached,
+          notification,
+          studentIds: Array.from(cached.dirtyStudentIds),
+          includeHidden,
+          nextVersion: stateBefore.version,
+        }).payload;
+      }
     }
   }
 
@@ -4595,7 +5491,7 @@ export function buildNotificationCandidatesPayload(
   const missingApplyFromWarning = !String(freshNotif.applyFrom || '').trim() || !paymentWindow.isConfigured;
   const latestReconcileBatch = getLatestReconcileBatchForNotification(freshNotif.id);
 
-  const cacheVersion = computeCandidatesStateVersion(freshNotif.id, includeHidden);
+  const stateAfter = computeCandidatesStateParts(freshNotif.id, includeHidden);
   const payload: ExamNotificationCandidatesResponse = {
     notification: freshNotif,
     regular: assembled.regular,
@@ -4604,7 +5500,8 @@ export function buildNotificationCandidatesPayload(
     acknowledgements,
     missingApplyFromWarning,
     latestReconcileBatch,
-    cacheVersion,
+    cacheVersion: stateAfter.version,
+    deltaSeq: candidatesDeltaSeq,
     summary: {
       regularCount: assembled.regular.length,
       arrearsCount: assembled.arrears.length,
@@ -4627,7 +5524,13 @@ export function buildNotificationCandidatesPayload(
     const firstKey = candidatesPayloadCache.keys().next().value;
     if (firstKey) candidatesPayloadCache.delete(firstKey);
   }
-  candidatesPayloadCache.set(cacheKey, { version: cacheVersion, payload });
+  candidatesPayloadCache.set(cacheKey, {
+    version: stateAfter.version,
+    structuralVersion: stateAfter.structuralVersion,
+    deltaSeq: candidatesDeltaSeq,
+    dirtyStudentIds: new Set<string>(),
+    payload,
+  });
   return payload;
 }
 
@@ -5059,6 +5962,7 @@ export function issueNotificationAcknowledgement(params: {
     reason: isPartial ? cleanReason : cleanReason || undefined,
     ipAddress,
   });
+  recordNotificationPaymentDelta(notificationId, [studentId]);
 
   return ack;
 }
@@ -5265,6 +6169,7 @@ export function hideDraftOrPartialAcknowledgement(params: {
     reason: cleanReason,
     ipAddress: params.ipAddress ?? null,
   });
+  recordNotificationPaymentDelta(params.notificationId, [before.studentId]);
 
   return { hidden };
 }
@@ -6241,7 +7146,8 @@ function renderPublicVerifyHtml(codeInput: string): { statusCode: number; html: 
     studentName = '';
   }
 
-  const notifTitle = String(row.notification_title || ack.notificationId);
+  const rawNotifTitle = String(row.notification_title || ack.notificationId);
+  const notifTitle = stripBbaFromText(rawNotifTitle) || rawNotifTitle;
   const sessionLabel = String(row.session_label || '');
   const course = String(row.student_course || '');
   const batch = String(row.student_batch || '');
@@ -6340,6 +7246,70 @@ export function registerPublicVerifyRoutes(app: Express): void {
   });
 }
 
+export function cleanupBbaFromNotifications(): number {
+  const rows = db
+    .prepare(
+      `SELECT id, title, semesters_by_programme_json, extra_supplementary_json,
+              optional_papers_by_target_json, last_chance_rules_json
+       FROM exam_notifications`,
+    )
+    .all() as unknown as Array<Record<string, unknown>>;
+  if (rows.length === 0) return 0;
+
+  let updatedCount = 0;
+  const upd = db.prepare(
+    `UPDATE exam_notifications
+     SET title = ?,
+         semesters_by_programme_json = ?,
+         extra_supplementary_json = ?,
+         optional_papers_by_target_json = ?,
+         last_chance_rules_json = ?
+     WHERE id = ?`,
+  );
+  runInTransaction(() => {
+    for (const row of rows) {
+      const oldTitle = String(row.title || '');
+      const cleanTitle = stripBbaFromText(oldTitle) || oldTitle;
+
+      const semsRaw = safeJsonParse<Record<string, unknown>>(row.semesters_by_programme_json, {});
+      const cleanSems = {
+        LLB: sanitizeSemesterArray(semsRaw.LLB, 6),
+        BALLB: sanitizeSemesterArray(semsRaw.BALLB, 10),
+        BBALLB: [],
+      };
+      const cleanSemsJson = JSON.stringify(cleanSems);
+
+      const extraRaw = safeJsonParse<Record<string, unknown>>(row.extra_supplementary_json, {});
+      const cleanExtra = {
+        LLB: sanitizeSemesterArray(extraRaw.LLB, 6),
+        BALLB: sanitizeSemesterArray(extraRaw.BALLB, 10),
+        BBALLB: [],
+      };
+      const cleanExtraJson = JSON.stringify(cleanExtra);
+
+      const optRaw = safeJsonParse<Record<string, unknown>>(row.optional_papers_by_target_json, {});
+      const cleanOpt = sanitizeOptionalPapersMap(optRaw);
+      const cleanOptJson = JSON.stringify(cleanOpt);
+
+      const lcRaw = safeJsonParse<unknown[]>(row.last_chance_rules_json, []);
+      const cleanLc = sanitizeLastChanceRules(lcRaw);
+      const cleanLcJson = JSON.stringify(cleanLc);
+
+      if (
+        cleanTitle !== oldTitle ||
+        cleanSemsJson !== String(row.semesters_by_programme_json || '') ||
+        cleanExtraJson !== String(row.extra_supplementary_json || '') ||
+        cleanOptJson !== String(row.optional_papers_by_target_json || '') ||
+        cleanLcJson !== String(row.last_chance_rules_json || '')
+      ) {
+        upd.run(cleanTitle, cleanSemsJson, cleanExtraJson, cleanOptJson, cleanLcJson, String(row.id));
+        updatedCount += 1;
+      }
+    }
+  });
+  return updatedCount;
+}
+
 export function registerExamNotificationRoutes({
   app,
   requireAuth,
@@ -6348,6 +7318,11 @@ export function registerExamNotificationRoutes({
   verifyExamFeeApiKey,
 }: RegisterExamNotificationRoutesOptions): void {
   registerPublicVerifyRoutes(app);
+  try {
+    cleanupBbaFromNotifications();
+  } catch (err) {
+    console.error('[ExamNotifications] BBA title cleanup error:', err);
+  }
   try {
     runOneTimePaymentCleanupMigration();
   } catch (err) {
@@ -6736,12 +7711,12 @@ export function registerExamNotificationRoutes({
     const semestersByProgramme = {
       LLB: sanitizeSemesterArray(semsRaw.LLB, 6),
       BALLB: sanitizeSemesterArray(semsRaw.BALLB, 10),
-      BBALLB: sanitizeSemesterArray(semsRaw.BBALLB, 10),
+      BBALLB: [],
     };
     const extraSupplementaryByProgramme = {
       LLB: sanitizeSemesterArray(extraRaw.LLB, 6),
       BALLB: sanitizeSemesterArray(extraRaw.BALLB, 10),
-      BBALLB: sanitizeSemesterArray(extraRaw.BBALLB, 10),
+      BBALLB: [],
     };
     const lastChanceRules = sanitizeLastChanceRules(body.lastChanceRules);
 
@@ -6772,7 +7747,7 @@ export function registerExamNotificationRoutes({
     const body = (req.body || {}) as Record<string, unknown>;
 
     const reference = safeTruncate(body.reference, 80);
-    const title = safeTruncate(body.title, 200);
+    const title = stripBbaFromText(safeTruncate(body.title, 200)) || safeTruncate(body.title, 200);
     const sessionLabel = safeTruncate(body.sessionLabel, 60);
 
     if (!title) {
@@ -6785,25 +7760,23 @@ export function registerExamNotificationRoutes({
     const semsByProg = {
       LLB: sanitizeSemesterArray(semsRaw.LLB, 6),
       BALLB: sanitizeSemesterArray(semsRaw.BALLB, 10),
-      BBALLB: sanitizeSemesterArray(semsRaw.BBALLB, 10),
+      BBALLB: [],
     };
     const extraSuppByProg = {
       LLB: sanitizeSemesterArray(extraRaw.LLB, 6),
       BALLB: sanitizeSemesterArray(extraRaw.BALLB, 10),
-      BBALLB: sanitizeSemesterArray(extraRaw.BBALLB, 10),
+      BBALLB: [],
     };
 
     if (
       semsByProg.LLB.length === 0 &&
       semsByProg.BALLB.length === 0 &&
-      semsByProg.BBALLB.length === 0 &&
       extraSuppByProg.LLB.length === 0 &&
-      extraSuppByProg.BALLB.length === 0 &&
-      extraSuppByProg.BBALLB.length === 0
+      extraSuppByProg.BALLB.length === 0
     ) {
       res.status(400).json({
         ok: false,
-        error: 'Select at least one semester for LL.B., B.A. LL.B., or BBA.LL.B.',
+        error: 'Select at least one semester for LL.B. or B.A. LL.B..',
       });
       return;
     }
@@ -7036,7 +8009,8 @@ export function registerExamNotificationRoutes({
     const body = (req.body || {}) as Record<string, unknown>;
 
     const reference = safeTruncate(body.reference ?? existingRow.reference_no, 80);
-    const title = safeTruncate(body.title ?? existingRow.title, 200);
+    const rawPutTitle = safeTruncate(body.title ?? existingRow.title, 200);
+    const title = stripBbaFromText(rawPutTitle) || rawPutTitle;
     const sessionLabel = safeTruncate(
       body.sessionLabel ?? existingRow.session_label ?? existingRow.exam_session,
       60,
@@ -7055,20 +8029,18 @@ export function registerExamNotificationRoutes({
     const semsByProg = {
       LLB: sanitizeSemesterArray(semsRaw.LLB, 6),
       BALLB: sanitizeSemesterArray(semsRaw.BALLB, 10),
-      BBALLB: sanitizeSemesterArray(semsRaw.BBALLB, 10),
+      BBALLB: [],
     };
     const extraSuppByProg = {
       LLB: sanitizeSemesterArray(extraRaw.LLB, 6),
       BALLB: sanitizeSemesterArray(extraRaw.BALLB, 10),
-      BBALLB: sanitizeSemesterArray(extraRaw.BBALLB, 10),
+      BBALLB: [],
     };
     if (
       semsByProg.LLB.length === 0 &&
       semsByProg.BALLB.length === 0 &&
-      semsByProg.BBALLB.length === 0 &&
       extraSuppByProg.LLB.length === 0 &&
-      extraSuppByProg.BALLB.length === 0 &&
-      extraSuppByProg.BBALLB.length === 0
+      extraSuppByProg.BALLB.length === 0
     ) {
       res.status(400).json({ ok: false, error: 'Select at least one semester.' });
       return;
@@ -8033,20 +9005,37 @@ export function registerExamNotificationRoutes({
     const forceSync =
       req.query.force_sync === '1' || req.query.force_sync === 'true';
     const knownVersion = safeTruncate(req.query.known_version, 40);
+    const sinceSeq = Number(req.query.since_seq || 0);
 
-    if (!forceSync && knownVersion) {
-      const currentVersion = computeCandidatesStateVersion(notification.id, includeHidden);
-      if (currentVersion === knownVersion) {
-        res.json({ ok: true, unchanged: true, version: currentVersion });
-        return;
-      }
+    const outcome = getCandidatesDeltaOrFullResponse(notification, {
+      knownVersion,
+      sinceSeq: Number.isFinite(sinceSeq) ? sinceSeq : 0,
+      includeHiddenAcknowledgements: includeHidden,
+      forceSync,
+    });
+
+    if (outcome.kind === 'unchanged') {
+      res.json({ ok: true, unchanged: true, version: outcome.version, deltaSeq: outcome.deltaSeq });
+      return;
+    }
+    if (outcome.kind === 'delta') {
+      res.json({
+        ok: true,
+        mode: 'delta',
+        cacheVersion: outcome.cacheVersion,
+        deltaSeq: outcome.deltaSeq,
+        changedStudentIds: outcome.changedStudentIds,
+        changedRegular: outcome.changedRegular,
+        changedArrears: outcome.changedArrears,
+        changedCombined: outcome.changedCombined,
+        acknowledgements: outcome.acknowledgements,
+        summary: outcome.summary,
+        latestReconcileBatch: outcome.latestReconcileBatch,
+      });
+      return;
     }
 
-    const payload = buildNotificationCandidatesPayload(notification, {
-      includeHiddenAcknowledgements: includeHidden,
-      forceRefresh: forceSync,
-    });
-    res.json({ ok: true, ...payload });
+    res.json({ ok: true, mode: 'full', ...outcome.payload });
   });
 
   app.put(

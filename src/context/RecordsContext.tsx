@@ -4927,7 +4927,9 @@ export const RecordsProvider: React.FC<{ children: React.ReactNode }> = ({ child
       const forceRefresh = Boolean(options?.forceRefresh);
       const cacheKey = `${notificationId}:${includeHidden ? '1' : '0'}`;
       const cached = !forceRefresh ? candidatesCacheRef.current.get(cacheKey) : undefined;
-      const flightKey = `${cacheKey}:${forceRefresh ? 'force' : cached?.cacheVersion || 'fresh'}`;
+      const flightKey = `${cacheKey}:${
+        forceRefresh ? 'force' : `${cached?.cacheVersion || 'fresh'}:${cached?.deltaSeq ?? 0}`
+      }`;
 
       const existingFlight = candidatesInFlightRef.current.get(flightKey);
       if (existingFlight) {
@@ -4940,15 +4942,81 @@ export const RecordsProvider: React.FC<{ children: React.ReactNode }> = ({ child
         params.set('force_sync', '1');
       } else if (cached?.cacheVersion) {
         params.set('known_version', cached.cacheVersion);
+        if (typeof cached.deltaSeq === 'number') {
+          params.set('since_seq', String(cached.deltaSeq));
+        }
       }
       const qs = params.toString() ? `?${params.toString()}` : '';
 
-      const reqPromise = apiFetch<
-        ExamNotificationCandidatesResponse & { unchanged?: boolean; version?: string }
-      >(`/api/exam-notifications/${encodeURIComponent(notificationId)}/candidates${qs}`)
+      type CandidatesApiResp = ExamNotificationCandidatesResponse & {
+        unchanged?: boolean;
+        version?: string;
+        mode?: 'full' | 'delta';
+        deltaSeq?: number;
+        changedStudentIds?: string[];
+        changedRegular?: ExamNotificationCandidatesResponse['regular'];
+        changedArrears?: ExamNotificationCandidatesResponse['arrears'];
+        changedCombined?: ExamNotificationCandidatesResponse['combined'];
+      };
+
+      const mergeByStudent = <T extends { studentId: string }>(
+        prevList: T[],
+        changedSet: Set<string>,
+        replacements: T[],
+      ): T[] => {
+        if (changedSet.size === 0 && replacements.length === 0) return prevList;
+        const replMap = new Map<string, T>();
+        for (const r of replacements) replMap.set(r.studentId, r);
+        const seen = new Set<string>();
+        const next: T[] = [];
+        for (const item of prevList) {
+          if (changedSet.has(item.studentId)) {
+            const updated = replMap.get(item.studentId);
+            if (updated) {
+              next.push(updated);
+              seen.add(item.studentId);
+            }
+          } else {
+            next.push(item);
+            seen.add(item.studentId);
+          }
+        }
+        for (const r of replacements) {
+          if (!seen.has(r.studentId)) {
+            next.push(r);
+          }
+        }
+        return next;
+      };
+
+      const reqPromise = apiFetch<CandidatesApiResp>(
+        `/api/exam-notifications/${encodeURIComponent(notificationId)}/candidates${qs}`,
+      )
         .then((resp) => {
           if (resp.unchanged && cached) {
+            if (typeof resp.deltaSeq === 'number' && resp.deltaSeq !== cached.deltaSeq) {
+              cached.deltaSeq = resp.deltaSeq;
+            }
             return cached;
+          }
+          if (resp.mode === 'delta' && cached) {
+            const changedSet = new Set(resp.changedStudentIds || []);
+            const merged: ExamNotificationCandidatesResponse = {
+              ...cached,
+              regular: mergeByStudent(cached.regular, changedSet, resp.changedRegular || []),
+              arrears: mergeByStudent(cached.arrears, changedSet, resp.changedArrears || []),
+              combined: mergeByStudent(cached.combined || [], changedSet, resp.changedCombined || []),
+              acknowledgements: resp.acknowledgements ?? cached.acknowledgements,
+              summary: resp.summary ?? cached.summary,
+              latestReconcileBatch:
+                resp.latestReconcileBatch !== undefined
+                  ? resp.latestReconcileBatch
+                  : cached.latestReconcileBatch,
+              cacheVersion: resp.cacheVersion ?? cached.cacheVersion,
+              deltaSeq: resp.deltaSeq ?? cached.deltaSeq,
+            };
+            candidatesCacheRef.current.set(cacheKey, merged);
+            return merged;
           }
           candidatesCacheRef.current.set(cacheKey, resp);
           return resp;
