@@ -2,8 +2,10 @@ import crypto from 'node:crypto';
 import type { Express, NextFunction, Request, Response } from 'express';
 import { db, runInTransaction, writeAuditLog } from './db.ts';
 import {
+  invalidateNotificationCandidatesCache,
   recalculateNotificationRegistrationsFromAllocations,
   reconcileAllOpenNotificationsForExamFees,
+  reconcileOpenNotificationsForFeePush,
   refreshExamFeeClassifications,
 } from './examNotifications.ts';
 import { courseKeyOf, normProgramme } from '../src/data/aknuCatalog.ts';
@@ -825,6 +827,7 @@ export function softDeleteExamFees(params: {
   } catch {
     // Non-fatal
   }
+  invalidateNotificationCandidatesCache();
 
   const affectedStudents: ExamFeeDeletePreviewStudent[] = affectedPairs.map((pair) => {
     const prev = beforeStudentState.get(`${pair.notificationId}|${pair.studentId}`);
@@ -933,6 +936,7 @@ export function restoreExamFee(params: {
   } catch {
     // Non-fatal
   }
+  invalidateNotificationCandidatesCache();
 
   return {
     restoredId: cleanId,
@@ -977,7 +981,30 @@ export function registerExamFeeRoutes({
     res.status(403).json({ ok: false, error: 'Delete or edit permission required for receipt deletion.' });
   };
 
+  const applyFeeCounterCors = (req: Request, res: Response): void => {
+    const origin = String(req.headers.origin || '').trim();
+    if (
+      origin &&
+      (/^https:\/\/(www\.)?rgil\.in$/i.test(origin) ||
+        /^http:\/\/(localhost|127\.0\.0\.1)(:\d+)?$/i.test(origin))
+    ) {
+      res.setHeader('Access-Control-Allow-Origin', origin);
+      res.setHeader('Vary', 'Origin');
+      res.setHeader('Access-Control-Allow-Methods', 'GET, POST, OPTIONS');
+      res.setHeader('Access-Control-Allow-Headers', 'Content-Type, X-API-Key');
+      if (req.headers['access-control-request-private-network'] === 'true') {
+        res.setHeader('Access-Control-Allow-Private-Network', 'true');
+      }
+    }
+  };
+
+  app.options('/api/exam-fees', (req: Request, res: Response) => {
+    applyFeeCounterCors(req, res);
+    res.status(204).end();
+  });
+
   app.post('/api/exam-fees', (req: Request, res: Response) => {
+    applyFeeCounterCors(req, res);
     const authCheck = verifyExamFeeApiKey(req);
     if (!authCheck.ok) {
       res.status(authCheck.status).json({ ok: false, error: authCheck.error });
@@ -1219,13 +1246,21 @@ export function registerExamFeeRoutes({
       let reconciledNotifications = 0;
       if (toUpsert.size > 0) {
         try {
-          reconciledNotifications = reconcileAllOpenNotificationsForExamFees(source);
-          if (reconciledNotifications === 0) {
-            refreshExamFeeClassifications();
+          const upsertedFeeIds: string[] = [];
+          const matchedStudentIds: string[] = [];
+          for (const row of toUpsert.values()) {
+            upsertedFeeIds.push(row.id);
+            if (row.matchedStudentId) matchedStudentIds.push(row.matchedStudentId);
           }
+          reconciledNotifications = reconcileOpenNotificationsForFeePush({
+            feeIds: upsertedFeeIds,
+            matchedStudentIds,
+            actorUsername: source,
+          });
         } catch {
           // Non-fatal: receipts are saved and can be reconciled manually
         }
+        invalidateNotificationCandidatesCache();
       }
 
       res.json({

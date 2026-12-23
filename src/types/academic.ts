@@ -1349,6 +1349,7 @@ export interface ExamNotificationCandidatesResponse {
   acknowledgements?: ExamAcknowledgementRecord[];
   missingApplyFromWarning?: boolean;
   latestReconcileBatch?: ReconcileBatchSummary | null;
+  cacheVersion?: string;
   summary: {
     regularCount: number;
     arrearsCount: number;

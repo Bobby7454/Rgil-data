@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useRecords } from '../context/RecordsContext';
 import { useRouteRestoration } from '../hooks/useRouteRestoration';
 import {
@@ -130,6 +130,8 @@ export const ExamCandidatesPanel: React.FC<ExamCandidatesPanelProps> = ({
     activeStudents,
     batchSemesterProgress,
     hasPermission,
+    examFeesLastSynced,
+    getCachedNotificationCandidates,
     fetchNotificationCandidates,
     fetchCandidatePaymentWhy,
     fetchPaymentCleanupReport,
@@ -200,6 +202,12 @@ export const ExamCandidatesPanel: React.FC<ExamCandidatesPanelProps> = ({
   const [exportingCleanupCsv, setExportingCleanupCsv] = useState(false);
   const cleanupReportOpen = qObj.cleanupReport === '1' || localCleanupModalOpen;
 
+  const activeNotifId =
+    selectedNotificationId ||
+    examNotifications.find((n) => n.status === 'open')?.id ||
+    examNotifications[0]?.id ||
+    '';
+
   const [loading, setLoading] = useState(false);
   const [loadingPreview, setLoadingPreview] = useState(false);
   const [reconciling, setReconciling] = useState(false);
@@ -209,14 +217,11 @@ export const ExamCandidatesPanel: React.FC<ExamCandidatesPanelProps> = ({
   const [undoReason, setUndoReason] = useState('');
   const [undoingBatch, setUndoingBatch] = useState(false);
   const [loadError, setLoadError] = useState<string | null>(null);
-  const [payload, setPayload] = useState<ExamNotificationCandidatesResponse | null>(null);
+  const [payload, setPayload] = useState<ExamNotificationCandidatesResponse | null>(() =>
+    activeNotifId ? getCachedNotificationCandidates(activeNotifId) : null,
+  );
   const [savingSelStuId, setSavingSelStuId] = useState<string | null>(null);
-
-  const activeNotifId =
-    selectedNotificationId ||
-    examNotifications.find((n) => n.status === 'open')?.id ||
-    examNotifications[0]?.id ||
-    '';
+  const lastRevalidateAtRef = useRef<number>(0);
 
   const updateCandidateQuery = useCallback(
     (
@@ -334,26 +339,76 @@ export const ExamCandidatesPanel: React.FC<ExamCandidatesPanelProps> = ({
   const [exceptionReason, setExceptionReason] = useState('');
   const [savingException, setSavingException] = useState(false);
 
-  const loadCandidates = useCallback(async () => {
+  const loadCandidates = useCallback(
+    async (opts?: { forceRefresh?: boolean; silent?: boolean }) => {
+      if (!activeNotifId) {
+        setPayload(null);
+        return;
+      }
+      const forceRefresh = Boolean(opts?.forceRefresh);
+      const cached = !forceRefresh ? getCachedNotificationCandidates(activeNotifId) : null;
+      if (cached && opts?.silent !== true) {
+        setPayload((prev) => (prev === cached ? prev : cached));
+      }
+      const showSpinner = forceRefresh || !cached;
+      if (showSpinner && !opts?.silent) {
+        setLoading(true);
+      }
+      setLoadError(null);
+      try {
+        lastRevalidateAtRef.current = Date.now();
+        const resp = await fetchNotificationCandidates(activeNotifId, { forceRefresh });
+        setPayload((prev) => (prev === resp ? prev : resp));
+      } catch (err) {
+        if (!cached) {
+          setLoadError(err instanceof Error ? err.message : 'Unable to load candidate list.');
+        }
+      } finally {
+        if (showSpinner && !opts?.silent) {
+          setLoading(false);
+        }
+      }
+    },
+    [activeNotifId, fetchNotificationCandidates, getCachedNotificationCandidates],
+  );
+
+  useEffect(() => {
     if (!activeNotifId) {
       setPayload(null);
       return;
     }
-    setLoading(true);
-    setLoadError(null);
-    try {
-      const resp = await fetchNotificationCandidates(activeNotifId);
-      setPayload(resp);
-    } catch (err) {
-      setLoadError(err instanceof Error ? err.message : 'Unable to load candidate list.');
-    } finally {
-      setLoading(false);
+    const cached = getCachedNotificationCandidates(activeNotifId);
+    if (cached) {
+      setPayload((prev) => (prev === cached ? prev : cached));
+      setLoadError(null);
+    } else {
+      setPayload(null);
     }
-  }, [activeNotifId, fetchNotificationCandidates]);
-
-  useEffect(() => {
     void loadCandidates();
-  }, [loadCandidates]);
+  }, [activeNotifId, getCachedNotificationCandidates, loadCandidates]);
+
+  // Keep candidate fee status synced with live fee-counter pushes without reloading on every tab open
+  useEffect(() => {
+    if (!activeNotifId) return;
+    const silentCheck = () => {
+      if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return;
+      const now = Date.now();
+      if (now - lastRevalidateAtRef.current < 4000) return;
+      void loadCandidates({ silent: true });
+    };
+    const onFocus = () => silentCheck();
+    const onVisibility = () => {
+      if (document.visibilityState === 'visible') silentCheck();
+    };
+    window.addEventListener('focus', onFocus);
+    document.addEventListener('visibilitychange', onVisibility);
+    const timer = window.setInterval(silentCheck, 15000);
+    return () => {
+      window.removeEventListener('focus', onFocus);
+      document.removeEventListener('visibilitychange', onVisibility);
+      window.clearInterval(timer);
+    };
+  }, [activeNotifId, examFeesLastSynced, loadCandidates]);
 
   useEffect(() => {
     let cancelled = false;
@@ -1224,7 +1279,7 @@ export const ExamCandidatesPanel: React.FC<ExamCandidatesPanelProps> = ({
             </select>
             <button
               type="button"
-              onClick={() => void loadCandidates()}
+              onClick={() => void loadCandidates({ forceRefresh: true })}
               disabled={loading}
               className="px-3 py-2 rounded-sm border border-light-outline-variant bg-light-surface-container-low font-label text-label-md text-light-primary cursor-pointer disabled:opacity-60"
             >

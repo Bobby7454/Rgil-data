@@ -626,9 +626,14 @@ interface RecordsContextValue {
     },
   ) => Promise<ExamNotificationRecord>;
   fetchNotificationFile: (notificationId: string) => Promise<{ blob: Blob; mimeType: string; fileName: string }>;
-  fetchNotificationCandidates: (
+  getCachedNotificationCandidates: (
     notificationId: string,
     options?: { includeHidden?: boolean },
+  ) => ExamNotificationCandidatesResponse | null;
+  invalidateNotificationCandidatesCache: (notificationId?: string) => void;
+  fetchNotificationCandidates: (
+    notificationId: string,
+    options?: { includeHidden?: boolean; forceRefresh?: boolean },
   ) => Promise<ExamNotificationCandidatesResponse>;
   fetchCandidatePaymentWhy: (
     notificationId: string,
@@ -1032,6 +1037,10 @@ export const RecordsProvider: React.FC<{ children: React.ReactNode }> = ({ child
   const [examFeesLastSynced, setExamFeesLastSynced] = useState<string | null>(null);
   const [examFeesError, setExamFeesError] = useState<string | null>(null);
   const [aknuJob, setAknuJob] = useState<AknuBatchJobStatus | null>(null);
+  const candidatesCacheRef = useRef<Map<string, ExamNotificationCandidatesResponse>>(new Map());
+  const candidatesInFlightRef = useRef<Map<string, Promise<ExamNotificationCandidatesResponse>>>(
+    new Map(),
+  );
 
   const navControllerRef = useRef<NavigationController | null>(null);
   if (!navControllerRef.current) {
@@ -1207,6 +1216,8 @@ export const RecordsProvider: React.FC<{ children: React.ReactNode }> = ({ child
     setExamFeesLastSynced(null);
     setExamFeesError(null);
     setAknuJob(null);
+    candidatesCacheRef.current.clear();
+    candidatesInFlightRef.current.clear();
     // Preserve deep-linked URL/route across session expiry & re-login
   }, []);
 
@@ -3813,18 +3824,52 @@ export const RecordsProvider: React.FC<{ children: React.ReactNode }> = ({ child
     setExamSchedules(resp.exams || []);
   }, [apiFetch]);
 
+  const getCachedNotificationCandidates = useCallback(
+    (
+      notificationId: string,
+      options?: { includeHidden?: boolean },
+    ): ExamNotificationCandidatesResponse | null => {
+      if (!notificationId) return null;
+      const cacheKey = `${notificationId}:${options?.includeHidden ? '1' : '0'}`;
+      return candidatesCacheRef.current.get(cacheKey) ?? null;
+    },
+    [],
+  );
+
+  const invalidateNotificationCandidatesCache = useCallback((notificationId?: string) => {
+    if (notificationId) {
+      candidatesCacheRef.current.delete(`${notificationId}:0`);
+      candidatesCacheRef.current.delete(`${notificationId}:1`);
+      return;
+    }
+    candidatesCacheRef.current.clear();
+  }, []);
+
+  const setCachedNotificationCandidates = useCallback(
+    (
+      notificationId: string,
+      payload: ExamNotificationCandidatesResponse,
+      includeHidden = false,
+    ) => {
+      if (!notificationId || !payload) return;
+      candidatesCacheRef.current.set(`${notificationId}:${includeHidden ? '1' : '0'}`, payload);
+    },
+    [],
+  );
+
   const refreshExamFees = useCallback(async () => {
     try {
       const resp = await apiFetch<{ items: ExamFeeRecord[]; lastSynced?: string | null }>('/api/exam-fees');
       setExamFees(resp.items || []);
       setExamFeesLastSynced(resp.lastSynced ?? null);
       setExamFeesError(null);
+      invalidateNotificationCandidatesCache();
     } catch (err) {
       const msg = err instanceof Error ? err.message : 'Unable to load exam fee records.';
       setExamFeesError(msg);
       throw err;
     }
-  }, [apiFetch]);
+  }, [apiFetch, invalidateNotificationCandidatesCache]);
 
   const fetchExamFeesLedger = useCallback(
     async (
@@ -4364,10 +4409,11 @@ export const RecordsProvider: React.FC<{ children: React.ReactNode }> = ({ child
         { method: 'PUT', body: JSON.stringify(input) },
       );
       setExamNotifications((prev) => prev.map((n) => (n.id === id ? resp.notification : n)));
+      invalidateNotificationCandidatesCache(id);
       showToast(`Updated notification "${resp.notification.title}".`);
       return resp.notification;
     },
-    [apiFetch, hasPermission, showToast],
+    [apiFetch, hasPermission, invalidateNotificationCandidatesCache, showToast],
   );
 
   const updateNotificationOptionalPapers = useCallback(
@@ -4419,6 +4465,7 @@ export const RecordsProvider: React.FC<{ children: React.ReactNode }> = ({ child
       }
       const updatedNotif = json.notification as ExamNotificationRecord;
       setExamNotifications((prev) => prev.map((n) => (n.id === id ? updatedNotif : n)));
+      invalidateNotificationCandidatesCache(id);
       showToast(
         Number(json.voidedCount) > 0
           ? `Optional papers updated (voided ${json.voidedCount} & reissued ${json.reissuedCount} ack).`
@@ -4431,7 +4478,7 @@ export const RecordsProvider: React.FC<{ children: React.ReactNode }> = ({ child
         reissuedCount: number;
       } & ExamNotificationCandidatesResponse;
     },
-    [hasPermission, showToast],
+    [hasPermission, invalidateNotificationCandidatesCache, showToast],
   );
 
   const previewReconcileNotification = useCallback(
@@ -4471,6 +4518,7 @@ export const RecordsProvider: React.FC<{ children: React.ReactNode }> = ({ child
           body: JSON.stringify({ reason }),
         },
       );
+      setCachedNotificationCandidates(notificationId, resp, false);
       void refreshExamFees().catch(() => {});
       showToast(
         resp.batchId
@@ -4479,7 +4527,7 @@ export const RecordsProvider: React.FC<{ children: React.ReactNode }> = ({ child
       );
       return resp;
     },
-    [apiFetch, hasPermission, refreshExamFees, showToast],
+    [apiFetch, hasPermission, refreshExamFees, setCachedNotificationCandidates, showToast],
   );
 
   const undoReconcileBatch = useCallback(
@@ -4613,6 +4661,7 @@ export const RecordsProvider: React.FC<{ children: React.ReactNode }> = ({ child
         method: 'POST',
         body: JSON.stringify(input),
       });
+      setCachedNotificationCandidates(notificationId, resp, false);
       showToast(
         resp.acknowledgement.isPartial
           ? `Issued partial acknowledgement ${resp.acknowledgement.acknowledgementNo}.`
@@ -4620,7 +4669,7 @@ export const RecordsProvider: React.FC<{ children: React.ReactNode }> = ({ child
       );
       return resp;
     },
-    [apiFetch, hasPermission, showToast],
+    [apiFetch, hasPermission, setCachedNotificationCandidates, showToast],
   );
 
   const voidExamAcknowledgement = useCallback(
@@ -4643,6 +4692,7 @@ export const RecordsProvider: React.FC<{ children: React.ReactNode }> = ({ child
         `/api/exam-notifications/${encodeURIComponent(notificationId)}/acknowledgements/${encodeURIComponent(ackId)}/void`,
         { method: 'POST', body: JSON.stringify(input) },
       );
+      setCachedNotificationCandidates(notificationId, resp, false);
       showToast(
         resp.reissued
           ? `Voided ${resp.voided.acknowledgementNo} and reissued ${resp.reissued.acknowledgementNo}.`
@@ -4650,7 +4700,7 @@ export const RecordsProvider: React.FC<{ children: React.ReactNode }> = ({ child
       );
       return resp;
     },
-    [apiFetch, hasPermission, showToast],
+    [apiFetch, hasPermission, setCachedNotificationCandidates, showToast],
   );
 
   const hideDraftAcknowledgement = useCallback(
@@ -4668,10 +4718,11 @@ export const RecordsProvider: React.FC<{ children: React.ReactNode }> = ({ child
         `/api/exam-notifications/${encodeURIComponent(notificationId)}/acknowledgements/${encodeURIComponent(ackId)}/hide-draft`,
         { method: 'POST', body: JSON.stringify(input) },
       );
+      setCachedNotificationCandidates(notificationId, resp, Boolean(input.includeHidden));
       showToast('Draft / partial acknowledgement voided and hidden.');
       return resp;
     },
-    [apiFetch, hasPermission, showToast],
+    [apiFetch, hasPermission, setCachedNotificationCandidates, showToast],
   );
 
   const previewNotificationDelete = useCallback(
@@ -4870,12 +4921,44 @@ export const RecordsProvider: React.FC<{ children: React.ReactNode }> = ({ child
   const fetchNotificationCandidates = useCallback(
     async (
       notificationId: string,
-      options?: { includeHidden?: boolean },
+      options?: { includeHidden?: boolean; forceRefresh?: boolean },
     ): Promise<ExamNotificationCandidatesResponse> => {
-      const qs = options?.includeHidden ? '?include_hidden=1' : '';
-      return apiFetch<ExamNotificationCandidatesResponse>(
-        `/api/exam-notifications/${encodeURIComponent(notificationId)}/candidates${qs}`,
-      );
+      const includeHidden = Boolean(options?.includeHidden);
+      const forceRefresh = Boolean(options?.forceRefresh);
+      const cacheKey = `${notificationId}:${includeHidden ? '1' : '0'}`;
+      const cached = !forceRefresh ? candidatesCacheRef.current.get(cacheKey) : undefined;
+      const flightKey = `${cacheKey}:${forceRefresh ? 'force' : cached?.cacheVersion || 'fresh'}`;
+
+      const existingFlight = candidatesInFlightRef.current.get(flightKey);
+      if (existingFlight) {
+        return existingFlight;
+      }
+
+      const params = new URLSearchParams();
+      if (includeHidden) params.set('include_hidden', '1');
+      if (forceRefresh) {
+        params.set('force_sync', '1');
+      } else if (cached?.cacheVersion) {
+        params.set('known_version', cached.cacheVersion);
+      }
+      const qs = params.toString() ? `?${params.toString()}` : '';
+
+      const reqPromise = apiFetch<
+        ExamNotificationCandidatesResponse & { unchanged?: boolean; version?: string }
+      >(`/api/exam-notifications/${encodeURIComponent(notificationId)}/candidates${qs}`)
+        .then((resp) => {
+          if (resp.unchanged && cached) {
+            return cached;
+          }
+          candidatesCacheRef.current.set(cacheKey, resp);
+          return resp;
+        })
+        .finally(() => {
+          candidatesInFlightRef.current.delete(flightKey);
+        });
+
+      candidatesInFlightRef.current.set(flightKey, reqPromise);
+      return reqPromise;
     },
     [apiFetch],
   );
@@ -4950,12 +5033,16 @@ export const RecordsProvider: React.FC<{ children: React.ReactNode }> = ({ child
         showToast(err.message);
         throw err;
       }
-      return apiFetch<ExamNotificationCandidatesResponse>(
+      const resp = await apiFetch<ExamNotificationCandidatesResponse>(
         `/api/exam-notifications/${encodeURIComponent(notificationId)}/supplementary-selection`,
         { method: 'PUT', body: JSON.stringify(input) },
       );
+      if (resp) {
+        setCachedNotificationCandidates(notificationId, resp, false);
+      }
+      return resp;
     },
-    [apiFetch, hasPermission, showToast],
+    [apiFetch, hasPermission, setCachedNotificationCandidates, showToast],
   );
 
   const setStudentSemesterOverride = useCallback(
@@ -4972,9 +5059,10 @@ export const RecordsProvider: React.FC<{ children: React.ReactNode }> = ({ child
         method: 'PUT',
         body: JSON.stringify(input),
       });
+      invalidateNotificationCandidatesCache();
       showToast(`Saved semester override (Sem ${input.overrideSemester}).`);
     },
-    [apiFetch, hasPermission, showToast],
+    [apiFetch, hasPermission, invalidateNotificationCandidatesCache, showToast],
   );
 
   const clearStudentSemesterOverride = useCallback(
@@ -4988,9 +5076,10 @@ export const RecordsProvider: React.FC<{ children: React.ReactNode }> = ({ child
         method: 'DELETE',
         body: JSON.stringify({ reason }),
       });
+      invalidateNotificationCandidatesCache();
       showToast('Cleared manual semester override.');
     },
-    [apiFetch, hasPermission, showToast],
+    [apiFetch, hasPermission, invalidateNotificationCandidatesCache, showToast],
   );
 
   const setStudentOptionalChoice = useCallback(
@@ -5007,13 +5096,14 @@ export const RecordsProvider: React.FC<{ children: React.ReactNode }> = ({ child
         method: 'PUT',
         body: JSON.stringify(input),
       });
+      invalidateNotificationCandidatesCache();
       showToast(
         input.isException
           ? `Saved optional paper exception (${input.paperCode}).`
           : `Saved optional paper ${input.paperCode}.`,
       );
     },
-    [apiFetch, hasPermission, showToast],
+    [apiFetch, hasPermission, invalidateNotificationCandidatesCache, showToast],
   );
 
   const addStudentArrearAdjustment = useCallback(
@@ -5037,13 +5127,14 @@ export const RecordsProvider: React.FC<{ children: React.ReactNode }> = ({ child
         `/api/exam-notifications/${encodeURIComponent(notificationId)}/arrear-adjustments`,
         { method: 'POST', body: JSON.stringify(input) },
       );
+      invalidateNotificationCandidatesCache(notificationId);
       showToast(
         input.action === 'add'
           ? `Added arrear paper ${input.paperCode}.`
           : `Removed arrear paper ${input.paperCode}.`,
       );
     },
-    [apiFetch, hasPermission, showToast],
+    [apiFetch, hasPermission, invalidateNotificationCandidatesCache, showToast],
   );
 
   const deleteStudentArrearAdjustment = useCallback(
@@ -5057,9 +5148,10 @@ export const RecordsProvider: React.FC<{ children: React.ReactNode }> = ({ child
         `/api/exam-notifications/${encodeURIComponent(notificationId)}/arrear-adjustments/${encodeURIComponent(adjId)}`,
         { method: 'DELETE', body: JSON.stringify({ reason }) },
       );
+      invalidateNotificationCandidatesCache(notificationId);
       showToast('Reverted manual arrear adjustment.');
     },
-    [apiFetch, hasPermission, showToast],
+    [apiFetch, hasPermission, invalidateNotificationCandidatesCache, showToast],
   );
 
   const bulkApplyStudentPatches = useCallback(
@@ -5489,6 +5581,8 @@ export const RecordsProvider: React.FC<{ children: React.ReactNode }> = ({ child
     confirmAdvanceBatches,
     saveNotificationFeeSchedule,
     fetchNotificationFile,
+    getCachedNotificationCandidates,
+    invalidateNotificationCandidatesCache,
     fetchNotificationCandidates,
     fetchCandidatePaymentWhy,
     fetchPaymentCleanupReport,
