@@ -72,8 +72,12 @@ export const BulkUploadView: React.FC = () => {
     setUploadingStudents(true);
     try {
       const rows = await parseSpreadsheetFile(studentFile);
-      const { added, updated } = await bulkImportStudents(rows);
-      setStudentSummary(`Processed ${rows.length} rows: ${added} added, ${updated} updated.`);
+      const { added, updated, skipped } = await bulkImportStudents(rows);
+      setStudentSummary(
+        skipped > 0
+          ? `Processed ${rows.length} rows: ${added} added, ${updated} updated (${skipped} skipped — missing Register Number or Full Name).`
+          : `Processed ${rows.length} rows: ${added} added, ${updated} updated.`,
+      );
       setStudentFile(null);
     } catch (err) {
       const msg = err instanceof Error ? err.message : 'Unable to parse student spreadsheet';

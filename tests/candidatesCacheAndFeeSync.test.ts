@@ -461,3 +461,102 @@ test('Acknowledgement formatting helpers format Indian words, dynamic non-Combin
   assert.ok(cleaned.includes('B.A.L.L.B'));
   assert.ok(cleaned.includes('III & V Semester'));
 });
+
+test('Seminar stays in 6th place even when Semester 5 has an optional paper', async () => {
+  const { sortAckPapers } = await import('../src/utils/acknowledgementFormat.ts');
+  const { buildCandidateListsForNotification, SUBJECT_CATALOG_SEED } = await import(
+    '../src/utils/examLogic.ts'
+  );
+
+  // Even if stored acknowledgement JSON had SEM before 05A, sortAckPapers fixes it to 6th
+  const unsorted = [
+    { paperCode: 'LLB-S5-01', paperName: 'CPC', paperType: 'core' },
+    { paperCode: 'LLB-S5-02', paperName: 'Crimes-II', paperType: 'core' },
+    { paperCode: 'LLB-S5-03', paperName: 'Evidence', paperType: 'core' },
+    { paperCode: 'LLB-S5-04', paperName: 'Insurance Law', paperType: 'core' },
+    { paperCode: 'LLB-S5-SEM', paperName: 'Seminar & Clinical Legal Education', paperType: 'seminar_clinical' },
+    { paperCode: 'LLB-S5-05A', paperName: 'Media Law including Right to Information', paperType: 'optional' },
+  ];
+  const sorted = sortAckPapers(unsorted);
+  assert.deepEqual(
+    sorted.map((p) => p.paperCode),
+    ['LLB-S5-01', 'LLB-S5-02', 'LLB-S5-03', 'LLB-S5-04', 'LLB-S5-05A', 'LLB-S5-SEM'],
+  );
+
+  // Candidate generation for Sem 5 with session optional LLB-S5-05A also puts Seminar 6th
+  const st = makeStudent('stu-249029700001', '249029700001', 'TEST STUDENT');
+  const nowIso = '2026-12-23T10:00:00.000Z';
+  const catalog = SUBJECT_CATALOG_SEED.map((s, idx) => ({
+    ...s,
+    id: `cat-${idx}`,
+    createdAt: nowIso,
+    updatedBy: 'test',
+    updatedAt: nowIso,
+  }));
+  const lists = buildCandidateListsForNotification({
+    notification: {
+      id: 'notif-s5',
+      reference: 'AKNU/S5/2026',
+      title: 'AKNU LL.B. V Semester End Examinations — Dec 2026',
+      sessionLabel: 'Dec 2026',
+      semestersByProgramme: { LLB: [5], BALLB: [] },
+      extraSupplementaryByProgramme: { LLB: [], BALLB: [] },
+      optionalPapersByTarget: { 'LLB:5': 'LLB-S5-05A' },
+      maxArrearYears: 3,
+      maxArrearAttempts: 0,
+      startDate: '2026-12-01',
+      lastDateNoFine: '2026-12-15',
+      lastDateWithFine: '2026-12-20',
+      examStartDate: '2026-12-28',
+      status: 'open',
+      batchesAdvancedAt: '',
+      sourceFileName: '',
+      sourceMimeType: '',
+      sourceFileSize: 0,
+      hasFileCopy: false,
+      feeSchedule: {
+        id: 'fs-1',
+        notificationId: 'notif-s5',
+        regularFeePerSemester: 1000,
+        supplementaryTier1Fee: 300,
+        supplementaryTier2Fee: 600,
+        supplementaryTier3PlusFee: 1000,
+        supplementarySeminarFlatFee: 1000,
+        improvementFee: null,
+        otherFees: [],
+        lateFeeTiers: [],
+        updatedBy: 'test',
+        updatedAt: nowIso,
+      },
+      createdBy: 'test',
+      createdAt: nowIso,
+      updatedAt: nowIso,
+    },
+    students: [st],
+    results: [],
+    catalog,
+    optionalChoices: [],
+    semesterOverrides: [],
+    arrearAdjustments: [],
+    batchProgress: [{
+      id: 'bp-llb-2024',
+      programme: 'LL.B. (3-Year)',
+      courseKey: 'LLB',
+      batch: '2024–27',
+      currentSemester: 5,
+      additionalSemesters: [],
+      highestResultSemester: 4,
+      studentCount: 1,
+      confirmed: true,
+      updatedBy: 'test',
+      updatedAt: nowIso,
+      history: [],
+    }],
+  });
+  assert.equal(lists.regular.length, 1);
+  assert.deepEqual(
+    lists.regular[0].papers.map((p) => p.paperCode),
+    ['LLB-S5-01', 'LLB-S5-02', 'LLB-S5-03', 'LLB-S5-04', 'LLB-S5-05A', 'LLB-S5-SEM'],
+  );
+});
+

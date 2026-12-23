@@ -349,3 +349,49 @@ export function subscribePrintedAcks(onChange: () => void): () => void {
     window.removeEventListener('storage', onStorage);
   };
 }
+
+function isAckSeminarPaper(paper: {
+  paperCode?: string;
+  paperName?: string;
+  paperType?: string;
+}): boolean {
+  if (paper.paperType === 'seminar_clinical') return true;
+  const code = String(paper.paperCode || '').trim().toUpperCase();
+  if (/-SEM$/.test(code) || /\bSEM\b/.test(code)) return true;
+  return /seminar\s*&?\s*clinical/i.test(String(paper.paperName || ''));
+}
+
+function extractAckPaperSlot(paperCode: string): number {
+  const code = String(paperCode || '').trim().toUpperCase();
+  const suffix = /-0?(\d+)[A-Z]?$/.exec(code);
+  if (suffix) return Number(suffix[1]) || 999;
+  const compact = /[A-Z]{2}\d{1,2}(\d{2})[A-Z]?$/.exec(code);
+  if (compact) return Number(compact[1]) || 999;
+  return 999;
+}
+
+/**
+ * Ensures acknowledgement subjects stay in canonical syllabus order, with
+ * Seminar & Clinical Legal Education always placed after theory/optional papers (e.g. 6th).
+ */
+export function sortAckPapers<
+  T extends { paperCode: string; paperName?: string; paperType?: string },
+>(papers: T[]): T[] {
+  return papers
+    .map((p, idx) => ({ p, idx }))
+    .sort((a, b) => {
+      const semA = isAckSeminarPaper(a.p) ? 1 : 0;
+      const semB = isAckSeminarPaper(b.p) ? 1 : 0;
+      if (semA !== semB) return semA - semB;
+
+      const slotA = extractAckPaperSlot(a.p.paperCode);
+      const slotB = extractAckPaperSlot(b.p.paperCode);
+      if (slotA !== slotB) return slotA - slotB;
+
+      const codeCmp = String(a.p.paperCode || '').localeCompare(String(b.p.paperCode || ''));
+      if (codeCmp !== 0) return codeCmp;
+      return a.idx - b.idx;
+    })
+    .map((entry) => entry.p);
+}
+

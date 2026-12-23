@@ -360,13 +360,13 @@ export const STUDENT_FORM_HEADERS: Record<StudentFormField, string> = {
 export const STUDENT_HEADER_RULES: Array<[string, RegExp]> = [
   ['lawcetHallTicket', /^(ap)?lawcethallticket/],
   ['lawcetRank', /lawcetrank/],
-  ['regNo', /^(registernumber|registrationno|registrationnumber|regno|regnumber|rollno|reg)$/],
-  ['fullName', /^(fullnameasperssc|studentname|fullname|name)$/],
-  ['admissionNo', /^admission(no|number)$/],
+  ['regNo', /^(registernumber|registrationno|registrationnumber|regno|regnumber|regdno|regdnumber|universityregisternumber|rollno|reg)$/],
+  ['fullName', /^(fullnameasperssc.*|students?name|nameofthestudent|candidatename|fullname|name)$/],
+  ['admissionNo', /^admission(no|number)/],
   ['gender', /^(gender|sex)$/],
   ['dob', /^(dateofbirth|dob)/],
+  ['aadhaarName', /^(nameasperaa?dhaa?r|aa?dhaa?rname)/],
   ['aadhaarMasked', /^(aadhaar|aadhar)/],
-  ['aadhaarName', /^nameasperaa?dha?r/],
   ['identificationMarks', /^(identificationmar|idmarks)/],
   ['apaarId', /^apaar/],
   ['bloodGroup', /^bloodgroup/],
@@ -379,7 +379,7 @@ export const STUDENT_HEADER_RULES: Array<[string, RegExp]> = [
   ['motherName', /^mothers?name/],
   ['parentMobile', /^(parentmobile|parentphone)/],
   ['occupation', /^(parentoccupation|occupation)/],
-  ['course', /^(course|programme|program)$/],
+  ['course', /^(course|coursename|programme|program)$/],
   ['batch', /^(batch|academicyear|admissionyear)$/],
   ['degreeCourseName', /^nameofthedegreecourse|^degreecourse/],
   ['degreeBranch', /^degreebranch/],
@@ -391,13 +391,13 @@ export const STUDENT_HEADER_RULES: Array<[string, RegExp]> = [
   ['interBoardName', /^(intermediatediplomaboardname|boardname)$/],
   ['interOtherBoardName', /^(intermediatediplomaotherboardname|ifother)/],
   ['interHallTicket', /^intermediatediplomahallticket/],
-  ['interMarks', /^intermediatediplomacgpa/],
+  ['interMarks', /^intermediatediploma(cgpa|marks)/],
   ['interPassedYearMonth', /^intermediatediplomapassedout/],
   ['interInstitution', /^intermediatediplomacollege/],
   ['sscBoardName', /^(10thsscboardname|nameoftheboard)$/],
   ['sscOtherBoardName', /^(10thsscotherboardname|otherthanap)/],
   ['sscHallTicket', /^10thsschallticket/],
-  ['sscGpa', /^10thssccgpa/],
+  ['sscGpa', /^10thssc(cgpa|gpa|marks)/],
   ['sscPassedYearMonth', /^10thsscpassedout/],
   ['sscSchool', /^10thsscschool/],
   ['mobile', /^(mobilenumber|mobileno|phone|mobile)$/],
@@ -1399,8 +1399,8 @@ const STATE_VARIANTS: string[][] = [
 ];
 
 const CATEGORY_VARIANTS: string[][] = [
-  ['Convener', 'Category A', 'Cat A', 'Cat-A', 'A Category', 'Conveners', 'Convener Quota'],
-  ['Management', 'Cat-B', 'Category B', 'Cat B', 'B Category', 'Management Quota'],
+  ['Convener', 'Convenor', 'Category A', 'Cat A', 'Cat-A', 'A Category', 'Conveners', 'Convener Quota', 'Convenor Quota'],
+  ['Management', 'MGT', 'Mgmt', 'Cat-B', 'Category B', 'Cat B', 'B Category', 'Management Quota'],
   ['Spot', 'Spot Admission', 'Spot Quota'],
 ];
 

@@ -1283,6 +1283,19 @@ function resolveCatalogPapersForSemester(
     }
   }
 
+  const orderByCode = new Map<string, number>();
+  for (const row of semRows) {
+    orderByCode.set(row.paperCode.toUpperCase(), row.paperOrder);
+  }
+  papers.sort((a, b) => {
+    const semA = a.paperType === 'seminar_clinical' || /-SEM$/i.test(a.paperCode) ? 1 : 0;
+    const semB = b.paperType === 'seminar_clinical' || /-SEM$/i.test(b.paperCode) ? 1 : 0;
+    if (semA !== semB) return semA - semB;
+    const ordA = orderByCode.get(a.paperCode.toUpperCase()) ?? 999;
+    const ordB = orderByCode.get(b.paperCode.toUpperCase()) ?? 999;
+    return ordA - ordB || a.paperCode.localeCompare(b.paperCode);
+  });
+
   return { papers, missingOptionalGroups };
 }
 
@@ -1751,7 +1764,13 @@ export function buildCandidateListsForNotification(params: {
     }
 
     if (arrearPapers.length > 0) {
-      arrearPapers.sort((a, b) => a.semester - b.semester || a.paperCode.localeCompare(b.paperCode));
+      arrearPapers.sort((a, b) => {
+        if (a.semester !== b.semester) return a.semester - b.semester;
+        const semA = a.paperType === 'seminar_clinical' || /-SEM$/i.test(a.paperCode) ? 1 : 0;
+        const semB = b.paperType === 'seminar_clinical' || /-SEM$/i.test(b.paperCode) ? 1 : 0;
+        if (semA !== semB) return semA - semB;
+        return a.paperCode.localeCompare(b.paperCode);
+      });
       const selectedPapers = arrearPapers.filter((p) => p.selected !== false);
       const feeCalc = computeSupplementaryFeeDue(selectedPapers, notification.feeSchedule);
       arrears.push({

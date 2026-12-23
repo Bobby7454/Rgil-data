@@ -514,9 +514,12 @@ export function exportExamFeesCsv(
 
 export function mapStudentSpreadsheetRows(rawRows: Record<string, unknown>[]): Record<string, string>[] {
   if (rawRows.length === 0) return [];
-  const headers = Object.keys(rawRows[0]);
+  const headerSet = new Set<string>();
+  for (const row of rawRows) {
+    for (const key of Object.keys(row)) headerSet.add(key);
+  }
   const colMap: Record<string, string> = {};
-  for (const h of headers) {
+  for (const h of headerSet) {
     const n = normKey(h);
     const match = STUDENT_HEADER_RULES.find(([, re]) => re.test(n));
     if (match && !Object.values(colMap).includes(match[0])) {

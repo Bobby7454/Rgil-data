@@ -319,7 +319,7 @@ interface RecordsContextValue {
     targetValue: string,
   ) => Promise<number>;
   autoTidyRecords: () => Promise<number>;
-  bulkImportStudents: (rows: Record<string, unknown>[]) => Promise<{ added: number; updated: number }>;
+  bulkImportStudents: (rows: Record<string, unknown>[]) => Promise<{ added: number; updated: number; skipped: number }>;
   bulkImportResults: (rows: Record<string, unknown>[]) => Promise<{ imported: number }>;
   bulkUploadStudentPhotos: (
     files: File[],
@@ -2022,7 +2022,7 @@ export const RecordsProvider: React.FC<{ children: React.ReactNode }> = ({ child
   }, [apiFetch, hasPermission, showToast, students]);
 
   const bulkImportStudents = useCallback(
-    async (rawRows: Record<string, unknown>[]): Promise<{ added: number; updated: number }> => {
+    async (rawRows: Record<string, unknown>[]): Promise<{ added: number; updated: number; skipped: number }> => {
       if (!hasPermission('canBulkUpload')) {
         const err = new Error('You do not have permission to perform bulk uploads.');
         showToast(err.message);
@@ -2031,6 +2031,7 @@ export const RecordsProvider: React.FC<{ children: React.ReactNode }> = ({ child
       const rows = mapStudentSpreadsheetRows(rawRows);
       let added = 0;
       let updated = 0;
+      let skipped = 0;
       const isUsableLawcetHt = (val: string): boolean => {
         const stripped = val.replace(/[^a-zA-Z0-9]/g, '');
         return stripped.length >= 4 && !/^0+$/.test(stripped);
@@ -2065,10 +2066,16 @@ export const RecordsProvider: React.FC<{ children: React.ReactNode }> = ({ child
         ).replace(/\s+/g, '');
         const regNo = rawRegNo || lawcetHallTicket;
         const fullName = cleanPlaceholder(
-          row['fullName'] ?? row['FULL NAME AS PER SSC'] ?? row['Student Name'],
+          row['fullName'] ??
+            row['FULL NAME AS PER SSC'] ??
+            row['FULL NAME AS PER SSC (IN CAPITAL LETTERS)'] ??
+            row['Student Name'],
           120,
         ).replace(/\s+/g, ' ');
-        if (!regNo || !fullName) continue;
+        if (!regNo || !fullName) {
+          skipped++;
+          continue;
+        }
 
         const idKey = sanitizeId(regNo);
         const regMatch = byReg.get(idKey);
@@ -2400,6 +2407,9 @@ export const RecordsProvider: React.FC<{ children: React.ReactNode }> = ({ child
         if (existing) updated++;
         else added++;
 
+        if (existing && sanitizeId(existing.regNo) !== sanitizeId(merged.regNo)) {
+          byReg.delete(sanitizeId(existing.regNo));
+        }
         byReg.set(sanitizeId(merged.regNo), merged);
         if (merged.lawcetHallTicket && isUsableLawcetHt(merged.lawcetHallTicket)) {
           byLawcet.set(sanitizeId(merged.lawcetHallTicket), merged);
@@ -2416,8 +2426,14 @@ export const RecordsProvider: React.FC<{ children: React.ReactNode }> = ({ child
         setStudents(Array.from(byReg.values()));
       }
 
-      showToast(`Uploaded ${added} new and updated ${updated} student records`);
-      return { added, updated };
+      if (added === 0 && updated === 0 && skipped > 0) {
+        showToast(`Skipped ${skipped} row(s): missing Register Number or Full Name column/value`);
+      } else if (skipped > 0) {
+        showToast(`Uploaded ${added} new, updated ${updated}, skipped ${skipped} incomplete row(s)`);
+      } else {
+        showToast(`Uploaded ${added} new and updated ${updated} student records`);
+      }
+      return { added, updated, skipped };
     },
     [apiFetch, hasPermission, showToast, students, user?.id],
   );

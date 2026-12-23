@@ -295,11 +295,12 @@ body {
 
   body.ack-print-active #ack-print-sheet {
     width: 100% !important;
-    max-width: 196mm !important;
+    max-width: 194mm !important;
+    min-height: 132mm !important;
     max-height: 138mm !important;
     overflow: hidden !important;
     margin: 0 auto !important;
-    padding: 3mm 4mm !important;
+    padding: 4.5mm 6mm !important;
     border: 1px solid #000000 !important;
     box-shadow: none !important;
     background: #ffffff !important;
