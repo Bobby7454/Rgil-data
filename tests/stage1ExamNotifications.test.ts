@@ -669,19 +669,100 @@ test('recomputeBatchSemesterProgress does not downgrade a confirmed batch semest
     now,
   );
 
-  // Confirm LLB 2025-28 manually at Sem 3 while stored results only reach Sem 1
+  // Confirm LLB 2025-28 manually at Sem 4 (edit action) while stored results only reach Sem 1
   db.prepare(
     `INSERT OR REPLACE INTO batch_semester_progress (
       id, programme, course_key, batch, current_semester,
       additional_semesters_json, highest_result_semester, confirmed,
       history_json, updated_by, updated_at
-    ) VALUES (?, ?, ?, ?, 3, '[]', 1, 1, '[]', 'admin', ?)`,
-  ).run('bsp_llb_2025_28', 'LL.B. (3-Year)', 'LLB', '2025–28', now);
+    ) VALUES (?, ?, ?, ?, 4, '[]', 1, 1, ?, 'admin', ?)`,
+  ).run(
+    'bsp_llb_2025_28',
+    'LL.B. (3-Year)',
+    'LLB',
+    '2025–28',
+    JSON.stringify([{ previousSemester: 2, nextSemester: 4, action: 'edit', reason: 'Manual test', updatedBy: 'admin', updatedAt: now }]),
+    now,
+  );
 
-  const refreshed = recomputeBatchSemesterProgress('admin');
-  const llb25 = refreshed.find((b) => b.courseKey === 'LLB' && b.batch === '2025–28');
-  assert.ok(llb25);
-  assert.equal(llb25.currentSemester, 3, 'Confirmed Sem 3 must not be downgraded to Sem 2');
-  assert.equal(llb25.confirmed, true);
+  const refreshedManual = recomputeBatchSemesterProgress('admin', new Date(2026, 11, 15));
+  const llb25Manual = refreshedManual.find((b) => b.courseKey === 'LLB' && b.batch === '2025–28');
+  assert.ok(llb25Manual);
+  assert.equal(llb25Manual.currentSemester, 4, 'Confirmed manual Sem 4 must not be downgraded to Sem 3');
+  assert.equal(llb25Manual.confirmed, true);
+
+  // When a batch row was only auto-seeded & auto-confirmed at Sem 2 (no manual edit), Dec 2026 calendar upgrades it to Sem 3
+  db.prepare(
+    `INSERT OR REPLACE INTO batch_semester_progress (
+      id, programme, course_key, batch, current_semester,
+      additional_semesters_json, highest_result_semester, confirmed,
+      history_json, updated_by, updated_at
+    ) VALUES (?, ?, ?, ?, 2, '[]', 1, 1, ?, 'admin', ?)`,
+  ).run(
+    'bsp_llb_2025_28',
+    'LL.B. (3-Year)',
+    'LLB',
+    '2025–28',
+    JSON.stringify([
+      { previousSemester: 2, nextSemester: 2, action: 'confirm', reason: 'Confirmed on creation', updatedBy: 'admin', updatedAt: now },
+      { previousSemester: 0, nextSemester: 2, action: 'seed', reason: 'Auto-detected', updatedBy: 'system', updatedAt: now },
+    ]),
+    now,
+  );
+
+  const refreshedAuto = recomputeBatchSemesterProgress('admin', new Date(2026, 11, 15));
+  const llb25Auto = refreshedAuto.find((b) => b.courseKey === 'LLB' && b.batch === '2025–28');
+  assert.ok(llb25Auto);
+  assert.equal(llb25Auto.currentSemester, 3, 'Auto-confirmed Sem 2 batch must advance to Sem 3 in Dec 2026 even when Sem 2 results are pending');
 });
+
+test('detectStudentAndBatchSemesters advances 2025 batches to Sem 3 in Dec 2026 when Sem 2 results are unreleased without flagging cohort as outliers', () => {
+  const s2025A = makeStudent({
+    id: 's25_a',
+    regNo: '259029600001',
+    fullName: 'Student A',
+    course: 'B.A. LL.B. (5-Year)',
+    batch: '2025–30',
+    semestersEntered: 1,
+  });
+  const s2025B = makeStudent({
+    id: 's25_b',
+    regNo: '259029600002',
+    fullName: 'Student B',
+    course: 'B.A. LL.B. (5-Year)',
+    batch: '2025–30',
+    semestersEntered: 1,
+  });
+  const results = [
+    makeResult({
+      id: 'r25_a1',
+      studentId: 's25_a',
+      regNo: '259029600001',
+      semester: 1,
+      paperCode: 'BA101',
+      subject: 'English I',
+      clearedThrough: 'Regular',
+    }),
+    makeResult({
+      id: 'r25_b1',
+      studentId: 's25_b',
+      regNo: '259029600002',
+      semester: 1,
+      paperCode: 'BA101',
+      subject: 'English I',
+      clearedThrough: 'Regular',
+    }),
+  ];
+
+  const detected = detectStudentAndBatchSemesters({
+    students: [s2025A, s2025B],
+    results,
+    referenceDate: new Date(2026, 11, 15),
+  });
+  const b25 = detected.batches.find((b) => b.batch === '2025–30');
+  assert.ok(b25);
+  assert.equal(b25.majoritySemester, 3);
+  assert.equal(b25.outliers.length, 0);
+});
+
 

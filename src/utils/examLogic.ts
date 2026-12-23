@@ -419,12 +419,88 @@ export interface StudentSemesterDetectionItem {
   reason: string;
 }
 
+export function expectedCalendarSemesterForBatch(
+  batchLabel: string,
+  maxSem: number,
+  referenceDate: Date = new Date(),
+): number | null {
+  const startYear = parseBatchStartYear(batchLabel);
+  if (startYear === null || !Number.isFinite(referenceDate.getTime())) return null;
+  const year = referenceDate.getFullYear();
+  const month = referenceDate.getMonth() + 1; // 1..12
+  // Academic year odd semesters run Jul–Dec (+ delayed Jan exams); even semesters run Feb–Jun
+  const sem =
+    month >= 7
+      ? (year - startYear) * 2 + 1
+      : month === 1
+        ? (year - 1 - startYear) * 2 + 1
+        : (year - startYear) * 2;
+  if (sem < 1) return null;
+  if (sem > maxSem) return 0; // Completed course duration
+  return sem;
+}
+
+export function parseNotificationReferenceDate(
+  examStartDate?: string,
+  sessionLabel?: string,
+): Date | undefined {
+  const iso = String(examStartDate || '').trim();
+  const isoMatch = /^(\d{4})-(\d{2})-(\d{2})$/.exec(iso);
+  if (isoMatch) {
+    const y = Number(isoMatch[1]);
+    const m = Number(isoMatch[2]) - 1;
+    const d = Number(isoMatch[3]);
+    if (y >= 2000 && m >= 0 && m <= 11 && d >= 1 && d <= 31) {
+      return new Date(y, m, d);
+    }
+  }
+  const sess = String(sessionLabel || '').trim();
+  if (sess) {
+    const months: Record<string, number> = {
+      jan: 0,
+      january: 0,
+      feb: 1,
+      february: 1,
+      mar: 2,
+      march: 2,
+      apr: 3,
+      april: 3,
+      may: 4,
+      jun: 5,
+      june: 5,
+      jul: 6,
+      july: 6,
+      aug: 7,
+      august: 7,
+      sep: 8,
+      sept: 8,
+      september: 8,
+      oct: 9,
+      october: 9,
+      nov: 10,
+      november: 10,
+      dec: 11,
+      december: 11,
+    };
+    const m = /\b([A-Za-z]{3,9})\s*[-,/\s]?\s*(20\d{2})\b/.exec(sess);
+    if (m) {
+      const monthIdx = months[m[1].toLowerCase()];
+      const year = Number(m[2]);
+      if (monthIdx !== undefined && year >= 2000) {
+        return new Date(year, monthIdx, 15);
+      }
+    }
+  }
+  return undefined;
+}
+
 export function detectStudentAndBatchSemesters(params: {
   students: StudentRecord[];
   results: PaperResultRecord[];
   readmissionHistory?: ReadmissionChainInput[];
   batchProgress?: BatchSemesterProgressRecord[];
   lastChanceRules?: LastChanceRule[];
+  referenceDate?: Date;
 }): {
   studentDetections: Map<string, StudentSemesterDetectionItem>;
   batches: DetectedBatchSemesterSummary[];
@@ -435,6 +511,7 @@ export function detectStudentAndBatchSemesters(params: {
     readmissionHistory = [],
     batchProgress = [],
     lastChanceRules = [],
+    referenceDate = new Date(),
   } = params;
 
   const regResultsByKey = new Map<string, number>();
@@ -579,8 +656,18 @@ export function detectStudentAndBatchSemesters(params: {
     const ranked = Array.from(freq.entries()).sort(
       (a, b) => b[1] - a[1] || b[0] - a[0],
     );
-    const majoritySemester = ranked[0]?.[0] ?? 1;
+    const resultMajoritySemester = ranked[0]?.[0] ?? 1;
     const isTie = ranked.length > 1 && ranked[0][1] === ranked[1][1];
+
+    // Advance batch expected semester with the academic calendar even if the previous semester's results are not yet released
+    const maxSemForGrp = grp.courseKey === 'BALLB' ? 10 : 6;
+    const calendarSem = expectedCalendarSemesterForBatch(grp.batch, maxSemForGrp, referenceDate);
+    let majoritySemester = resultMajoritySemester;
+    if (calendarSem === 0) {
+      majoritySemester = 0;
+    } else if (calendarSem !== null && resultMajoritySemester > 0) {
+      majoritySemester = Math.max(resultMajoritySemester, calendarSem);
+    }
 
     const outliers: DetectedBatchOutlier[] = [];
     const noResultsStudents: Array<{ studentId: string; regNo: string; fullName: string }> = [];
@@ -592,14 +679,14 @@ export function detectStudentAndBatchSemesters(params: {
           fullName: it.fullName,
         });
       }
-      if (it.detectedNextSemester !== majoritySemester) {
+      if (it.detectedNextSemester !== resultMajoritySemester) {
         outliers.push({
           studentId: it.studentId,
           regNo: it.regNo,
           fullName: it.fullName,
           detectedSemester: it.detectedNextSemester,
           reason: `${it.reason} (batch majority: ${
-            majoritySemester === 0 ? 'Completed' : `Sem ${majoritySemester}`
+            resultMajoritySemester === 0 ? 'Completed' : `Sem ${resultMajoritySemester}`
           })`,
         });
       }
@@ -622,7 +709,7 @@ export function detectStudentAndBatchSemesters(params: {
     if (outliers.length > 0) {
       warnings.push(
         `${outliers.length} outlier student(s) differ from batch majority (${
-          majoritySemester === 0 ? 'Completed' : `Sem ${majoritySemester}`
+          resultMajoritySemester === 0 ? 'Completed' : `Sem ${resultMajoritySemester}`
         })`,
       );
     }
@@ -753,6 +840,7 @@ export function computeInitialBatchSemesterSeeds(
   students: StudentRecord[],
   results: PaperResultRecord[],
   readmissionHistory: ReadmissionChainInput[] = [],
+  referenceDate: Date = new Date(),
 ): Array<{
   programme: 'LL.B. (3-Year)' | 'B.A. LL.B. (5-Year)';
   courseKey: 'LLB' | 'BALLB';
@@ -765,6 +853,7 @@ export function computeInitialBatchSemesterSeeds(
     students,
     results,
     readmissionHistory,
+    referenceDate,
   });
 
   const merged = new Map<
@@ -2241,6 +2330,8 @@ export function buildNotificationPreview(params: {
   semestersByProgramme: { LLB: number[]; BALLB: number[]; BBALLB?: number[] };
   extraSupplementaryByProgramme: { LLB: number[]; BALLB: number[]; BBALLB?: number[] };
   lastChanceRules?: LastChanceRule[];
+  sessionLabel?: string;
+  examStartDate?: string;
   students: StudentRecord[];
   results: PaperResultRecord[];
   catalog: PaperCatalogRecord[];
@@ -2254,6 +2345,8 @@ export function buildNotificationPreview(params: {
     semestersByProgramme,
     extraSupplementaryByProgramme,
     lastChanceRules = [],
+    sessionLabel = '',
+    examStartDate = '',
     students,
     results,
     catalog,
@@ -2268,7 +2361,7 @@ export function buildNotificationPreview(params: {
     id: '__preview__',
     reference: '',
     title: 'Preview',
-    sessionLabel: '',
+    sessionLabel,
     semestersByProgramme,
     extraSupplementaryByProgramme,
     maxArrearYears: 0,
@@ -2276,7 +2369,7 @@ export function buildNotificationPreview(params: {
     startDate: '',
     lastDateNoFine: '',
     lastDateWithFine: '',
-    examStartDate: '',
+    examStartDate,
     status: 'draft',
     batchesAdvancedAt: '',
     sourceFileName: '',
@@ -2301,12 +2394,14 @@ export function buildNotificationPreview(params: {
     arrearAdjustments,
   });
 
+  const referenceDate = parseNotificationReferenceDate(examStartDate, sessionLabel);
   const detected = detectStudentAndBatchSemesters({
     students,
     results,
     readmissionHistory,
     batchProgress,
     lastChanceRules,
+    referenceDate,
   });
   const bpByCourseBatch = new Map<string, BatchSemesterProgressRecord>();
   for (const bp of batchProgress) {
@@ -2364,7 +2459,11 @@ export function buildNotificationPreview(params: {
             (matchedBatches.includes(b.batch) || b.majoritySemester === sem),
         )
         .flatMap((b) => b.warnings.map((w) => `${b.batch}: ${w}`));
-      if (!isExtraSupplementary && regMatches.length === 0) {
+      if (
+        !isExtraSupplementary &&
+        regMatches.length === 0 &&
+        detectedBatches.some((b) => b.notificationProgrammeKey === progKey)
+      ) {
         batchWarnings.push(`No active Regular batch auto-detected at Sem ${sem}`);
       }
       targets.push({

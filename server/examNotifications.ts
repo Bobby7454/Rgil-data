@@ -68,6 +68,7 @@ import {
   getRequiredOptionalTargetsForNotification,
   isComponentPaidStatus,
   isDateInPaymentWindow,
+  parseNotificationReferenceDate,
   type ReadmissionChainInput,
 } from '../src/utils/examLogic.ts';
 
@@ -432,78 +433,21 @@ function loadAllStudentsAndResults(): {
 
 export function ensureBatchSemesterProgressSeeded(
   actorUsername = 'system',
+  referenceDate: Date = new Date(),
 ): BatchSemesterProgressRecord[] {
   const { students, results, readmissionHistory } = loadAllStudentsAndResults();
-  const seeds = computeInitialBatchSemesterSeeds(students, results, readmissionHistory);
+  const seeds = computeInitialBatchSemesterSeeds(
+    students,
+    results,
+    readmissionHistory,
+    referenceDate,
+  );
   const studentCountMap = new Map<string, number>();
   for (const s of seeds) {
     studentCountMap.set(`${s.courseKey}|${s.batch}`, s.studentCount);
   }
 
   const nowIso = new Date().toISOString();
-  const upsertStmt = db.prepare(`
-    INSERT INTO batch_semester_progress (
-      id, programme, course_key, batch, current_semester,
-      additional_semesters_json, highest_result_semester, confirmed,
-      history_json, updated_by, updated_at
-    ) VALUES (?, ?, ?, ?, ?, '[]', ?, 0, ?, ?, ?)
-    ON CONFLICT(course_key, batch) DO UPDATE SET
-      highest_result_semester = CASE
-        WHEN excluded.highest_result_semester > batch_semester_progress.highest_result_semester
-        THEN excluded.highest_result_semester
-        ELSE batch_semester_progress.highest_result_semester
-      END,
-      current_semester = CASE
-        WHEN batch_semester_progress.confirmed = 0 THEN excluded.current_semester
-        ELSE batch_semester_progress.current_semester
-      END
-  `);
-
-  runInTransaction(() => {
-    for (const s of seeds) {
-      const id = `bsp_${s.courseKey.toLowerCase()}_${s.batch.replace(/[^a-zA-Z0-9]+/g, '_')}`;
-      const history: BatchSemesterHistoryEntry[] = [
-        {
-          previousSemester: 0,
-          nextSemester: s.seededSemester,
-          action: 'seed',
-          reason:
-            s.highestResultSemester > 0
-              ? `Auto-detected from regular-attempt results (Sem ${s.highestResultSemester})`
-              : 'Auto-detected as Sem 1 (no stored results yet)',
-          updatedBy: actorUsername,
-          updatedAt: nowIso,
-        },
-      ];
-      upsertStmt.run(
-        id,
-        s.programme,
-        s.courseKey,
-        s.batch,
-        s.seededSemester,
-        s.highestResultSemester,
-        JSON.stringify(history),
-        actorUsername,
-        nowIso,
-      );
-    }
-  });
-
-  const rows = db
-    .prepare(
-      `SELECT * FROM batch_semester_progress
-       ORDER BY batch DESC, course_key ASC`,
-    )
-    .all() as unknown as Array<Record<string, unknown>>;
-
-  return rows.map((r) => serializeBatchProgressRow(r, studentCountMap));
-}
-
-export function recomputeBatchSemesterProgress(actorUsername = 'system'): BatchSemesterProgressRecord[] {
-  const { students, results, readmissionHistory } = loadAllStudentsAndResults();
-  const seeds = computeInitialBatchSemesterSeeds(students, results, readmissionHistory);
-  const nowIso = new Date().toISOString();
-
   runInTransaction(() => {
     const getStmt = db.prepare('SELECT * FROM batch_semester_progress WHERE course_key = ? AND batch = ?');
     const insStmt = db.prepare(`
@@ -534,8 +478,8 @@ export function recomputeBatchSemesterProgress(actorUsername = 'system'): BatchS
             action: 'seed',
             reason:
               s.highestResultSemester > 0
-                ? `Auto-detected from regular-attempt results (Sem ${s.highestResultSemester})`
-                : 'Auto-detected as Sem 1 (no stored results yet)',
+                ? `Auto-detected active Sem ${s.seededSemester} (highest stored regular result: Sem ${s.highestResultSemester})`
+                : `Auto-detected active Sem ${s.seededSemester} (no stored results yet)`,
             updatedBy: actorUsername,
             updatedAt: nowIso,
           },
@@ -555,8 +499,16 @@ export function recomputeBatchSemesterProgress(actorUsername = 'system'): BatchS
         const prevSem = Number(existing.current_semester) || 0;
         const prevHigh = Number(existing.highest_result_semester) || 0;
         const nextHigh = Math.max(prevHigh, s.highestResultSemester);
+        const history = safeJsonParse<BatchSemesterHistoryEntry[]>(existing.history_json, []);
+        const wasManuallyEdited = history.some(
+          (h) => h.action === 'edit' || h.action === 'advance',
+        );
+        const calendarAdvanced =
+          !wasManuallyEdited &&
+          ((prevSem > 0 && s.seededSemester > prevSem) ||
+            (prevSem > 0 && s.seededSemester === 0));
         const shouldAdvanceSem =
-          s.highestResultSemester > prevHigh || Number(existing.confirmed) === 0;
+          s.highestResultSemester > prevHigh || Number(existing.confirmed) === 0 || calendarAdvanced;
         const isDowngradeOnConfirmed =
           Number(existing.confirmed) === 1 &&
           prevSem > 0 &&
@@ -564,13 +516,14 @@ export function recomputeBatchSemesterProgress(actorUsername = 'system'): BatchS
           s.seededSemester < prevSem;
         const nextSem = shouldAdvanceSem && !isDowngradeOnConfirmed ? s.seededSemester : prevSem;
         if (nextSem !== prevSem || nextHigh !== prevHigh) {
-          const history = safeJsonParse<BatchSemesterHistoryEntry[]>(existing.history_json, []);
           if (nextSem !== prevSem) {
             history.unshift({
               previousSemester: prevSem,
               nextSemester: nextSem,
               action: 'seed',
-              reason: `Re-detected after new results/readmission update (highest regular Sem ${s.highestResultSemester})`,
+              reason: calendarAdvanced
+                ? `Auto-advanced to Sem ${nextSem === 0 ? 'Completed' : nextSem} for current academic session (prior results optional)`
+                : `Re-detected after new results/readmission update (highest regular Sem ${s.highestResultSemester})`,
               updatedBy: actorUsername,
               updatedAt: nowIso,
             });
@@ -588,7 +541,21 @@ export function recomputeBatchSemesterProgress(actorUsername = 'system'): BatchS
     }
   });
 
-  return ensureBatchSemesterProgressSeeded(actorUsername);
+  const rows = db
+    .prepare(
+      `SELECT * FROM batch_semester_progress
+       ORDER BY batch DESC, course_key ASC`,
+    )
+    .all() as unknown as Array<Record<string, unknown>>;
+
+  return rows.map((r) => serializeBatchProgressRow(r, studentCountMap));
+}
+
+export function recomputeBatchSemesterProgress(
+  actorUsername = 'system',
+  referenceDate: Date = new Date(),
+): BatchSemesterProgressRecord[] {
+  return ensureBatchSemesterProgressSeeded(actorUsername, referenceDate);
 }
 
 function loadFeeScheduleMap(): Map<string, ExamFeeScheduleRecord> {
@@ -6146,6 +6113,8 @@ export function registerExamNotificationRoutes({
     const body = (req.body || {}) as Record<string, unknown>;
     const semsRaw = (body.semestersByProgramme || {}) as Record<string, unknown>;
     const extraRaw = (body.extraSupplementaryByProgramme || {}) as Record<string, unknown>;
+    const sessionLabel = safeTruncate(body.sessionLabel, 100);
+    const examStartDate = isIsoDateOrEmpty(body.examStartDate).value;
 
     const semestersByProgramme = {
       LLB: sanitizeSemesterArray(semsRaw.LLB, 6),
@@ -6159,12 +6128,15 @@ export function registerExamNotificationRoutes({
     };
     const lastChanceRules = sanitizeLastChanceRules(body.lastChanceRules);
 
-    recomputeBatchSemesterProgress(actor.username);
+    const referenceDate = parseNotificationReferenceDate(examStartDate, sessionLabel);
+    recomputeBatchSemesterProgress(actor.username, referenceDate);
     const inputs = loadCandidateInputs('');
     const preview: ExamNotificationPreviewResponse = buildNotificationPreview({
       semestersByProgramme,
       extraSupplementaryByProgramme,
       lastChanceRules,
+      sessionLabel,
+      examStartDate,
       students: inputs.students,
       results: inputs.results,
       readmissionHistory: inputs.readmissionHistory,
@@ -6175,7 +6147,7 @@ export function registerExamNotificationRoutes({
       arrearAdjustments: inputs.arrearAdjustments,
     });
 
-    res.json({ ok: true, preview });
+    res.json({ ok: true, preview, batchSemesters: inputs.batchProgress });
   });
 
   app.post('/api/exam-notifications', largeNotifJson, requireAuth, requireAddOrEdit, (req: Request, res: Response) => {

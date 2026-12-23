@@ -631,6 +631,8 @@ export const ExamNotificationsPanel: React.FC<ExamNotificationsPanelProps> = ({
           BBALLB: extraBballbSems,
         },
         lastChanceRules,
+        sessionLabel: sessionLabel.trim(),
+        examStartDate,
       });
       setPreviewData(preview);
       setWizardStep(4);
@@ -1026,6 +1028,8 @@ export const ExamNotificationsPanel: React.FC<ExamNotificationsPanelProps> = ({
           BBALLB: extraBballbSems,
         },
         lastChanceRules,
+        sessionLabel: sessionLabel.trim(),
+        examStartDate,
       });
       setPreviewData(updatedPreview);
     } catch {

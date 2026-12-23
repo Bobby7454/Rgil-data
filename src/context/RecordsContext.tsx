@@ -445,6 +445,8 @@ interface RecordsContextValue {
     semestersByProgramme: { LLB: number[]; BALLB: number[]; BBALLB?: number[] };
     extraSupplementaryByProgramme: { LLB: number[]; BALLB: number[]; BBALLB?: number[] };
     lastChanceRules?: LastChanceRule[];
+    sessionLabel?: string;
+    examStartDate?: string;
   }) => Promise<ExamNotificationPreviewResponse>;
   createExamNotification: (input: {
     reference?: string;
@@ -4257,11 +4259,16 @@ export const RecordsProvider: React.FC<{ children: React.ReactNode }> = ({ child
       semestersByProgramme: { LLB: number[]; BALLB: number[]; BBALLB?: number[] };
       extraSupplementaryByProgramme: { LLB: number[]; BALLB: number[]; BBALLB?: number[] };
       lastChanceRules?: LastChanceRule[];
+      sessionLabel?: string;
+      examStartDate?: string;
     }): Promise<ExamNotificationPreviewResponse> => {
-      const resp = await apiFetch<{ preview: ExamNotificationPreviewResponse }>(
-        '/api/exam-notifications/preview',
-        { method: 'POST', body: JSON.stringify(input) },
-      );
+      const resp = await apiFetch<{
+        preview: ExamNotificationPreviewResponse;
+        batchSemesters?: BatchSemesterProgressRecord[];
+      }>('/api/exam-notifications/preview', { method: 'POST', body: JSON.stringify(input) });
+      if (Array.isArray(resp.batchSemesters)) {
+        setBatchSemesterProgress(resp.batchSemesters);
+      }
       return resp.preview;
     },
     [apiFetch],
