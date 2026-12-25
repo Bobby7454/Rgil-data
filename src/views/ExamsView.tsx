@@ -13,11 +13,13 @@ import {
   subscribePrintedAcks,
 } from '../utils/acknowledgementFormat';
 import {
+  courseKeyOf,
   defaultBatchForCourse,
   generateBatchOptionsForCourse,
   isBatchValidForCourse,
   totalSemestersForCourse,
 } from '../data/aknuCatalog';
+import { exportRevaluationCsv, exportRevaluationExcel } from '../utils/spreadsheet';
 import type {
   ExamAcknowledgementRecord,
   ExamNotificationCandidatesResponse,
@@ -25,6 +27,12 @@ import type {
   ExamScheduleRecord,
   ParsedTimetableCandidate,
   PaymentCleanupReport,
+  RevaluationAcknowledgementRecord,
+  RevaluationApplicationRecord,
+  RevaluationDashboardResponse,
+  RevaluationExamEligibilityItem,
+  RevaluationSelectedPaper,
+  RevaluationSemesterWindowItem,
 } from '../types/academic';
 
 export type ExamHubSection =
@@ -32,6 +40,7 @@ export type ExamHubSection =
   | 'candidates'
   | 'fee-ledger'
   | 'acknowledgements'
+  | 'revaluation'
   | 'reports'
   | 'timetables';
 
@@ -137,6 +146,17 @@ export const ExamsView: React.FC<{ initialSection?: ExamHubSection }> = ({
     issueExamAcknowledgement,
     voidExamAcknowledgement,
     hideDraftAcknowledgement,
+    fetchRevaluationExams,
+    detectRevaluationFromAknuResults,
+    fetchRevaluationDashboard,
+    saveRevaluationApplication,
+    deleteRevaluationApplication,
+    reconcileRevaluationPayments,
+    attachRevaluationPayment,
+    unlinkRevaluationPayment,
+    issueRevaluationAcknowledgement,
+    voidRevaluationAcknowledgement,
+    hideRevaluationAcknowledgement,
     currentRoute,
     historyState,
     navigationNonce,
@@ -382,6 +402,218 @@ export const ExamsView: React.FC<{ initialSection?: ExamHubSection }> = ({
       (c) => c.overallStatus === 'Paid' && !c.acknowledgement,
     );
   }, [ackPayload?.combined]);
+
+  // Revaluation sub-tab state
+  const [revalExams, setRevalExams] = useState<RevaluationExamEligibilityItem[]>([]);
+  const [loadingRevalExams, setLoadingRevalExams] = useState(false);
+  const [revalDashboard, setRevalDashboard] = useState<RevaluationDashboardResponse | null>(null);
+  const [loadingRevalDash, setLoadingRevalDash] = useState(false);
+  const [revalStatusFilter, setRevalStatusFilter] = useState<
+    'ALL' | 'Applied' | 'Paid' | 'Acknowledged'
+  >('ALL');
+  const [revalSearchInput, setRevalSearchInput] = useState('');
+  const [revalShowHiddenAcks, setRevalShowHiddenAcks] = useState(false);
+  const revalAckModalId = hubSection === 'revaluation' ? qObj.rvAckId || '' : '';
+
+  const [revalCandidateQuery, setRevalCandidateQuery] = useState('');
+  const [revalSelectedStudentId, setRevalSelectedStudentId] = useState('');
+  const [revalSemesterFilter, setRevalSemesterFilter] = useState<number | 'ALL'>('ALL');
+  const [revalSelectedPapers, setRevalSelectedPapers] = useState<RevaluationSelectedPaper[]>([]);
+  const [revalNotes, setRevalNotes] = useState('');
+  const [savingRevalApp, setSavingRevalApp] = useState(false);
+  const [reconcilingReval, setReconcilingReval] = useState(false);
+  const [detectingRevalFromResults, setDetectingRevalFromResults] = useState(false);
+
+  const [revalAttachTargetId, setRevalAttachTargetId] = useState<string | null>(null);
+  const [revalAttachFeeId, setRevalAttachFeeId] = useState('');
+  const [revalAttachAmount, setRevalAttachAmount] = useState('');
+  const [revalAttachReason, setRevalAttachReason] = useState('');
+  const [revalUnlinkReason, setRevalUnlinkReason] = useState('');
+  const [busyRevalAttach, setBusyRevalAttach] = useState(false);
+
+  const [revalWithdrawTarget, setRevalWithdrawTarget] = useState<RevaluationApplicationRecord | null>(
+    null,
+  );
+  const [revalWithdrawReason, setRevalWithdrawReason] = useState('');
+  const [busyRevalWithdraw, setBusyRevalWithdraw] = useState(false);
+
+  const [revalHideAckTarget, setRevalHideAckTarget] =
+    useState<RevaluationAcknowledgementRecord | null>(null);
+  const [revalHideAckReason, setRevalHideAckReason] = useState('');
+  const [busyRevalHideAck, setBusyRevalHideAck] = useState(false);
+
+  const lastRevalSilentAtRef = useRef<number>(0);
+
+  const activeRevalNotificationId = useMemo(() => {
+    if (selectedNotificationId) {
+      if (revalExams.length === 0 || revalExams.some((e) => e.notification.id === selectedNotificationId)) {
+        return selectedNotificationId;
+      }
+    }
+    const released = revalExams.find((e) => e.resultsReleased);
+    return released?.notification.id || revalExams[0]?.notification.id || '';
+  }, [revalExams, selectedNotificationId]);
+
+  const commitRevalQuery = useCallback(
+    (
+      patch: Record<string, string | number | boolean | null | undefined>,
+      opts?: { push?: boolean; highlightId?: string },
+    ) => {
+      updateRouteQuery(
+        {
+          notif: qObj.notif || activeRevalNotificationId || undefined,
+          rvAckId: revalAckModalId || undefined,
+          ...patch,
+        },
+        opts,
+      );
+    },
+    [activeRevalNotificationId, qObj.notif, revalAckModalId, updateRouteQuery],
+  );
+
+  const loadRevaluationData = useCallback(
+    async (opts?: { silent?: boolean }) => {
+      if (!opts?.silent) setLoadingRevalExams(true);
+      try {
+        lastRevalSilentAtRef.current = Date.now();
+        const list = await fetchRevaluationExams();
+        setRevalExams(list);
+        const targetId =
+          selectedNotificationId && list.some((e) => e.notification.id === selectedNotificationId)
+            ? selectedNotificationId
+            : (list.find((e) => e.resultsReleased) || list[0])?.notification.id || '';
+        if (targetId) {
+          if (!opts?.silent) setLoadingRevalDash(true);
+          try {
+            const dash = await fetchRevaluationDashboard(targetId, {
+              includeHidden: revalShowHiddenAcks,
+            });
+            setRevalDashboard(dash);
+          } finally {
+            if (!opts?.silent) setLoadingRevalDash(false);
+          }
+        } else {
+          setRevalDashboard(null);
+        }
+      } catch {
+        // toast handled in context
+      } finally {
+        if (!opts?.silent) setLoadingRevalExams(false);
+      }
+    },
+    [fetchRevaluationDashboard, fetchRevaluationExams, revalShowHiddenAcks, selectedNotificationId],
+  );
+
+  useEffect(() => {
+    if (hubSection === 'revaluation') {
+      void loadRevaluationData();
+    }
+  }, [hubSection, loadRevaluationData]);
+
+  useEffect(() => {
+    if (hubSection !== 'revaluation' || !activeRevalNotificationId) return;
+    const silentCheck = (minIntervalMs: number) => {
+      if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return;
+      if (Date.now() - lastRevalSilentAtRef.current < minIntervalMs) return;
+      void loadRevaluationData({ silent: true });
+    };
+    const onFocus = () => silentCheck(1200);
+    const onVisibility = () => {
+      if (document.visibilityState === 'visible') silentCheck(1200);
+    };
+    window.addEventListener('focus', onFocus);
+    document.addEventListener('visibilitychange', onVisibility);
+    const timer = window.setInterval(() => silentCheck(4500), 5000);
+    return () => {
+      window.removeEventListener('focus', onFocus);
+      document.removeEventListener('visibilitychange', onVisibility);
+      window.clearInterval(timer);
+    };
+  }, [activeRevalNotificationId, hubSection, loadRevaluationData]);
+
+  useRouteRestoration({
+    routeKey: 'exams/revaluation',
+    ready: hubSection === 'revaluation' && !loadingRevalExams && !loadingRevalDash,
+    historyState,
+    navigationNonce,
+    onConsumeHighlight: consumeRowHighlight,
+  });
+
+  const revalSelectedCandidate = useMemo(() => {
+    if (!revalDashboard || !revalSelectedStudentId) return null;
+    return revalDashboard.candidates.find((c) => c.studentId === revalSelectedStudentId) || null;
+  }, [revalDashboard, revalSelectedStudentId]);
+
+  const revalFilteredCandidates = useMemo(() => {
+    if (!revalDashboard) return [];
+    const q = revalCandidateQuery.trim().toLowerCase();
+    const list = revalDashboard.candidates || [];
+    if (!q) return list.slice(0, 30);
+    return list
+      .filter(
+        (c) =>
+          c.regNo.toLowerCase().includes(q) ||
+          c.fullName.toLowerCase().includes(q) ||
+          c.batch.toLowerCase().includes(q),
+      )
+      .slice(0, 30);
+  }, [revalCandidateQuery, revalDashboard]);
+
+  const selectCandidateForReval = useCallback(
+    (studentId: string) => {
+      setRevalSelectedStudentId(studentId);
+      setRevalSemesterFilter('ALL');
+      const existing = revalDashboard?.applications.find((a) => a.studentId === studentId);
+      if (existing) {
+        setRevalSelectedPapers(existing.selectedPapers || []);
+        setRevalNotes(existing.notes || '');
+      } else {
+        setRevalSelectedPapers([]);
+        setRevalNotes('');
+      }
+    },
+    [revalDashboard?.applications],
+  );
+
+  const filteredRevalApplications = useMemo(() => {
+    const apps = revalDashboard?.applications || [];
+    const q = revalSearchInput.trim().toLowerCase();
+    return apps.filter((app) => {
+      if (revalStatusFilter !== 'ALL' && app.status !== revalStatusFilter) return false;
+      if (q) {
+        const hay = `${app.rollNo} ${app.fullName} ${app.course} ${app.acknowledgementNo} ${app.receiptNos.join(' ')} ${app.transactionIds.join(' ')} ${app.selectedPapers.map((p) => `${p.paperCode} ${p.paperName}`).join(' ')}`.toLowerCase();
+        if (!hay.includes(q)) return false;
+      }
+      return true;
+    });
+  }, [revalDashboard?.applications, revalSearchInput, revalStatusFilter]);
+
+  const selectedRevalAckModal = useMemo<RevaluationAcknowledgementRecord | null>(() => {
+    if (!revalAckModalId || !revalDashboard?.acknowledgements) return null;
+    return revalDashboard.acknowledgements.find((a) => a.id === revalAckModalId) || null;
+  }, [revalAckModalId, revalDashboard?.acknowledgements]);
+
+  const revalAttachTarget = useMemo(() => {
+    if (!revalAttachTargetId || !revalDashboard?.applications) return null;
+    return revalDashboard.applications.find((a) => a.id === revalAttachTargetId) || null;
+  }, [revalAttachTargetId, revalDashboard?.applications]);
+
+  const revalWindowByKey = useMemo(() => {
+    const map = new Map<string, RevaluationSemesterWindowItem>();
+    for (const w of revalDashboard?.semesterWindows || []) {
+      map.set(`${w.courseKey}|${w.semester}`, w);
+    }
+    return map;
+  }, [revalDashboard?.semesterWindows]);
+
+  const hasExpiredSelection = useMemo(() => {
+    if (!revalSelectedCandidate) return false;
+    const cKey = courseKeyOf(revalSelectedCandidate.course, revalSelectedCandidate.regNo);
+    return revalSelectedPapers.some((sp) => {
+      const win = revalWindowByKey.get(`${cKey}|${sp.semester}`);
+      return Boolean(win && win.windowStatus !== 'Open');
+    });
+  }, [revalSelectedCandidate, revalSelectedPapers, revalWindowByKey]);
 
   const activeTab =
     hubSection === 'timetables'
@@ -1167,7 +1399,7 @@ export const ExamsView: React.FC<{ initialSection?: ExamHubSection }> = ({
 
   // Esc key closes pushed acknowledgement or timetable preview modal cleanly
   useEffect(() => {
-    if (!ackModalId && !docPreviewId) return;
+    if (!ackModalId && !revalAckModalId && !docPreviewId) return;
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key !== 'Escape') return;
       const activeEl = document.activeElement as HTMLElement | null;
@@ -1175,6 +1407,9 @@ export const ExamsView: React.FC<{ initialSection?: ExamHubSection }> = ({
       if (ackModalId) {
         e.preventDefault();
         goBack('exams/acknowledgements');
+      } else if (revalAckModalId) {
+        e.preventDefault();
+        goBack('exams/revaluation');
       } else if (docPreviewId) {
         e.preventDefault();
         closePreviewDoc();
@@ -1182,7 +1417,7 @@ export const ExamsView: React.FC<{ initialSection?: ExamHubSection }> = ({
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [ackModalId, closePreviewDoc, docPreviewId, goBack]);
+  }, [ackModalId, closePreviewDoc, docPreviewId, goBack, revalAckModalId]);
 
   const manualCourseBatches = existingBatchesByCourse[manualForm.course] || [];
   const manualMaxSem = totalSemestersForCourse(manualForm.course);
@@ -1223,6 +1458,7 @@ export const ExamsView: React.FC<{ initialSection?: ExamHubSection }> = ({
     { id: 'candidates', label: 'Candidates', icon: 'groups' },
     { id: 'fee-ledger', label: 'Fee Ledger', icon: 'receipt_long', badge: examFees.length },
     { id: 'acknowledgements', label: 'Acknowledgements', icon: 'verified' },
+    { id: 'revaluation', label: 'Revaluation', icon: 'fact_check' },
     { id: 'reports', label: 'Reports', icon: 'summarize' },
     { id: 'timetables', label: 'Timetables', icon: 'calendar_month', badge: examSchedules.length },
   ];
@@ -1917,6 +2153,1280 @@ export const ExamsView: React.FC<{ initialSection?: ExamHubSection }> = ({
                     className="px-3.5 py-1.5 rounded-sm bg-red-700 text-white font-label text-label-sm cursor-pointer disabled:opacity-60"
                   >
                     {hidingDraft ? 'Hiding...' : 'Confirm Hide'}
+                  </button>
+                </div>
+              </form>
+            </div>
+          )}
+        </div>
+      )}
+
+      {hubSection === 'revaluation' && (
+        <div className="flex flex-col gap-4">
+          {/* Exam Notification Selector + Results Release Status */}
+          <div className="p-4 rounded-sm bg-light-surface-container-lowest border border-light-outline-variant flex flex-col gap-3">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="flex flex-wrap items-center gap-2">
+                <label className="font-label text-label-md text-light-on-surface-variant">
+                  Examination:
+                </label>
+                <select
+                  value={activeRevalNotificationId}
+                  onChange={(e) => {
+                    setRevalSelectedStudentId('');
+                    setRevalSelectedPapers([]);
+                    setRevalNotes('');
+                    handleSelectNotification(e.target.value);
+                  }}
+                  className="min-w-[280px] px-3 py-1.5 rounded-sm border border-light-outline-variant bg-white font-body text-body-md"
+                >
+                  {revalExams.length === 0 ? (
+                    <option value="">No examination notifications</option>
+                  ) : (
+                    revalExams.map((item) => {
+                      const statusTag = !item.resultsReleased
+                        ? 'Awaiting Results'
+                        : item.acceptingApplications === false
+                          ? 'Results Released · 15-Day Window Closed'
+                          : 'Results Released · Revaluation Open';
+                      return (
+                        <option key={item.notification.id} value={item.notification.id}>
+                          [{statusTag}] {stripBbaFromText(item.notification.title)}
+                        </option>
+                      );
+                    })
+                  )}
+                </select>
+                <button
+                  type="button"
+                  disabled={loadingRevalExams || loadingRevalDash}
+                  onClick={() => void loadRevaluationData()}
+                  className="px-3 py-1.5 rounded-sm border border-light-outline-variant bg-light-surface-container-low font-label text-label-sm text-light-primary cursor-pointer disabled:opacity-50"
+                >
+                  {loadingRevalDash ? 'Refreshing...' : 'Refresh'}
+                </button>
+                {canManage && (
+                  <button
+                    type="button"
+                    disabled={detectingRevalFromResults || loadingRevalExams}
+                    onClick={async () => {
+                      setDetectingRevalFromResults(true);
+                      try {
+                        const res = await detectRevaluationFromAknuResults();
+                        await loadRevaluationData();
+                        if (res.notificationIds.length > 0) {
+                          handleSelectNotification(res.notificationIds[0]);
+                        }
+                      } finally {
+                        setDetectingRevalFromResults(false);
+                      }
+                    }}
+                    className="px-3 py-1.5 rounded-sm border border-light-outline-variant bg-white font-label text-label-sm text-light-primary cursor-pointer disabled:opacity-50"
+                    title="Auto-open 15-day Revaluation from recent AKNU result uploads even if no prior Exam Notification or Timetable was added"
+                  >
+                    {detectingRevalFromResults ? 'Detecting...' : 'Detect from AKNU Results'}
+                  </button>
+                )}
+                {canManage && activeRevalNotificationId && revalDashboard?.resultsReleased && (
+                  <button
+                    type="button"
+                    disabled={reconcilingReval}
+                    onClick={async () => {
+                      if (!activeRevalNotificationId) return;
+                      setReconcilingReval(true);
+                      try {
+                        await reconcileRevaluationPayments(activeRevalNotificationId);
+                        await loadRevaluationData({ silent: true });
+                      } finally {
+                        setReconcilingReval(false);
+                      }
+                    }}
+                    className="px-3 py-1.5 rounded-sm bg-light-tertiary-container text-light-on-tertiary-container font-label text-label-sm cursor-pointer disabled:opacity-50"
+                  >
+                    {reconcilingReval ? 'Matching...' : 'Sync Revaluation Receipts'}
+                  </button>
+                )}
+              </div>
+
+              {revalDashboard && (
+                <div className="flex flex-wrap items-center gap-2">
+                  <button
+                    type="button"
+                    disabled={filteredRevalApplications.length === 0}
+                    onClick={() =>
+                      exportRevaluationCsv(
+                        filteredRevalApplications,
+                        `rgil-revaluation-${revalDashboard.notification.reference || 'list'}.csv`,
+                      )
+                    }
+                    className="px-2.5 py-1.5 rounded-sm border border-light-outline-variant bg-white font-label text-label-sm text-light-primary cursor-pointer disabled:opacity-40"
+                  >
+                    Export CSV
+                  </button>
+                  <button
+                    type="button"
+                    disabled={filteredRevalApplications.length === 0}
+                    onClick={() =>
+                      exportRevaluationExcel(
+                        filteredRevalApplications,
+                        `rgil-revaluation-${revalDashboard.notification.reference || 'list'}.xlsx`,
+                      )
+                    }
+                    className="px-2.5 py-1.5 rounded-sm border border-light-outline-variant bg-white font-label text-label-sm text-light-primary cursor-pointer disabled:opacity-40"
+                  >
+                    Export Excel
+                  </button>
+                </div>
+              )}
+            </div>
+
+            {revalDashboard && (
+              <div
+                className={`px-3.5 py-2.5 rounded-sm border flex flex-col gap-2 ${
+                  !revalDashboard.resultsReleased
+                    ? 'bg-amber-50 border-amber-300 text-amber-950'
+                    : revalDashboard.acceptingApplications === false
+                      ? 'bg-neutral-100 border-neutral-300 text-neutral-900'
+                      : 'bg-emerald-50 border-emerald-300 text-emerald-950'
+                }`}
+              >
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="flex items-center gap-2 font-body text-body-sm">
+                    <span className="material-symbols-outlined text-[18px]" aria-hidden="true">
+                      {!revalDashboard.resultsReleased
+                        ? 'schedule'
+                        : revalDashboard.acceptingApplications === false
+                          ? 'event_busy'
+                          : 'check_circle'}
+                    </span>
+                    <span>
+                      <strong>
+                        {!revalDashboard.resultsReleased
+                          ? 'Revaluation Locked (Results Not Released):'
+                          : revalDashboard.acceptingApplications === false
+                            ? 'Revaluation Closed (15-Day Window Expired):'
+                            : 'Revaluation Open (15-Day Window from Release Date):'}
+                      </strong>{' '}
+                      {revalDashboard.releaseReason}
+                    </span>
+                  </div>
+                  <span className="font-label text-label-sm tabular-nums">
+                    Flat Fee: ₹1,000 per selected subject · Window: 15 Days from Release
+                  </span>
+                </div>
+
+                {(revalDashboard.semesterWindows || []).length > 0 && (
+                  <div className="overflow-x-auto bg-white/85 rounded-xs border border-black/10">
+                    <table className="w-full text-left border-collapse text-[12px]">
+                      <thead className="bg-black/5 font-label text-[11px] uppercase text-light-on-surface-variant">
+                        <tr>
+                          <th className="px-2.5 py-1.5">Programme &amp; Semester</th>
+                          <th className="px-2.5 py-1.5">Result Release Date</th>
+                          <th className="px-2.5 py-1.5">Revaluation Last Date (+15 Days)</th>
+                          <th className="px-2.5 py-1.5">Date Source</th>
+                          <th className="px-2.5 py-1.5 text-right">15-Day Window Status</th>
+                        </tr>
+                      </thead>
+                      <tbody className="divide-y divide-black/10">
+                        {(revalDashboard.semesterWindows || []).map((w) => (
+                          <tr key={`${w.courseKey}-${w.semester}`}>
+                            <td className="px-2.5 py-1.5 font-label text-light-primary">
+                              {w.programmeLabel} · Sem {ROMAN_SEM[w.semester] || w.semester}
+                            </td>
+                            <td className="px-2.5 py-1.5 font-mono">
+                              {w.releaseDate ? formatDisplayDate(w.releaseDate) : 'Pending'}
+                            </td>
+                            <td className="px-2.5 py-1.5 font-mono">
+                              {w.revaluationEndDate ? formatDisplayDate(w.revaluationEndDate) : '—'}
+                            </td>
+                            <td className="px-2.5 py-1.5 text-light-on-surface-variant">
+                              {w.source || '—'}
+                            </td>
+                            <td className="px-2.5 py-1.5 text-right">
+                              <span
+                                className={`px-2 py-0.5 rounded-xs font-label text-[11px] border ${
+                                  w.windowStatus === 'Open'
+                                    ? 'bg-emerald-50 text-emerald-800 border-emerald-300'
+                                    : w.windowStatus === 'Expired'
+                                      ? 'bg-red-50 text-red-900 border-red-300'
+                                      : 'bg-amber-50 text-amber-900 border-amber-300'
+                                }`}
+                              >
+                                {w.windowStatus === 'Open'
+                                  ? `Open · ${w.daysRemaining ?? 0}d left`
+                                  : w.windowStatus === 'Expired'
+                                    ? 'Closed (15-Day Window Over)'
+                                    : 'Awaiting Results'}
+                              </span>
+                            </td>
+                          </tr>
+                        ))}
+                      </tbody>
+                    </table>
+                  </div>
+                )}
+
+                <p className="text-[11px] text-black/75 m-0">
+                  Release dates are read automatically from the AKNU portal result upload date (<code>resultDate</code>) when results are fetched, or from the Exam Timetable&apos;s Result Declaration Date on/after the Exam Start Date. Even if no prior Exam Notification or Timetable was added, recent AKNU result uploads (within 30 days) auto-open a 15-day Revaluation session (or click <strong>Detect from AKNU Results</strong>). Fee counter payments under <strong>Revaluation Fee</strong> auto-sync here only when paid within each semester&apos;s 15-day window.
+                </p>
+              </div>
+            )}
+
+            {revalDashboard && (
+              <div className="grid grid-cols-2 sm:grid-cols-5 gap-2 pt-1">
+                <div className="p-2.5 rounded-xs bg-light-surface-container-low border border-light-outline-variant">
+                  <div className="font-label text-label-sm text-light-on-surface-variant">
+                    Applications
+                  </div>
+                  <div className="font-title text-title-md text-light-primary tabular-nums">
+                    {revalDashboard.summary.totalApplications}
+                  </div>
+                </div>
+                <div className="p-2.5 rounded-xs bg-light-surface-container-low border border-light-outline-variant">
+                  <div className="font-label text-label-sm text-light-on-surface-variant">
+                    Total Subjects
+                  </div>
+                  <div className="font-title text-title-md text-light-primary tabular-nums">
+                    {revalDashboard.summary.totalSubjects}
+                  </div>
+                </div>
+                <div className="p-2.5 rounded-xs bg-light-surface-container-low border border-light-outline-variant">
+                  <div className="font-label text-label-sm text-light-on-surface-variant">
+                    Total Due
+                  </div>
+                  <div className="font-title text-title-md text-light-primary tabular-nums">
+                    ₹{revalDashboard.summary.totalDue.toLocaleString('en-IN')}
+                  </div>
+                </div>
+                <div className="p-2.5 rounded-xs bg-light-surface-container-low border border-light-outline-variant">
+                  <div className="font-label text-label-sm text-light-on-surface-variant">
+                    Collected
+                  </div>
+                  <div className="font-title text-title-md text-emerald-800 tabular-nums">
+                    ₹{revalDashboard.summary.totalPaid.toLocaleString('en-IN')}
+                  </div>
+                </div>
+                <div className="p-2.5 rounded-xs bg-light-surface-container-low border border-light-outline-variant">
+                  <div className="font-label text-label-sm text-light-on-surface-variant">
+                    Acknowledged
+                  </div>
+                  <div className="font-title text-title-md text-light-primary tabular-nums">
+                    {revalDashboard.summary.acknowledgedCount}
+                  </div>
+                </div>
+              </div>
+            )}
+          </div>
+
+          {/* Application Builder (Only available when results are released and within 15-day window) */}
+          {revalDashboard && canManage && (
+            <div className="p-4 rounded-sm bg-light-surface-container-lowest border border-light-outline-variant flex flex-col gap-3">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div>
+                  <h2 className="font-title text-title-md text-light-primary">
+                    New / Edit Revaluation Application
+                  </h2>
+                  <p className="font-body text-body-sm text-light-on-surface-variant">
+                    Select a student, choose the released semester(s) within their 15-day window, and pick answer scripts to revalue (₹1,000 per subject).
+                  </p>
+                </div>
+                {revalSelectedStudentId && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setRevalSelectedStudentId('');
+                      setRevalSelectedPapers([]);
+                      setRevalNotes('');
+                    }}
+                    className="px-2.5 py-1 rounded-xs border border-light-outline-variant font-label text-label-sm text-light-on-surface-variant hover:text-light-on-surface cursor-pointer"
+                  >
+                    Clear Selection
+                  </button>
+                )}
+              </div>
+
+              {!revalDashboard.resultsReleased ? (
+                <div className="p-3 rounded-sm bg-neutral-100 border border-neutral-300 font-body text-body-sm text-neutral-700">
+                  Revaluation applications cannot be created until examination results are declared or uploaded for this notification.
+                </div>
+              ) : revalDashboard.acceptingApplications === false ? (
+                <div className="p-3 rounded-sm bg-red-50 border border-red-300 font-body text-body-sm text-red-900">
+                  The 15-day revaluation application window from the result release date has closed for all released semesters in this examination.
+                </div>
+              ) : (
+                <div className="grid grid-cols-1 lg:grid-cols-12 gap-4">
+                  {/* Left: Candidate Picker */}
+                  <div className="lg:col-span-5 flex flex-col gap-2">
+                    <label className="font-label text-label-sm text-light-on-surface-variant">
+                      Search Student (Roll No / Name)
+                    </label>
+                    <input
+                      type="search"
+                      value={revalCandidateQuery}
+                      onChange={(e) => setRevalCandidateQuery(e.target.value)}
+                      placeholder="Type roll no or student name..."
+                      className="px-3 py-1.5 rounded-sm border border-light-outline-variant bg-white font-body text-body-sm"
+                    />
+                    <div className="max-h-60 overflow-y-auto border border-light-outline-variant rounded-sm divide-y divide-light-outline-variant bg-white">
+                      {revalFilteredCandidates.length === 0 ? (
+                        <div className="p-3 font-body text-body-sm text-light-on-surface-variant">
+                          No eligible students found for released semesters.
+                        </div>
+                      ) : (
+                        revalFilteredCandidates.map((cand) => {
+                          const selected = cand.studentId === revalSelectedStudentId;
+                          const existing = revalDashboard.applications.find(
+                            (a) => a.studentId === cand.studentId,
+                          );
+                          return (
+                            <button
+                              key={cand.studentId}
+                              type="button"
+                              onClick={() => selectCandidateForReval(cand.studentId)}
+                              className={`w-full text-left px-3 py-2 flex items-center justify-between gap-2 cursor-pointer transition-colors ${
+                                selected
+                                  ? 'bg-[#002147] text-white'
+                                  : 'hover:bg-light-surface-container-low text-light-on-surface'
+                              }`}
+                            >
+                              <div className="min-w-0">
+                                <div className="font-label text-label-sm truncate">
+                                  {cand.fullName}
+                                </div>
+                                <div
+                                  className={`font-mono text-[11px] ${
+                                    selected ? 'text-white/80' : 'text-light-on-surface-variant'
+                                  }`}
+                                >
+                                  {cand.regNo} · {cand.batch} · Sem{' '}
+                                  {cand.availableSemesters.map((s) => ROMAN_SEM[s] || s).join(', ')}
+                                </div>
+                              </div>
+                              {existing && (
+                                <span
+                                  className={`px-1.5 py-0.5 rounded-xs font-label text-[10px] shrink-0 ${
+                                    selected
+                                      ? 'bg-white/20 text-white'
+                                      : 'bg-light-tertiary-container text-light-on-tertiary-container'
+                                  }`}
+                                >
+                                  {existing.status}
+                                </span>
+                              )}
+                            </button>
+                          );
+                        })
+                      )}
+                    </div>
+                  </div>
+
+                  {/* Right: Semester & Subject Selection */}
+                  <div className="lg:col-span-7 flex flex-col gap-3">
+                    {!revalSelectedCandidate ? (
+                      <div className="h-full min-h-[180px] rounded-sm border border-dashed border-light-outline-variant bg-light-surface-container-low/40 flex items-center justify-center p-4 text-center font-body text-body-sm text-light-on-surface-variant">
+                        Select a student on the left to choose their released semester(s) and subjects for revaluation.
+                      </div>
+                    ) : (
+                      <>
+                        <div className="flex flex-wrap items-center justify-between gap-2 pb-2 border-b border-light-outline-variant">
+                          <div>
+                            <div className="font-label text-label-md text-light-primary">
+                              {revalSelectedCandidate.fullName} ({revalSelectedCandidate.regNo})
+                            </div>
+                            <div className="font-body text-body-sm text-light-on-surface-variant">
+                              {revalSelectedCandidate.course} · {revalSelectedCandidate.batch}
+                            </div>
+                          </div>
+                          <div className="flex flex-wrap items-center gap-1">
+                            <button
+                              type="button"
+                              onClick={() => setRevalSemesterFilter('ALL')}
+                              className={`px-2 py-1 rounded-xs font-label text-label-sm border cursor-pointer ${
+                                revalSemesterFilter === 'ALL'
+                                  ? 'bg-light-primary text-white border-light-primary'
+                                  : 'bg-white border-light-outline-variant'
+                              }`}
+                            >
+                              All Semesters
+                            </button>
+                            {revalSelectedCandidate.availableSemesters.map((sem) => (
+                              <button
+                                key={sem}
+                                type="button"
+                                onClick={() => setRevalSemesterFilter(sem)}
+                                className={`px-2 py-1 rounded-xs font-label text-label-sm border cursor-pointer ${
+                                  revalSemesterFilter === sem
+                                    ? 'bg-light-primary text-white border-light-primary'
+                                    : 'bg-white border-light-outline-variant'
+                                }`}
+                              >
+                                Sem {ROMAN_SEM[sem] || sem}
+                              </button>
+                            ))}
+                          </div>
+                        </div>
+
+                        <div className="max-h-64 overflow-y-auto flex flex-col gap-3 pr-1">
+                          {revalSelectedCandidate.availableSemesters
+                            .filter(
+                              (sem) => revalSemesterFilter === 'ALL' || sem === revalSemesterFilter,
+                            )
+                            .map((sem) => {
+                              const papers = revalSelectedCandidate.subjectsBySemester[sem] || [];
+                              const candCourseKey = courseKeyOf(
+                                revalSelectedCandidate.course,
+                                revalSelectedCandidate.regNo,
+                              );
+                              const semWin = revalWindowByKey.get(`${candCourseKey}|${sem}`);
+                              const semOpen = !semWin || semWin.windowStatus === 'Open';
+                              return (
+                                <div
+                                  key={sem}
+                                  className="border border-light-outline-variant rounded-sm overflow-hidden"
+                                >
+                                  <div className="px-3 py-1.5 bg-light-surface-container-low border-b border-light-outline-variant flex flex-wrap items-center justify-between gap-2 font-label text-label-sm text-light-primary">
+                                    <span>
+                                      Semester {ROMAN_SEM[sem] || sem} ({papers.length} subject
+                                      {papers.length === 1 ? '' : 's'})
+                                    </span>
+                                    {semWin && semWin.releaseDate && (
+                                      <span
+                                        className={`font-mono text-[11px] ${
+                                          semOpen ? 'text-emerald-800' : 'text-red-800'
+                                        }`}
+                                      >
+                                        Released {formatDisplayDate(semWin.releaseDate)} · Last Date{' '}
+                                        {formatDisplayDate(semWin.revaluationEndDate)}{' '}
+                                        {semOpen
+                                          ? `(${semWin.daysRemaining ?? 0}d left)`
+                                          : '(15-day window closed)'}
+                                      </span>
+                                    )}
+                                  </div>
+                                  <div className="divide-y divide-light-outline-variant bg-white">
+                                    {papers.map((p) => {
+                                      const checked = revalSelectedPapers.some(
+                                        (sp) =>
+                                          sp.semester === p.semester &&
+                                          sp.paperCode === p.paperCode,
+                                      );
+                                      return (
+                                        <label
+                                          key={`${p.semester}-${p.paperCode}`}
+                                          className={`px-3 py-1.5 flex items-center justify-between gap-3 ${
+                                            !semOpen && !checked
+                                              ? 'opacity-50 cursor-not-allowed bg-neutral-50'
+                                              : checked
+                                                ? 'bg-blue-50/70 cursor-pointer'
+                                                : 'hover:bg-neutral-50 cursor-pointer'
+                                          }`}
+                                        >
+                                          <div className="flex items-center gap-2.5 min-w-0">
+                                            <input
+                                              type="checkbox"
+                                              disabled={!semOpen && !checked}
+                                              checked={checked}
+                                              onChange={(e) => {
+                                                if (e.target.checked) {
+                                                  if (!semOpen) return;
+                                                  setRevalSelectedPapers((prev) => [
+                                                    ...prev,
+                                                    {
+                                                      semester: p.semester,
+                                                      paperCode: p.paperCode,
+                                                      paperName: p.paperName,
+                                                      paperType: p.paperType,
+                                                      grade: p.grade,
+                                                      totalMarks: p.totalMarks,
+                                                      status: p.status,
+                                                    },
+                                                  ]);
+                                                } else {
+                                                  setRevalSelectedPapers((prev) =>
+                                                    prev.filter(
+                                                      (sp) =>
+                                                        !(
+                                                          sp.semester === p.semester &&
+                                                          sp.paperCode === p.paperCode
+                                                        ),
+                                                    ),
+                                                  );
+                                                }
+                                              }}
+                                            />
+                                            <span className="font-mono text-label-sm text-light-primary shrink-0">
+                                              {p.paperCode}
+                                            </span>
+                                            <span className="font-body text-body-sm text-light-on-surface truncate">
+                                              {p.paperName}
+                                            </span>
+                                          </div>
+                                          <div className="flex items-center gap-2 shrink-0 font-mono text-[11px] text-light-on-surface-variant">
+                                            {typeof p.totalMarks === 'number' && (
+                                              <span>{p.totalMarks}/100</span>
+                                            )}
+                                            {p.grade && <span>{p.grade}</span>}
+                                            {p.status && (
+                                              <span
+                                                className={`px-1.5 py-0.5 rounded-xs ${
+                                                  p.status === 'Pass'
+                                                    ? 'bg-emerald-50 text-emerald-800'
+                                                    : 'bg-red-50 text-red-800'
+                                                }`}
+                                              >
+                                                {p.status}
+                                              </span>
+                                            )}
+                                          </div>
+                                        </label>
+                                      );
+                                    })}
+                                  </div>
+                                </div>
+                              );
+                            })}
+                        </div>
+
+                        <div className="flex flex-wrap items-center justify-between gap-3 pt-2 border-t border-light-outline-variant">
+                          <div className="flex flex-col gap-0.5">
+                            <span className="font-label text-label-md text-light-primary tabular-nums">
+                              Selected: {revalSelectedPapers.length} subject
+                              {revalSelectedPapers.length === 1 ? '' : 's'} · Fee:{' '}
+                              ₹{(revalSelectedPapers.length * 1000).toLocaleString('en-IN')}
+                            </span>
+                            {hasExpiredSelection && (
+                              <span className="text-[11px] text-red-700">
+                                Deselect expired-semester subjects before saving.
+                              </span>
+                            )}
+                            <input
+                              type="text"
+                              value={revalNotes}
+                              onChange={(e) => setRevalNotes(e.target.value)}
+                              placeholder="Optional remarks / application reference"
+                              className="mt-1 px-2.5 py-1 rounded-sm border border-light-outline-variant bg-white font-body text-body-sm w-72"
+                            />
+                          </div>
+                          <button
+                            type="button"
+                            disabled={
+                              savingRevalApp ||
+                              revalSelectedPapers.length === 0 ||
+                              hasExpiredSelection
+                            }
+                            onClick={async () => {
+                              if (!activeRevalNotificationId || !revalSelectedCandidate) return;
+                              setSavingRevalApp(true);
+                              try {
+                                await saveRevaluationApplication(activeRevalNotificationId, {
+                                  studentId: revalSelectedCandidate.studentId,
+                                  rollNo: revalSelectedCandidate.regNo,
+                                  selectedPapers: revalSelectedPapers.map((p) => ({
+                                    semester: p.semester,
+                                    paperCode: p.paperCode,
+                                    paperName: p.paperName,
+                                  })),
+                                  notes: revalNotes,
+                                });
+                                await loadRevaluationData({ silent: true });
+                              } finally {
+                                setSavingRevalApp(false);
+                              }
+                            }}
+                            className="px-4 py-2 rounded-sm bg-light-primary text-light-on-primary font-label text-label-md cursor-pointer disabled:opacity-50"
+                          >
+                            {savingRevalApp ? 'Saving...' : 'Save Revaluation Application'}
+                          </button>
+                        </div>
+                      </>
+                    )}
+                  </div>
+                </div>
+              )}
+            </div>
+          )}
+
+          {/* Revaluation Applications Table */}
+          {revalDashboard && (
+            <div className="p-4 rounded-sm bg-light-surface-container-lowest border border-light-outline-variant flex flex-col gap-3">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <h3 className="font-title text-title-md text-light-primary">
+                  Revaluation Applications ({filteredRevalApplications.length})
+                </h3>
+                <div className="flex flex-wrap items-center gap-2">
+                  <select
+                    value={revalStatusFilter}
+                    onChange={(e) =>
+                      setRevalStatusFilter(
+                        e.target.value as 'ALL' | 'Applied' | 'Paid' | 'Acknowledged',
+                      )
+                    }
+                    className="px-2.5 py-1.5 rounded-sm border border-light-outline-variant bg-white font-body text-body-sm"
+                  >
+                    <option value="ALL">All Statuses</option>
+                    <option value="Applied">Applied (Pending Payment)</option>
+                    <option value="Paid">Paid (Ready for Ack)</option>
+                    <option value="Acknowledged">Acknowledged</option>
+                  </select>
+                  <input
+                    type="search"
+                    value={revalSearchInput}
+                    onChange={(e) => setRevalSearchInput(e.target.value)}
+                    placeholder="Search roll no, name, receipt, paper..."
+                    className="px-3 py-1.5 rounded-sm border border-light-outline-variant bg-white font-body text-body-sm w-64"
+                  />
+                </div>
+              </div>
+
+              {filteredRevalApplications.length === 0 ? (
+                <div className="p-6 text-center font-body text-body-md text-light-on-surface-variant border border-light-outline-variant rounded-sm">
+                  No revaluation applications recorded yet for this examination.
+                </div>
+              ) : (
+                <div className="overflow-x-auto border border-light-outline-variant rounded-sm">
+                  <table className="w-full text-left border-collapse">
+                    <thead className="bg-light-surface-container-low border-b border-light-outline-variant font-label text-label-sm text-light-on-surface-variant uppercase">
+                      <tr>
+                        <th className="px-3 py-2">Student</th>
+                        <th className="px-3 py-2">Semesters &amp; Subjects</th>
+                        <th className="px-3 py-2 text-right">Fee Due / Paid</th>
+                        <th className="px-3 py-2">Receipts &amp; Tx Refs</th>
+                        <th className="px-3 py-2">Status</th>
+                        <th className="px-3 py-2">RV Outcome</th>
+                        <th className="px-3 py-2 text-right">Actions</th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-light-outline-variant font-body text-body-sm">
+                      {filteredRevalApplications.map((app) => {
+                        const matchedAck = (revalDashboard.acknowledgements || []).find(
+                          (a) =>
+                            a.applicationId === app.id &&
+                            a.status === 'Issued',
+                        );
+                        return (
+                          <tr key={app.id} data-nav-row-id={app.id}>
+                            <td className="px-3 py-2.5">
+                              <div className="font-label text-label-md text-light-primary">
+                                {app.fullName}
+                              </div>
+                              <div className="font-mono text-label-sm text-light-on-surface-variant">
+                                {app.rollNo} · {app.batch}
+                              </div>
+                            </td>
+                            <td className="px-3 py-2.5">
+                              <div className="font-label text-label-sm text-light-primary">
+                                Sem {app.semesters.map((s) => ROMAN_SEM[s] || s).join(', ')} (
+                                {app.subjectCount} subj)
+                              </div>
+                              <div className="text-[12px] text-light-on-surface-variant max-w-md">
+                                {app.selectedPapers
+                                  .map((p) => `${p.paperCode} ${p.paperName}`)
+                                  .join(' · ')}
+                              </div>
+                            </td>
+                            <td className="px-3 py-2.5 text-right tabular-nums">
+                              <div className="font-label text-light-primary">
+                                Due: ₹{app.feeDue.toLocaleString('en-IN')}
+                              </div>
+                              <div className="text-[12px] text-emerald-800">
+                                Paid: ₹{app.feePaid.toLocaleString('en-IN')}
+                              </div>
+                            </td>
+                            <td className="px-3 py-2.5 font-mono text-[11px]">
+                              <div>
+                                {app.receiptNos.length > 0 ? app.receiptNos.join(', ') : '—'}
+                              </div>
+                              {app.transactionIds.length > 0 && (
+                                <div className="text-light-on-surface-variant">
+                                  Ref: {app.transactionIds.join(', ')}
+                                </div>
+                              )}
+                            </td>
+                            <td className="px-3 py-2.5 whitespace-nowrap">
+                              <span
+                                className={`px-2 py-0.5 rounded-xs border font-label text-label-sm ${
+                                  app.status === 'Acknowledged'
+                                    ? 'bg-emerald-50 text-emerald-800 border-emerald-300'
+                                    : app.status === 'Paid'
+                                      ? 'bg-blue-50 text-blue-900 border-blue-300'
+                                      : 'bg-amber-50 text-amber-900 border-amber-300'
+                                }`}
+                              >
+                                {app.status}
+                              </span>
+                              {app.acknowledgementNo && (
+                                <div className="font-mono text-[11px] text-light-primary mt-0.5">
+                                  {app.acknowledgementNo}
+                                </div>
+                              )}
+                            </td>
+                            <td className="px-3 py-2.5 text-[11px]">
+                              <div className="font-label font-semibold">
+                                {app.rvOutcomeSummary === 'Cleared' ? (
+                                  <span className="text-emerald-800">Cleared</span>
+                                ) : app.rvOutcomeSummary === 'Changed' ? (
+                                  <span className="text-blue-800">Grade Changed</span>
+                                ) : (
+                                  <span className="text-light-on-surface-variant">No Change</span>
+                                )}
+                              </div>
+                              <div className="space-y-0.5 mt-0.5 font-mono text-light-on-surface-variant">
+                                {app.selectedPapers.map((p) => {
+                                  const before = p.grade || p.status || '—';
+                                  const current = p.currentGrade || p.currentStatus || before;
+                                  const changed =
+                                    p.outcomeStatus === 'Cleared via RV' ||
+                                    p.outcomeStatus === 'Cleared' ||
+                                    p.outcomeStatus === 'Grade Changed';
+                                  return (
+                                    <div key={`${p.semester}-${p.paperCode}`}>
+                                      {p.paperCode}: {before} →{' '}
+                                      <span className={changed ? 'font-bold text-emerald-800' : ''}>
+                                        {current}
+                                      </span>
+                                      {p.outcomeStatus === 'Cleared via RV' ? ' (RV)' : ''}
+                                    </div>
+                                  );
+                                })}
+                              </div>
+                            </td>
+                            <td className="px-3 py-2.5 text-right whitespace-nowrap">
+                              <div className="inline-flex flex-wrap items-center justify-end gap-1.5">
+                                {canManage && (
+                                  <>
+                                    <button
+                                      type="button"
+                                      onClick={() => selectCandidateForReval(app.studentId)}
+                                      className="px-2 py-1 rounded-xs border border-light-outline-variant bg-white font-label text-label-sm text-light-primary cursor-pointer"
+                                    >
+                                      Edit
+                                    </button>
+                                    <button
+                                      type="button"
+                                      onClick={() => {
+                                        setRevalAttachTargetId(app.id);
+                                        setRevalAttachFeeId('');
+                                        setRevalAttachAmount('');
+                                        setRevalAttachReason('');
+                                        setRevalUnlinkReason('');
+                                      }}
+                                      className="px-2 py-1 rounded-xs border border-light-outline-variant bg-white font-label text-label-sm text-light-primary cursor-pointer"
+                                    >
+                                      Receipts ({app.allocations.length})
+                                    </button>
+                                  </>
+                                )}
+                                {matchedAck ? (
+                                  <button
+                                    type="button"
+                                    onClick={() =>
+                                      commitRevalQuery(
+                                        { rvAckId: matchedAck.id },
+                                        { push: true, highlightId: app.id },
+                                      )
+                                    }
+                                    className="px-2.5 py-1 rounded-xs bg-light-primary text-light-on-primary font-label text-label-sm cursor-pointer"
+                                  >
+                                    View / Print
+                                  </button>
+                                ) : (
+                                  canManage &&
+                                  app.feePaid >= app.feeDue &&
+                                  app.feeDue > 0 && (
+                                    <button
+                                      type="button"
+                                      onClick={async () => {
+                                        if (!activeRevalNotificationId) return;
+                                        const issued = await issueRevaluationAcknowledgement(
+                                          activeRevalNotificationId,
+                                          { applicationId: app.id },
+                                        );
+                                        await loadRevaluationData({ silent: true });
+                                        commitRevalQuery(
+                                          { rvAckId: issued.id },
+                                          { push: true, highlightId: issued.id },
+                                        );
+                                      }}
+                                      className="px-2.5 py-1 rounded-xs bg-emerald-700 text-white font-label text-label-sm cursor-pointer"
+                                    >
+                                      Issue Ack
+                                    </button>
+                                  )
+                                )}
+                                {canManage && (
+                                  <button
+                                    type="button"
+                                    onClick={() => {
+                                      setRevalWithdrawTarget(app);
+                                      setRevalWithdrawReason('');
+                                    }}
+                                    className="px-2 py-1 rounded-xs border border-red-300 bg-red-50 text-red-900 font-label text-label-sm cursor-pointer"
+                                  >
+                                    Withdraw
+                                  </button>
+                                )}
+                              </div>
+                            </td>
+                          </tr>
+                        );
+                      })}
+                    </tbody>
+                  </table>
+                </div>
+              )}
+            </div>
+          )}
+
+          {/* Revaluation Acknowledgements & Counter Receipts */}
+          {revalDashboard && (
+            <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
+              <div className="p-4 rounded-sm bg-light-surface-container-lowest border border-light-outline-variant flex flex-col gap-2.5">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <h3 className="font-title text-title-sm text-light-primary">
+                    Revaluation Acknowledgements ({revalDashboard.acknowledgements.length})
+                  </h3>
+                  <label className="inline-flex items-center gap-1.5 font-label text-label-sm cursor-pointer">
+                    <input
+                      type="checkbox"
+                      checked={revalShowHiddenAcks}
+                      onChange={(e) => setRevalShowHiddenAcks(e.target.checked)}
+                    />
+                    <span>Show hidden / voided</span>
+                  </label>
+                </div>
+                <div className="divide-y divide-light-outline-variant border border-light-outline-variant rounded-sm max-h-72 overflow-y-auto">
+                  {revalDashboard.acknowledgements.length === 0 ? (
+                    <div className="p-4 text-center font-body text-body-sm text-light-on-surface-variant">
+                      No revaluation acknowledgements issued yet.
+                    </div>
+                  ) : (
+                    revalDashboard.acknowledgements.map((ack) => (
+                      <div
+                        key={ack.id}
+                        className="px-3 py-2 flex flex-wrap items-center justify-between gap-2"
+                      >
+                        <div>
+                          <div className="font-mono text-label-sm text-light-primary">
+                            {ack.acknowledgementNo} · {ack.rollNo}
+                          </div>
+                          <div className="text-[11px] text-light-on-surface-variant">
+                            {formatAckDateTime(ack.issuedAt)} · ₹
+                            {ack.totalFeePaid.toLocaleString('en-IN')} · {ack.selectedPapers.length}{' '}
+                            subj ({ack.status})
+                          </div>
+                        </div>
+                        <div className="flex items-center gap-1.5">
+                          <a
+                            href={`/verify?ack=${encodeURIComponent(ack.acknowledgementNo)}`}
+                            target="_blank"
+                            rel="noopener noreferrer"
+                            className="px-2 py-1 rounded-xs border border-[#002147] text-[#002147] font-label text-[11px]"
+                          >
+                            Verify
+                          </a>
+                          <button
+                            type="button"
+                            onClick={() =>
+                              commitRevalQuery({ rvAckId: ack.id }, { push: true })
+                            }
+                            className="px-2 py-1 rounded-xs bg-light-primary text-light-on-primary font-label text-[11px] cursor-pointer"
+                          >
+                            View / Print
+                          </button>
+                          {canEdit && ack.status === 'Voided' && !ack.hiddenAt && (
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setRevalHideAckTarget(ack);
+                                setRevalHideAckReason('');
+                              }}
+                              className="px-2 py-1 rounded-xs border border-red-300 bg-red-50 text-red-900 font-label text-[11px] cursor-pointer"
+                            >
+                              Hide
+                            </button>
+                          )}
+                        </div>
+                      </div>
+                    ))
+                  )}
+                </div>
+              </div>
+
+              <div className="p-4 rounded-sm bg-light-surface-container-lowest border border-light-outline-variant flex flex-col gap-2.5">
+                <h3 className="font-title text-title-sm text-light-primary">
+                  Synced Revaluation Fee Receipts ({revalDashboard.receipts.length})
+                </h3>
+                <div className="divide-y divide-light-outline-variant border border-light-outline-variant rounded-sm max-h-72 overflow-y-auto">
+                  {revalDashboard.receipts.length === 0 ? (
+                    <div className="p-4 text-center font-body text-body-sm text-light-on-surface-variant">
+                      No Revaluation Fee counter receipts synced yet.
+                    </div>
+                  ) : (
+                    revalDashboard.receipts.map((rec) => (
+                      <div
+                        key={rec.id}
+                        className="px-3 py-2 flex items-center justify-between gap-2 text-body-sm"
+                      >
+                        <div className="min-w-0">
+                          <div className="font-mono text-label-sm text-light-primary">
+                            {rec.receiptNo} · {rec.rollNo}
+                          </div>
+                          <div className="text-[11px] text-light-on-surface-variant truncate">
+                            {rec.studentName} · {rec.receiptDate} · Ref: {rec.paymentRef || '—'}
+                          </div>
+                        </div>
+                        <div className="text-right shrink-0 tabular-nums">
+                          <div className="font-label text-label-sm text-light-primary">
+                            ₹{rec.amount.toLocaleString('en-IN')}
+                          </div>
+                          <div
+                            className={`text-[11px] ${
+                              rec.unallocatedAmount > 0 ? 'text-amber-800' : 'text-emerald-800'
+                            }`}
+                          >
+                            {rec.unallocatedAmount > 0
+                              ? `Unallocated ₹${rec.unallocatedAmount.toLocaleString('en-IN')}`
+                              : 'Allocated'}
+                          </div>
+                        </div>
+                      </div>
+                    ))
+                  )}
+                </div>
+              </div>
+            </div>
+          )}
+
+          {/* Revaluation Acknowledgement View / Print Modal */}
+          <ExamAcknowledgementModal
+            revaluationAcknowledgement={selectedRevalAckModal}
+            notification={revalDashboard?.notification || null}
+            studentMeta={
+              selectedRevalAckModal
+                ? studentLookupById.get(selectedRevalAckModal.studentId) || null
+                : null
+            }
+            canVoid={canEdit}
+            onClose={() => goBack('exams/revaluation')}
+            onVoid={async (ackId, opts) => {
+              if (!activeRevalNotificationId) return;
+              const resp = await voidRevaluationAcknowledgement(
+                activeRevalNotificationId,
+                ackId,
+                opts,
+              );
+              await loadRevaluationData({ silent: true });
+              const nextAck = resp.reissued || resp.voided;
+              if (nextAck) {
+                commitRevalQuery({ rvAckId: nextAck.id });
+              }
+            }}
+          />
+
+          {/* Attach / Unlink Revaluation Receipt Modal */}
+          {revalAttachTarget && revalDashboard && (
+            <div
+              role="dialog"
+              aria-modal="true"
+              aria-label="Manage revaluation fee receipts"
+              className="fixed inset-0 z-50 bg-black/50 flex items-center justify-center p-4"
+              onClick={(e) => {
+                if (e.target === e.currentTarget && !busyRevalAttach) setRevalAttachTargetId(null);
+              }}
+            >
+              <div className="w-full max-w-2xl rounded-sm bg-white border-2 border-[#002147] p-5 flex flex-col gap-3 max-h-[85vh] overflow-y-auto">
+                <div className="flex items-center justify-between">
+                  <div>
+                    <h3 className="font-title text-title-md text-[#002147]">
+                      Revaluation Fee Receipts — {revalAttachTarget.fullName}
+                    </h3>
+                    <p className="font-body text-body-sm text-light-on-surface-variant">
+                      {revalAttachTarget.rollNo} · Due ₹
+                      {revalAttachTarget.feeDue.toLocaleString('en-IN')} · Paid ₹
+                      {revalAttachTarget.feePaid.toLocaleString('en-IN')}
+                    </p>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => setRevalAttachTargetId(null)}
+                    className="px-2.5 py-1 rounded-xs border border-light-outline-variant font-label text-label-sm cursor-pointer"
+                  >
+                    Close
+                  </button>
+                </div>
+
+                {revalAttachTarget.allocations.length > 0 && (
+                  <div className="border border-light-outline-variant rounded-sm p-3 flex flex-col gap-2">
+                    <div className="font-label text-label-sm text-light-primary">
+                      Attached Receipts
+                    </div>
+                    <input
+                      type="text"
+                      value={revalUnlinkReason}
+                      onChange={(e) => setRevalUnlinkReason(e.target.value)}
+                      placeholder="Mandatory reason before unlinking a receipt..."
+                      className="px-2.5 py-1.5 rounded-sm border border-light-outline-variant font-body text-body-sm"
+                    />
+                    {revalAttachTarget.allocations.map((al) => (
+                      <div
+                        key={al.allocationId}
+                        className="flex items-center justify-between gap-2 text-body-sm border-t border-light-outline-variant pt-2"
+                      >
+                        <span className="font-mono">
+                          {al.receiptNo} · {al.receiptDate} · ₹
+                          {al.allocatedAmount.toLocaleString('en-IN')} ({al.matchMode})
+                        </span>
+                        <button
+                          type="button"
+                          disabled={busyRevalAttach || !revalUnlinkReason.trim()}
+                          onClick={async () => {
+                            if (!activeRevalNotificationId || !revalUnlinkReason.trim()) return;
+                            setBusyRevalAttach(true);
+                            try {
+                              await unlinkRevaluationPayment(activeRevalNotificationId, {
+                                allocationId: al.allocationId,
+                                reason: revalUnlinkReason.trim(),
+                              });
+                              setRevalUnlinkReason('');
+                              await loadRevaluationData({ silent: true });
+                            } finally {
+                              setBusyRevalAttach(false);
+                            }
+                          }}
+                          className="px-2 py-1 rounded-xs border border-red-300 bg-red-50 text-red-900 font-label text-label-sm cursor-pointer disabled:opacity-40"
+                        >
+                          Unlink
+                        </button>
+                      </div>
+                    ))}
+                  </div>
+                )}
+
+                <div className="border border-light-outline-variant rounded-sm p-3 flex flex-col gap-2">
+                  <div className="font-label text-label-sm text-light-primary">
+                    Attach Unallocated Revaluation Fee Receipt
+                  </div>
+                  <select
+                    value={revalAttachFeeId}
+                    onChange={(e) => {
+                      const nextId = e.target.value;
+                      setRevalAttachFeeId(nextId);
+                      const rec = revalDashboard.receipts.find((r) => r.id === nextId);
+                      if (rec) {
+                        const remDue = Math.max(
+                          0,
+                          revalAttachTarget.feeDue - revalAttachTarget.feePaid,
+                        );
+                        setRevalAttachAmount(
+                          String(remDue > 0 ? Math.min(rec.unallocatedAmount, remDue) : rec.unallocatedAmount),
+                        );
+                      }
+                    }}
+                    className="px-2.5 py-1.5 rounded-sm border border-light-outline-variant bg-white font-body text-body-sm"
+                  >
+                    <option value="">Select receipt with available balance...</option>
+                    {revalDashboard.receipts
+                      .filter((r) => r.unallocatedAmount > 0)
+                      .sort((a, b) => {
+                        const aMatch = a.rollNo === revalAttachTarget.rollNo ? 0 : 1;
+                        const bMatch = b.rollNo === revalAttachTarget.rollNo ? 0 : 1;
+                        return aMatch - bMatch;
+                      })
+                      .map((rec) => (
+                        <option key={rec.id} value={rec.id}>
+                          {rec.receiptNo} · {rec.rollNo} · {rec.studentName} · Available ₹
+                          {rec.unallocatedAmount.toLocaleString('en-IN')}
+                        </option>
+                      ))}
+                  </select>
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                    <input
+                      type="number"
+                      min={1}
+                      value={revalAttachAmount}
+                      onChange={(e) => setRevalAttachAmount(e.target.value)}
+                      placeholder="Amount (₹)"
+                      className="px-2.5 py-1.5 rounded-sm border border-light-outline-variant font-body text-body-sm"
+                    />
+                    <input
+                      type="text"
+                      value={revalAttachReason}
+                      onChange={(e) => setRevalAttachReason(e.target.value)}
+                      placeholder="Mandatory reason for manual attach *"
+                      className="px-2.5 py-1.5 rounded-sm border border-light-outline-variant font-body text-body-sm"
+                    />
+                  </div>
+                  <div className="flex justify-end">
+                    <button
+                      type="button"
+                      disabled={
+                        busyRevalAttach || !revalAttachFeeId || !revalAttachReason.trim()
+                      }
+                      onClick={async () => {
+                        if (
+                          !activeRevalNotificationId ||
+                          !revalAttachFeeId ||
+                          !revalAttachReason.trim()
+                        ) {
+                          return;
+                        }
+                        setBusyRevalAttach(true);
+                        try {
+                          await attachRevaluationPayment(activeRevalNotificationId, {
+                            applicationId: revalAttachTarget.id,
+                            examFeeId: revalAttachFeeId,
+                            amount: Number(revalAttachAmount) || undefined,
+                            reason: revalAttachReason.trim(),
+                          });
+                          setRevalAttachFeeId('');
+                          setRevalAttachAmount('');
+                          setRevalAttachReason('');
+                          await loadRevaluationData({ silent: true });
+                        } finally {
+                          setBusyRevalAttach(false);
+                        }
+                      }}
+                      className="px-3.5 py-1.5 rounded-sm bg-light-primary text-light-on-primary font-label text-label-sm cursor-pointer disabled:opacity-40"
+                    >
+                      Attach Receipt
+                    </button>
+                  </div>
+                </div>
+              </div>
+            </div>
+          )}
+
+          {/* Withdraw Application Modal */}
+          {revalWithdrawTarget && (
+            <div
+              role="dialog"
+              aria-modal="true"
+              aria-label="Withdraw revaluation application"
+              className="fixed inset-0 z-50 bg-black/50 flex items-center justify-center p-4"
+              onClick={(e) => {
+                if (e.target === e.currentTarget && !busyRevalWithdraw) setRevalWithdrawTarget(null);
+              }}
+            >
+              <form
+                onSubmit={async (e) => {
+                  e.preventDefault();
+                  const clean = revalWithdrawReason.trim();
+                  if (!clean || !activeRevalNotificationId) return;
+                  setBusyRevalWithdraw(true);
+                  try {
+                    await deleteRevaluationApplication(
+                      activeRevalNotificationId,
+                      revalWithdrawTarget.id,
+                      clean,
+                    );
+                    setRevalWithdrawTarget(null);
+                    setRevalWithdrawReason('');
+                    await loadRevaluationData({ silent: true });
+                  } finally {
+                    setBusyRevalWithdraw(false);
+                  }
+                }}
+                className="w-full max-w-md rounded-sm bg-white border-2 border-[#002147] p-5 flex flex-col gap-3"
+              >
+                <div className="font-title text-title-md text-[#002147]">
+                  Withdraw Revaluation Application
+                </div>
+                <p className="font-body text-body-sm text-light-on-surface-variant">
+                  Withdraw application for <strong>{revalWithdrawTarget.fullName}</strong> (
+                  {revalWithdrawTarget.rollNo}). Note: paid/acknowledged applications cannot be
+                  withdrawn until receipts/acks are reversed.
+                </p>
+                <input
+                  type="text"
+                  required
+                  value={revalWithdrawReason}
+                  onChange={(e) => setRevalWithdrawReason(e.target.value)}
+                  placeholder="Mandatory withdrawal reason *"
+                  className="px-3 py-2 rounded-sm border border-light-outline-variant font-body text-body-md"
+                />
+                <div className="flex justify-end gap-2">
+                  <button
+                    type="button"
+                    disabled={busyRevalWithdraw}
+                    onClick={() => setRevalWithdrawTarget(null)}
+                    className="px-3 py-1.5 rounded-sm border border-light-outline-variant font-label text-label-sm cursor-pointer"
+                  >
+                    Cancel
+                  </button>
+                  <button
+                    type="submit"
+                    disabled={busyRevalWithdraw || !revalWithdrawReason.trim()}
+                    className="px-3 py-1.5 rounded-sm bg-red-700 text-white font-label text-label-sm cursor-pointer disabled:opacity-50"
+                  >
+                    {busyRevalWithdraw ? 'Withdrawing...' : 'Confirm Withdraw'}
+                  </button>
+                </div>
+              </form>
+            </div>
+          )}
+
+          {/* Hide Voided Revaluation Acknowledgement Modal */}
+          {revalHideAckTarget && (
+            <div
+              role="dialog"
+              aria-modal="true"
+              aria-label="Hide voided revaluation acknowledgement"
+              className="fixed inset-0 z-50 bg-black/50 flex items-center justify-center p-4"
+              onClick={(e) => {
+                if (e.target === e.currentTarget && !busyRevalHideAck) setRevalHideAckTarget(null);
+              }}
+            >
+              <form
+                onSubmit={async (e) => {
+                  e.preventDefault();
+                  const clean = revalHideAckReason.trim();
+                  if (!clean || !activeRevalNotificationId) return;
+                  setBusyRevalHideAck(true);
+                  try {
+                    await hideRevaluationAcknowledgement(
+                      activeRevalNotificationId,
+                      revalHideAckTarget.id,
+                      clean,
+                    );
+                    setRevalHideAckTarget(null);
+                    setRevalHideAckReason('');
+                    await loadRevaluationData({ silent: true });
+                  } finally {
+                    setBusyRevalHideAck(false);
+                  }
+                }}
+                className="w-full max-w-md rounded-sm bg-white border-2 border-[#002147] p-5 flex flex-col gap-3"
+              >
+                <div className="font-title text-title-md text-[#002147]">
+                  Hide Voided Acknowledgement
+                </div>
+                <p className="font-body text-body-sm text-light-on-surface-variant">
+                  Hide <strong>{revalHideAckTarget.acknowledgementNo}</strong> from the default
+                  revaluation acknowledgements list.
+                </p>
+                <input
+                  type="text"
+                  required
+                  value={revalHideAckReason}
+                  onChange={(e) => setRevalHideAckReason(e.target.value)}
+                  placeholder="Mandatory reason *"
+                  className="px-3 py-2 rounded-sm border border-light-outline-variant font-body text-body-md"
+                />
+                <div className="flex justify-end gap-2">
+                  <button
+                    type="button"
+                    disabled={busyRevalHideAck}
+                    onClick={() => setRevalHideAckTarget(null)}
+                    className="px-3 py-1.5 rounded-sm border border-light-outline-variant font-label text-label-sm cursor-pointer"
+                  >
+                    Cancel
+                  </button>
+                  <button
+                    type="submit"
+                    disabled={busyRevalHideAck || !revalHideAckReason.trim()}
+                    className="px-3 py-1.5 rounded-sm bg-red-700 text-white font-label text-label-sm cursor-pointer disabled:opacity-50"
+                  >
+                    Confirm Hide
                   </button>
                 </div>
               </form>

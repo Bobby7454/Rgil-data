@@ -977,6 +977,82 @@ export function classifyAttemptMode(
   return 'Regular';
 }
 
+const RESULT_DATE_MONTH_MAP: Record<string, string> = {
+  jan: '01',
+  january: '01',
+  feb: '02',
+  february: '02',
+  mar: '03',
+  march: '03',
+  apr: '04',
+  april: '04',
+  may: '05',
+  jun: '06',
+  june: '06',
+  jul: '07',
+  july: '07',
+  aug: '08',
+  august: '08',
+  sep: '09',
+  sept: '09',
+  september: '09',
+  oct: '10',
+  october: '10',
+  nov: '11',
+  november: '11',
+  dec: '12',
+  december: '12',
+};
+
+export function normalizeResultDateIso(raw?: string | null): string {
+  const s = String(raw || '').trim();
+  if (!s) return '';
+  if (/^\d{4}-\d{2}-\d{2}$/.test(s)) return s;
+
+  // Handle full ISO timestamps (e.g. "2026-03-18T18:30:00.000Z" -> IST calendar date YYYY-MM-DD)
+  if (/^\d{4}-\d{2}-\d{2}T/.test(s)) {
+    if (/(?:Z|[+-]\d{2}:?\d{2})$/i.test(s)) {
+      const parsed = new Date(s);
+      if (!Number.isNaN(parsed.getTime())) {
+        try {
+          const istDate = new Intl.DateTimeFormat('en-CA', {
+            timeZone: 'Asia/Kolkata',
+            year: 'numeric',
+            month: '2-digit',
+            day: '2-digit',
+          }).format(parsed);
+          if (/^\d{4}-\d{2}-\d{2}$/.test(istDate)) return istDate;
+        } catch {
+          // fallback below
+        }
+      }
+    }
+    return s.slice(0, 10);
+  }
+
+  const dmy = /^(\d{1,2})[-/.](\d{1,2})[-/.](20\d{2})$/.exec(s);
+  if (dmy) {
+    const dd = dmy[1].padStart(2, '0');
+    const mm = dmy[2].padStart(2, '0');
+    const yyyy = dmy[3];
+    if (Number(mm) >= 1 && Number(mm) <= 12 && Number(dd) >= 1 && Number(dd) <= 31) {
+      return `${yyyy}-${mm}-${dd}`;
+    }
+  }
+
+  const dMonY = /^(\d{1,2})\s+([A-Za-z]{3,9})[,\s]+(20\d{2})$/.exec(s);
+  if (dMonY) {
+    const dd = dMonY[1].padStart(2, '0');
+    const monKey = dMonY[2].toLowerCase();
+    const mm = RESULT_DATE_MONTH_MAP[monKey] || RESULT_DATE_MONTH_MAP[monKey.slice(0, 3)];
+    if (mm && Number(dd) >= 1 && Number(dd) <= 31) {
+      return `${dMonY[3]}-${mm}-${dd}`;
+    }
+  }
+
+  return '';
+}
+
 function normalizeIncomingGradeCategory(rawGrade: string): 'pass' | 'ab' | 'fail' {
   const g = String(rawGrade || '').trim().toUpperCase().replace(/\.+$/, '');
   if (g === 'AB' || g === 'ABS' || g === 'ABSENT') return 'ab';
@@ -1092,6 +1168,15 @@ export function foldAknuRowsToPapers(
       entry.attempts.filter((a) => a.mode !== 'Revaluation').length,
     );
 
+    const attemptIsoDates = entry.attempts
+      .map((a) => normalizeResultDateIso(a.date))
+      .filter(Boolean);
+    const latestAttemptIso =
+      normalizeResultDateIso(latest.date) ||
+      (attemptIsoDates.length > 0 ? attemptIsoDates[attemptIsoDates.length - 1] : '');
+    const clearedAttemptIso = clearedAttempt ? normalizeResultDateIso(clearedAttempt.date) : '';
+    const resolvedResultDate = latestAttemptIso || clearedAttemptIso || existing?.resultDate || '';
+
     const record: PaperResultRecord = {
       id,
       studentId,
@@ -1109,7 +1194,10 @@ export function foldAknuRowsToPapers(
       grade: finalAttempt.grade || (status === 'AB' ? 'AB' : 'F'),
       status,
       clearedThrough: clearedAttempt ? clearedAttempt.mode : 'Not cleared',
-      clearedDate: clearedAttempt ? clearedAttempt.exam || clearedAttempt.date || 'Cleared' : 'Not cleared',
+      clearedDate: clearedAttempt
+        ? clearedAttempt.exam || clearedAttemptIso || 'Cleared'
+        : 'Not cleared',
+      ...(resolvedResultDate ? { resultDate: resolvedResultDate } : {}),
       attempts: nonRvAttempts,
       history: historyStr,
       gradePoint: gp,
@@ -1121,7 +1209,8 @@ export function foldAknuRowsToPapers(
       existing.grade !== record.grade ||
       existing.status !== record.status ||
       existing.attempts !== record.attempts ||
-      existing.history !== record.history
+      existing.history !== record.history ||
+      (record.resultDate && existing.resultDate !== record.resultDate)
     ) {
       updated++;
     } else {
@@ -1241,6 +1330,40 @@ export function computeCohortProgressMap(
   return out;
 }
 
+export interface MinimalPaperForEvaluation {
+  studentId?: string;
+  regNo?: string;
+  semester: number;
+  status: ResultStatus;
+  grade: string;
+  attempts?: number;
+  history?: string;
+  clearedThrough?: string;
+}
+
+function wasPaperAttemptedRegularlyOrPartially(p: MinimalPaperForEvaluation): boolean {
+  if (p.status !== 'AB') return true;
+  const hist = String(p.history || '').trim();
+  if (hist) {
+    const segments = hist.split('→').map((s) => s.trim()).filter(Boolean);
+    const hasNonAbPriorAttempt = segments.some((seg) => {
+      const gradeToken = seg.split(/[\s(]/)[0]?.trim().toUpperCase() || '';
+      return Boolean(gradeToken) && !['AB', 'ABS', 'ABSENT'].includes(gradeToken);
+    });
+    if (hasNonAbPriorAttempt) return true;
+  }
+  return false;
+}
+
+function isPureBacklogAbsentPaper(p: MinimalPaperForEvaluation): boolean {
+  if (p.status !== 'AB') return false;
+  const hist = String(p.history || '').trim();
+  if (hist && /\((?:Supp|Backlog)\b/i.test(hist) && !/\(Reg\b/i.test(hist)) {
+    return true;
+  }
+  return false;
+}
+
 export interface DiscontinuationSemesterStatus {
   semester: number;
   attendedCount: number;
@@ -1279,12 +1402,16 @@ export function evaluateStudentDiscontinuation(
   const semesters: DiscontinuationSemesterStatus[] = Array.from(bySem.entries())
     .sort((a, b) => a[0] - b[0])
     .map(([semester, list]) => {
-      const attendedCount = list.filter((p) => p.status !== 'AB').length;
+      const attendedCount = list.filter((p) => wasPaperAttemptedRegularlyOrPartially(p)).length;
+      const pureBacklogAbsentOnly =
+        list.length > 0 &&
+        attendedCount === 0 &&
+        list.every((p) => isPureBacklogAbsentPaper(p));
       return {
         semester,
         attendedCount,
         totalPapers: list.length,
-        allAbsent: list.length > 0 && attendedCount === 0,
+        allAbsent: list.length > 0 && attendedCount === 0 && !pureBacklogAbsentOnly,
       };
     });
 
@@ -1303,8 +1430,18 @@ export function evaluateStudentDiscontinuation(
     };
   }
 
+  // Only treat an all-AB semester as discontinuing if the student did NOT attend any later semester.
+  // Otherwise (e.g., partial/backlog-only rows in Sem II or III followed by active Sem IV–VI exams),
+  // the student continued under AKNU Rule 9 and must not be retroactively marked Discontinued.
+  const highestAttendedSem = rule9EligibleSemesters.reduce(
+    (maxSem, sem) => Math.max(maxSem, sem),
+    0,
+  );
   const allAbsentSem = semesters.find(
-    (s) => s.allAbsent && (!options.readmittedSemester || s.semester >= options.readmittedSemester),
+    (s) =>
+      s.allAbsent &&
+      s.semester > highestAttendedSem &&
+      (!options.readmittedSemester || s.semester >= options.readmittedSemester),
   );
   if (allAbsentSem) {
     return {

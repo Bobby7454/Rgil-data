@@ -6,10 +6,15 @@ import { DB_PATH_RESOLVED, db, runInTransaction, writeAuditLog } from './db.ts';
 import { parseNotificationPdfBuffer } from './examNotificationParser.ts';
 import {
   courseKeyOf,
+  normalizeResultDateIso,
   notificationProgrammeKeyOf,
   normKey,
 } from '../src/data/aknuCatalog.ts';
-import { stripBbaFromText } from '../src/utils/acknowledgementFormat.ts';
+import {
+  buildExamAcknowledgementHeading,
+  buildRevaluationAcknowledgementHeading,
+  stripBbaFromText,
+} from '../src/utils/acknowledgementFormat.ts';
 import type {
   BatchAdvanceCandidate,
   BatchSemesterHistoryEntry,
@@ -47,6 +52,16 @@ import type {
   ReconcileBatchSummary,
   ReconcileIssuedAckConflict,
   ReconcilePreviewResult,
+  RevaluationAcknowledgementRecord,
+  RevaluationAllocatedReceiptItem,
+  RevaluationApplicationRecord,
+  RevaluationApplicationStatus,
+  RevaluationCandidateSearchEntry,
+  RevaluationDashboardResponse,
+  RevaluationExamEligibilityItem,
+  RevaluationSelectedPaper,
+  RevaluationSemesterSummaryItem,
+  RevaluationSemesterWindowItem,
   StudentArrearAdjustmentRecord,
   StudentOptionalChoiceRecord,
   StudentRecord,
@@ -1752,6 +1767,7 @@ function recalculateRegistrationRowStatus(
        WHERE efa.registration_id = ?
          AND efa.status = 'active'
          AND ef.deleted_at IS NULL
+         AND ef.fee_type != 'Revaluation'
          AND COALESCE(ef.classification, '') != 'Ignored'`,
     )
     .get(registrationId) as unknown as { total_paid: number };
@@ -1842,10 +1858,20 @@ export function refreshExamFeeClassifications(onlyFeeIds?: string[]): void {
     : null;
   if (targetIds && targetIds.length === 0) return;
 
-  const openNotifications = getAllExamNotifications('active').filter((n) => n.status === 'open');
+  const allActiveNotifs = getAllExamNotifications('active');
+  const openNotifications = allActiveNotifs.filter((n) => n.status === 'open');
   const openWindows = openNotifications
     .map((n) => computeNotificationPaymentWindow(n))
     .filter((w) => w.isConfigured);
+  const revalOpenWindows = allActiveNotifs
+    .filter((n) => n.status !== 'draft')
+    .flatMap((n) => evaluateNotificationResultsRelease(n).semesterWindows)
+    .filter((w) => Boolean(w.releaseDate && w.revaluationEndDate))
+    .map((w) => ({
+      isConfigured: true,
+      applyFrom: w.releaseDate,
+      endDate: w.revaluationEndDate,
+    }));
 
   const allocSql = targetIds
     ? `SELECT efa.exam_fee_id, COALESCE(SUM(efa.allocated_amount), 0) AS total_allocated
@@ -1873,13 +1899,39 @@ export function refreshExamFeeClassifications(onlyFeeIds?: string[]): void {
     allocMap.set(String(r.exam_fee_id), Number(r.total_allocated) || 0);
   }
 
+  const revalAllocSql = targetIds
+    ? `SELECT rpa.exam_fee_id, COALESCE(SUM(rpa.allocated_amount), 0) AS total_allocated
+       FROM revaluation_payment_allocations rpa
+       INNER JOIN exam_notifications en ON en.id = rpa.notification_id
+       INNER JOIN exam_fees ef ON ef.id = rpa.exam_fee_id
+       WHERE rpa.status = 'active' AND en.deleted_at IS NULL AND ef.deleted_at IS NULL
+         AND rpa.exam_fee_id IN (${targetIds.map(() => '?').join(', ')})
+       GROUP BY rpa.exam_fee_id`
+    : `SELECT rpa.exam_fee_id, COALESCE(SUM(rpa.allocated_amount), 0) AS total_allocated
+       FROM revaluation_payment_allocations rpa
+       INNER JOIN exam_notifications en ON en.id = rpa.notification_id
+       INNER JOIN exam_fees ef ON ef.id = rpa.exam_fee_id
+       WHERE rpa.status = 'active' AND en.deleted_at IS NULL AND ef.deleted_at IS NULL
+       GROUP BY rpa.exam_fee_id`;
+
+  const revalAllocRows = (targetIds
+    ? db.prepare(revalAllocSql).all(...targetIds)
+    : db.prepare(revalAllocSql).all()) as unknown as Array<{
+    exam_fee_id: string;
+    total_allocated: number;
+  }>;
+  for (const r of revalAllocRows) {
+    const fId = String(r.exam_fee_id);
+    allocMap.set(fId, Number(((allocMap.get(fId) || 0) + (Number(r.total_allocated) || 0)).toFixed(2)));
+  }
+
   const feeSql = targetIds
     ? `SELECT id, receipt_date, capture, received_at, synced_at, created_at, amount,
-              timing_classification, classification, classification_reason
+              fee_type, timing_classification, classification, classification_reason
        FROM exam_fees
        WHERE deleted_at IS NULL AND id IN (${targetIds.map(() => '?').join(', ')})`
     : `SELECT id, receipt_date, capture, received_at, synced_at, created_at, amount,
-              timing_classification, classification, classification_reason
+              fee_type, timing_classification, classification, classification_reason
        FROM exam_fees
        WHERE deleted_at IS NULL`;
 
@@ -1893,6 +1945,7 @@ export function refreshExamFeeClassifications(onlyFeeIds?: string[]): void {
     synced_at: string;
     created_at: string;
     amount: number;
+    fee_type: string;
     timing_classification: string;
     classification: string;
     classification_reason: string;
@@ -1907,6 +1960,7 @@ export function refreshExamFeeClassifications(onlyFeeIds?: string[]): void {
 
   for (const row of feeRows) {
     const allocatedAmount = allocMap.get(String(row.id)) || 0;
+    const isRevalFee = String(row.fee_type || '').toLowerCase() === 'revaluation';
     const computed = classifyExamFeeReceipt({
       receiptDate: String(row.receipt_date || ''),
       capture: String(row.capture || 'live') as ExamFeeCaptureMode,
@@ -1914,7 +1968,7 @@ export function refreshExamFeeClassifications(onlyFeeIds?: string[]): void {
       allocatedAmount,
       totalAmount: Number(row.amount) || 0,
       explicitClassification: String(row.classification || ''),
-      openWindows,
+      openWindows: isRevalFee ? revalOpenWindows : openWindows,
     });
     if (
       row.timing_classification !== computed.timingClassification ||
@@ -1970,6 +2024,14 @@ export function attachExamFeeToRegistration(params: {
   }
   if (fee.deleted_at) {
     throw new Error('BAD_REQUEST: Cannot attach a deleted fee receipt. Restore it first.');
+  }
+  if (
+    String(fee.fee_type || '').toLowerCase() === 'revaluation' ||
+    String(fee.fee_head || '').toLowerCase() === 'revaluation fee'
+  ) {
+    throw new Error(
+      'BAD_REQUEST: Revaluation Fee receipts cannot be attached to Regular/Supplementary exam registrations.',
+    );
   }
 
   const reg = db
@@ -2887,7 +2949,7 @@ function computeNotificationReconcilePlan(
         `SELECT id, receipt_id, receipt_no, receipt_date, student_name, roll_no,
                 fee_head, fee_type, amount, matched_student_id, classification, capture, received_at, synced_at, created_at
          FROM exam_fees
-         WHERE deleted_at IS NULL AND classification != 'Ignored'
+         WHERE deleted_at IS NULL AND classification != 'Ignored' AND fee_type != 'Revaluation'
          ORDER BY receipt_date ASC, created_at ASC, id ASC`,
       )
       .all() as unknown as Array<Record<string, unknown>>;
@@ -3546,7 +3608,7 @@ function applyPlanOperationsToDb(params: {
     const totalPayRows = db
       .prepare(
         `SELECT er.id AS reg_id, er.student_id, er.kind, er.fee_due, er.status,
-                COALESCE(SUM(CASE WHEN efa.status = 'active' AND ef.id IS NOT NULL AND ef.deleted_at IS NULL AND COALESCE(ef.classification, '') != 'Ignored' THEN efa.allocated_amount ELSE 0 END), 0) AS total_paid
+                COALESCE(SUM(CASE WHEN efa.status = 'active' AND ef.id IS NOT NULL AND ef.deleted_at IS NULL AND ef.fee_type != 'Revaluation' AND COALESCE(ef.classification, '') != 'Ignored' THEN efa.allocated_amount ELSE 0 END), 0) AS total_paid
          FROM exam_registrations er
          LEFT JOIN exam_fee_allocations efa ON efa.registration_id = er.id
          LEFT JOIN exam_fees ef ON ef.id = efa.exam_fee_id
@@ -3867,6 +3929,7 @@ export function getFeeAllocationTargetsForStudent(params: {
                 WHERE efa.registration_id = er.id
                   AND efa.status = 'active'
                   AND ef.deleted_at IS NULL
+                  AND ef.fee_type != 'Revaluation'
                   AND COALESCE(ef.classification, '') != 'Ignored'
               ), 0) AS active_paid,
               ack.acknowledgement_no AS ack_no, ack.is_partial AS ack_partial
@@ -4030,6 +4093,7 @@ function matchFeesFastIntoExistingRegistrations(params: {
          FROM exam_fees
          WHERE deleted_at IS NULL
            AND classification != 'Ignored'
+           AND fee_type != 'Revaluation'
            AND matched_student_id IN (${actPlaceholders})
          ORDER BY receipt_date ASC, created_at ASC, id ASC`,
       )
@@ -4501,6 +4565,7 @@ function patchNotificationCandidatesPayloadStudents(params: {
              FROM exam_fees
              WHERE deleted_at IS NULL
                AND classification != 'Ignored'
+               AND fee_type != 'Revaluation'
                AND (matched_student_id IN (${placeholders})
                  OR UPPER(REPLACE(roll_no, ' ', '')) IN (${rollPlaceholders}))`,
           )
@@ -4511,6 +4576,7 @@ function patchNotificationCandidatesPayloadStudents(params: {
              FROM exam_fees
              WHERE deleted_at IS NULL
                AND classification != 'Ignored'
+               AND fee_type != 'Revaluation'
                AND matched_student_id IN (${placeholders})`,
           )
           .all(...cleanIds)
@@ -5373,7 +5439,7 @@ export function buildNotificationCandidatesPayload(
     .prepare(
       `SELECT id, matched_student_id, roll_no, fee_head, fee_type, amount, receipt_date
        FROM exam_fees
-       WHERE deleted_at IS NULL AND classification != 'Ignored'`,
+       WHERE deleted_at IS NULL AND classification != 'Ignored' AND fee_type != 'Revaluation'`,
     )
     .all() as unknown as Array<{
       id: string;
@@ -5891,6 +5957,7 @@ export function issueNotificationAcknowledgement(params: {
                   WHERE efa.registration_id = er.id
                     AND efa.status = 'active'
                     AND ef.deleted_at IS NULL
+                    AND ef.fee_type != 'Revaluation'
                     AND COALESCE(ef.classification, '') != 'Ignored'
                 ), 0) AS active_paid
          FROM exam_registrations er
@@ -6844,6 +6911,7 @@ export function buildCandidatePaymentExplanation(
               payment_mode, payment_ref, matched_student_id, roll_no, classification,
               deleted_at, delete_reason, created_at
        FROM exam_fees
+       WHERE fee_type != 'Revaluation'
        ORDER BY receipt_date ASC, created_at ASC, id ASC`,
     )
     .all() as unknown as Array<Record<string, unknown>>;
@@ -7109,6 +7177,7 @@ function renderPublicVerifyHtml(codeInput: string): { statusCode: number; html: 
   const row = db
     .prepare(
       `SELECT ack.*, en.title AS notification_title, en.session_label AS session_label,
+              en.exam_session AS exam_session, en.exam_start_date AS exam_start_date,
               st.reg_no AS student_reg_no, st.course AS student_course, st.batch AS student_batch,
               st.data_json AS student_data_json
        FROM exam_acknowledgements ack
@@ -7122,6 +7191,118 @@ function renderPublicVerifyHtml(codeInput: string): { statusCode: number; html: 
     .get(queryCode, queryCode) as unknown as Record<string, unknown> | undefined;
 
   if (!row) {
+    // Also check Revaluation Acknowledgements
+    const rvRow = db
+      .prepare(
+        `SELECT ack.*, en.title AS notification_title, en.session_label AS session_label,
+                en.exam_session AS exam_session, en.exam_start_date AS exam_start_date,
+                st.reg_no AS student_reg_no, st.course AS student_course, st.batch AS student_batch,
+                st.data_json AS student_data_json
+         FROM revaluation_acknowledgements ack
+         LEFT JOIN exam_notifications en ON en.id = ack.notification_id
+         LEFT JOIN students st ON st.id = ack.student_id
+         WHERE UPPER(TRIM(ack.acknowledgement_no)) = UPPER(?)
+            OR UPPER(TRIM(ack.verification_token)) = UPPER(?)
+         ORDER BY ack.issued_at DESC
+         LIMIT 1`,
+      )
+      .get(queryCode, queryCode) as unknown as Record<string, unknown> | undefined;
+
+    if (rvRow) {
+      const rvAck = serializeRevaluationAckRow(rvRow);
+      let rvStuName = '';
+      try {
+        const parsed = JSON.parse(String(rvRow.student_data_json || '{}')) as { fullName?: string };
+        rvStuName = String(parsed.fullName || '');
+      } catch {
+        rvStuName = '';
+      }
+      const course = String(rvRow.student_course || '');
+      const batch = String(rvRow.student_batch || '');
+      const rollNo = String(rvRow.student_reg_no || rvAck.rollNo || '');
+      const isVoided = rvAck.status === 'Voided';
+
+      const rvReplacement = isVoided
+        ? (db
+            .prepare(
+              `SELECT acknowledgement_no FROM revaluation_acknowledgements
+               WHERE replaces_ack_id = ? AND status = 'Issued'
+               ORDER BY issued_at DESC LIMIT 1`,
+            )
+            .get(rvAck.id) as unknown as { acknowledgement_no?: string } | undefined)
+        : undefined;
+
+      const rvHeading = buildRevaluationAcknowledgementHeading({
+        course,
+        rollNo,
+        semesters: rvAck.semesters,
+        notification: {
+          sessionLabel: String(rvRow.session_label || ''),
+          examSession: String(rvRow.exam_session || ''),
+          title: String(rvRow.notification_title || ''),
+          examStartDate: String(rvRow.exam_start_date || ''),
+        },
+        issuedAt: rvAck.issuedAt,
+      });
+
+      const rvBanner = isVoided
+        ? `<div class="banner-void">VOIDED — NOT VALID</div>`
+        : `<div class="banner-valid">VALID REVALUATION ACKNOWLEDGEMENT</div>`;
+
+      const rvVoidHtml = isVoided
+        ? `<div class="sec" style="background:#fef2f2;">
+            <div class="grid">
+              <div><div class="lbl">Void Reason</div><div class="val" style="color:#991b1b;">${escapeHtml(rvAck.voidReason || 'Voided by examination office')}</div></div>
+              <div><div class="lbl">Voided At</div><div class="val mono">${escapeHtml(rvAck.voidedAt || '—')}</div></div>
+              <div><div class="lbl">Voided By</div><div class="val">${escapeHtml(rvAck.voidedBy || '—')}</div></div>
+              ${rvReplacement?.acknowledgement_no ? `<div><div class="lbl">Replaced By</div><div class="val mono">${escapeHtml(rvReplacement.acknowledgement_no)}</div></div>` : ''}
+            </div>
+          </div>`
+        : '';
+
+      const rvPapersHtml = rvAck.selectedPapers
+        .map(
+          (p, i) =>
+            `<tr><td>${i + 1}</td><td class="mono">${escapeHtml(p.paperCode)}</td><td>${escapeHtml(p.paperName)} (Sem ${escapeHtml(p.semester)})</td><td>Rs ${escapeHtml(rvAck.feePerSubject)}</td></tr>`,
+        )
+        .join('');
+
+      const rvHtml = `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>${escapeHtml(rvAck.acknowledgementNo)} — RGIL Verification</title><style>${baseCss}</style></head><body>
+        <header class="bar"><h1>RGIL Academic Records</h1><p>Revaluation Fee Acknowledgement Verification</p></header>
+        <main class="wrap"><div class="card">
+          ${rvBanner}
+          ${rvVoidHtml}
+          <div class="sec"><div class="grid">
+            <div><div class="lbl">Acknowledgement No</div><div class="val mono">${escapeHtml(rvAck.acknowledgementNo)}</div></div>
+            <div><div class="lbl">Verification Token</div><div class="val mono">${escapeHtml(rvAck.verificationToken || '—')}</div></div>
+            <div><div class="lbl">Issued At</div><div class="val mono">${escapeHtml(rvAck.issuedAt || '—')}</div></div>
+            <div><div class="lbl">Student Name</div><div class="val">${escapeHtml(rvStuName || '—')}</div></div>
+            <div><div class="lbl">Roll No</div><div class="val mono">${escapeHtml(rollNo)}</div></div>
+            <div><div class="lbl">Programme / Batch</div><div class="val">${escapeHtml(course)}${batch ? ` · ${escapeHtml(batch)}` : ''}</div></div>
+            <div><div class="lbl">Examination</div><div class="val">${escapeHtml(rvHeading)}</div></div>
+            <div><div class="lbl">Total Revaluation Fee / Paid</div><div class="val">Rs ${escapeHtml(rvAck.totalFeeDue)} / Rs ${escapeHtml(rvAck.totalFeePaid)}</div></div>
+            <div><div class="lbl">Receipts</div><div class="val mono">${escapeHtml((rvAck.receiptNos || []).join(', ') || '—')}</div></div>
+            <div><div class="lbl">Transaction Ref</div><div class="val mono">${escapeHtml((rvAck.transactionIds || []).join(', ') || '—')}</div></div>
+            ${rvAck.replacesAckNo ? `<div><div class="lbl">Replaces Voided Ack</div><div class="val mono">${escapeHtml(rvAck.replacesAckNo)}</div></div>` : ''}
+          </div></div>
+          ${
+            rvPapersHtml
+              ? `<div class="sec"><div class="lbl">Revaluation Subjects (${escapeHtml(rvAck.selectedPapers.length)})</div>
+                  <table><thead><tr><th>No.</th><th>Code</th><th>Subject</th><th>Fee</th></tr></thead>
+                  <tbody>${rvPapersHtml}</tbody></table></div>`
+              : ''
+          }
+          <div class="sec">
+            <form method="get" action="/verify">
+              <input type="text" name="ack" placeholder="Check another Acknowledgement No or Token" required />
+              <button type="submit">Verify</button>
+            </form>
+          </div>
+        </div></main></body></html>`;
+
+      return { statusCode: 200, html: rvHtml };
+    }
+
     const html = `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>NOT FOUND — Acknowledgement Verification</title><style>${baseCss}</style></head><body>
       <header class="bar"><h1>RGIL Academic Records</h1><p>Examination Fee Acknowledgement Verification</p></header>
       <main class="wrap"><div class="card">
@@ -7146,13 +7327,30 @@ function renderPublicVerifyHtml(codeInput: string): { statusCode: number; html: 
     studentName = '';
   }
 
-  const rawNotifTitle = String(row.notification_title || ack.notificationId);
-  const notifTitle = stripBbaFromText(rawNotifTitle) || rawNotifTitle;
-  const sessionLabel = String(row.session_label || '');
   const course = String(row.student_course || '');
   const batch = String(row.student_batch || '');
   const rollNo = String(row.student_reg_no || ack.rollNo || '');
   const isVoided = ack.status === 'Voided';
+
+  const regularSems = ack.regularSummary
+    .filter((r) => r.feePaid > 0 || ack.totalFeePaid > 0)
+    .map((r) => r.semester);
+  const suppSems = ack.supplementarySummary
+    .filter((s) => s.feePaid > 0)
+    .map((s) => s.semester);
+  const notifHeading = buildExamAcknowledgementHeading({
+    course,
+    rollNo,
+    regularSemesters: regularSems,
+    supplementarySemesters: suppSems,
+    notification: {
+      sessionLabel: String(row.session_label || ''),
+      examSession: String(row.exam_session || ''),
+      title: String(row.notification_title || ''),
+      examStartDate: String(row.exam_start_date || ''),
+    },
+    issuedAt: ack.issuedAt,
+  });
 
   const replacementRow = isVoided
     ? (db
@@ -7204,7 +7402,7 @@ function renderPublicVerifyHtml(codeInput: string): { statusCode: number; html: 
         <div><div class="lbl">Student Name</div><div class="val">${escapeHtml(studentName || '—')}</div></div>
         <div><div class="lbl">Roll No</div><div class="val mono">${escapeHtml(rollNo)}</div></div>
         <div><div class="lbl">Programme / Batch</div><div class="val">${escapeHtml(course)}${batch ? ` · ${escapeHtml(batch)}` : ''}</div></div>
-        <div><div class="lbl">Notification</div><div class="val">${escapeHtml(notifTitle)}${sessionLabel ? ` (${escapeHtml(sessionLabel)})` : ''}</div></div>
+        <div><div class="lbl">Examination</div><div class="val">${escapeHtml(notifHeading)}</div></div>
         <div><div class="lbl">Total Fee Due / Paid</div><div class="val">Rs ${escapeHtml(ack.totalFeeDue)} / Rs ${escapeHtml(ack.totalFeePaid)}</div></div>
         ${ack.replacesAckNo ? `<div><div class="lbl">Replaces Voided Ack</div><div class="val mono">${escapeHtml(ack.replacesAckNo)}</div></div>` : ''}
         ${ack.isPartial && ack.partialReason ? `<div><div class="lbl">Partial Reason</div><div class="val">${escapeHtml(ack.partialReason)}</div></div>` : ''}
@@ -9515,4 +9713,2580 @@ export function registerExamNotificationRoutes({
       res.json({ ok: true });
     },
   );
+
+  // --- Revaluation Management (Strictly Isolated from Regular / Supplementary Exam Fees) ---
+
+  app.get('/api/revaluation/exams', requireAuth, requirePermission('canView'), (_req: Request, res: Response) => {
+    try {
+      res.json({ ok: true, exams: getRevaluationExamEligibilityList() });
+    } catch (err) {
+      res.status(500).json({
+        ok: false,
+        error: err instanceof Error ? err.message : 'Failed to load revaluation exams.',
+      });
+    }
+  });
+
+  app.post('/api/revaluation/detect-from-results', requireAuth, requireAddOrEdit, (req: Request, res: Response) => {
+    const actor = (req as NotificationAuthRequest).authUser!;
+    try {
+      const lookbackDays = Number((req.body || {}).lookbackDays);
+      const summary = ensureAutoRevaluationFromResults({
+        lookbackDays: Number.isFinite(lookbackDays) && lookbackDays > 0 ? lookbackDays : 30,
+        actorUsername: actor.username,
+      });
+      res.json({ ok: true, ...summary });
+    } catch (err) {
+      res.status(400).json({
+        ok: false,
+        error: err instanceof Error ? err.message : 'Failed to detect revaluation sessions from stored results.',
+      });
+    }
+  });
+
+  app.get('/api/revaluation/:notificationId', requireAuth, requirePermission('canView'), (req: Request, res: Response) => {
+    try {
+      const notificationId = safeTruncate(req.params.notificationId, 100);
+      const includeHidden = req.query.includeHidden === '1' || req.query.includeHidden === 'true';
+      const dashboard = getRevaluationDashboard(notificationId, { includeHidden });
+      if (!dashboard) {
+        res.status(404).json({ ok: false, error: 'Exam notification not found.' });
+        return;
+      }
+      res.json({ ok: true, dashboard });
+    } catch (err) {
+      res.status(500).json({
+        ok: false,
+        error: err instanceof Error ? err.message : 'Failed to load revaluation dashboard.',
+      });
+    }
+  });
+
+  app.post('/api/revaluation/:notificationId/applications', requireAuth, requireAddOrEdit, (req: Request, res: Response) => {
+    const actor = (req as NotificationAuthRequest).authUser!;
+    try {
+      const notificationId = safeTruncate(req.params.notificationId, 100);
+      const body = (req.body || {}) as Record<string, unknown>;
+      const rawPapers = Array.isArray(body.selectedPapers) ? body.selectedPapers : [];
+      const selectedPapers: Array<{ semester: number; paperCode: string; paperName?: string }> = [];
+      for (const item of rawPapers) {
+        if (!item || typeof item !== 'object') continue;
+        const obj = item as Record<string, unknown>;
+        const sem = Number(obj.semester);
+        const code = safeTruncate(obj.paperCode, 40).toUpperCase();
+        const name = safeTruncate(obj.paperName, 240);
+        if (Number.isInteger(sem) && sem >= 1 && code) {
+          selectedPapers.push({ semester: sem, paperCode: code, paperName: name || undefined });
+        }
+      }
+      const application = upsertRevaluationApplication({
+        notificationId,
+        studentId: safeTruncate(body.studentId, 100),
+        rollNo: safeTruncate(body.rollNo, 40),
+        selectedPapers,
+        notes: safeTruncate(body.notes, 300),
+        actor,
+        ipAddress: extractClientIp(req),
+      });
+      res.json({ ok: true, application });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Failed to save revaluation application.';
+      const status = msg.startsWith('NOT_FOUND:') ? 404 : msg.startsWith('CONFLICT:') ? 409 : 400;
+      res.status(status).json({
+        ok: false,
+        error: msg.replace(/^(NOT_FOUND|CONFLICT|BAD_REQUEST):\s*/, ''),
+      });
+    }
+  });
+
+  app.delete('/api/revaluation/:notificationId/applications/:appId', requireAuth, requireAddOrEdit, (req: Request, res: Response) => {
+    const actor = (req as NotificationAuthRequest).authUser!;
+    try {
+      const notificationId = safeTruncate(req.params.notificationId, 100);
+      const appId = safeTruncate(req.params.appId, 100);
+      const reason = safeTruncate((req.body || {}).reason ?? req.query.reason, 250) || 'Withdrawn by staff';
+      deleteRevaluationApplication({
+        notificationId,
+        applicationId: appId,
+        reason,
+        actor,
+        ipAddress: extractClientIp(req),
+      });
+      res.json({ ok: true });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Failed to delete revaluation application.';
+      const status = msg.startsWith('NOT_FOUND:') ? 404 : msg.startsWith('CONFLICT:') ? 409 : 400;
+      res.status(status).json({
+        ok: false,
+        error: msg.replace(/^(NOT_FOUND|CONFLICT|BAD_REQUEST):\s*/, ''),
+      });
+    }
+  });
+
+  app.post('/api/revaluation/:notificationId/reconcile', requireAuth, requireAddOrEdit, (req: Request, res: Response) => {
+    const actor = (req as NotificationAuthRequest).authUser!;
+    try {
+      const notificationId = safeTruncate(req.params.notificationId, 100);
+      const notif = getExamNotificationById(notificationId);
+      if (!notif) {
+        res.status(404).json({ ok: false, error: 'Exam notification not found.' });
+        return;
+      }
+      const result = reconcileRevaluationPaymentsForNotification(notificationId, actor.username);
+      res.json({ ok: true, ...result });
+    } catch (err) {
+      res.status(400).json({
+        ok: false,
+        error: err instanceof Error ? err.message : 'Failed to reconcile revaluation receipts.',
+      });
+    }
+  });
+
+  app.post('/api/revaluation/:notificationId/payments/attach', requireAuth, requireAddOrEdit, (req: Request, res: Response) => {
+    const actor = (req as NotificationAuthRequest).authUser!;
+    try {
+      const notificationId = safeTruncate(req.params.notificationId, 100);
+      const body = (req.body || {}) as Record<string, unknown>;
+      const result = attachRevaluationFeeAllocation({
+        notificationId,
+        applicationId: safeTruncate(body.applicationId, 100),
+        examFeeId: safeTruncate(body.examFeeId, 100),
+        amount: body.amount !== undefined && body.amount !== null ? Number(body.amount) : undefined,
+        reason: safeTruncate(body.reason, 250),
+        actor,
+        ipAddress: extractClientIp(req),
+      });
+      res.json({ ok: true, ...result });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Failed to attach revaluation fee receipt.';
+      const status = msg.startsWith('NOT_FOUND:') ? 404 : msg.startsWith('CONFLICT:') ? 409 : 400;
+      res.status(status).json({
+        ok: false,
+        error: msg.replace(/^(NOT_FOUND|CONFLICT|BAD_REQUEST):\s*/, ''),
+      });
+    }
+  });
+
+  app.post('/api/revaluation/:notificationId/payments/unlink', requireAuth, requireAddOrEdit, (req: Request, res: Response) => {
+    const actor = (req as NotificationAuthRequest).authUser!;
+    try {
+      const notificationId = safeTruncate(req.params.notificationId, 100);
+      const body = (req.body || {}) as Record<string, unknown>;
+      const result = unlinkRevaluationFeeAllocation({
+        notificationId,
+        allocationId: safeTruncate(body.allocationId, 100),
+        reason: safeTruncate(body.reason, 250),
+        actor,
+        ipAddress: extractClientIp(req),
+      });
+      res.json({ ok: true, ...result });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Failed to unlink revaluation payment.';
+      const status = msg.startsWith('NOT_FOUND:') ? 404 : msg.startsWith('CONFLICT:') ? 409 : 400;
+      res.status(status).json({
+        ok: false,
+        error: msg.replace(/^(NOT_FOUND|CONFLICT|BAD_REQUEST):\s*/, ''),
+      });
+    }
+  });
+
+  app.post('/api/revaluation/:notificationId/acknowledgements/issue', requireAuth, requireAddOrEdit, (req: Request, res: Response) => {
+    const actor = (req as NotificationAuthRequest).authUser!;
+    try {
+      const notificationId = safeTruncate(req.params.notificationId, 100);
+      const body = (req.body || {}) as Record<string, unknown>;
+      const acknowledgement = issueRevaluationAcknowledgement({
+        notificationId,
+        applicationId: safeTruncate(body.applicationId, 100),
+        replacesAckId: safeTruncate(body.replacesAckId, 100),
+        reason: safeTruncate(body.reason, 250),
+        actor,
+        ipAddress: extractClientIp(req),
+      });
+      res.status(201).json({ ok: true, acknowledgement });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Failed to issue revaluation acknowledgement.';
+      const status = msg.startsWith('NOT_FOUND:') ? 404 : msg.startsWith('CONFLICT:') ? 409 : 400;
+      res.status(status).json({
+        ok: false,
+        error: msg.replace(/^(NOT_FOUND|CONFLICT|BAD_REQUEST):\s*/, ''),
+      });
+    }
+  });
+
+  app.post('/api/revaluation/:notificationId/acknowledgements/:ackId/void', requireAuth, requireAddOrEdit, (req: Request, res: Response) => {
+    const actor = (req as NotificationAuthRequest).authUser!;
+    try {
+      const notificationId = safeTruncate(req.params.notificationId, 100);
+      const ackId = safeTruncate(req.params.ackId, 100);
+      const body = (req.body || {}) as Record<string, unknown>;
+      const result = voidRevaluationAcknowledgement({
+        notificationId,
+        ackId,
+        reason: safeTruncate(body.reason, 250),
+        reissue: body.reissue === true,
+        actor,
+        ipAddress: extractClientIp(req),
+      });
+      res.json({ ok: true, ...result });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Failed to void revaluation acknowledgement.';
+      const status = msg.startsWith('NOT_FOUND:') ? 404 : 400;
+      res.status(status).json({
+        ok: false,
+        error: msg.replace(/^(NOT_FOUND|CONFLICT|BAD_REQUEST):\s*/, ''),
+      });
+    }
+  });
+
+  app.post('/api/revaluation/:notificationId/acknowledgements/:ackId/hide', requireAuth, requireAddOrEdit, (req: Request, res: Response) => {
+    const actor = (req as NotificationAuthRequest).authUser!;
+    try {
+      const notificationId = safeTruncate(req.params.notificationId, 100);
+      const ackId = safeTruncate(req.params.ackId, 100);
+      const body = (req.body || {}) as Record<string, unknown>;
+      const acknowledgement = hideRevaluationAcknowledgement({
+        notificationId,
+        ackId,
+        reason: safeTruncate(body.reason, 250),
+        actor,
+        ipAddress: extractClientIp(req),
+      });
+      res.json({ ok: true, acknowledgement });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Failed to hide revaluation acknowledgement.';
+      const status = msg.startsWith('NOT_FOUND:') ? 404 : 400;
+      res.status(status).json({
+        ok: false,
+        error: msg.replace(/^(NOT_FOUND|CONFLICT|BAD_REQUEST):\s*/, ''),
+      });
+    }
+  });
 }
+
+// ============================================================================
+// Revaluation Engine (Rs 1000 / subject, results-release gated, strictly isolated)
+// ============================================================================
+
+export const REVALUATION_FEE_PER_SUBJECT = 1000;
+export const REVALUATION_WINDOW_DAYS = 15;
+
+function getTodayIsoIST(): string {
+  try {
+    const s = new Intl.DateTimeFormat('en-CA', {
+      timeZone: 'Asia/Kolkata',
+      year: 'numeric',
+      month: '2-digit',
+      day: '2-digit',
+    }).format(new Date());
+    if (/^\d{4}-\d{2}-\d{2}$/.test(s)) return s;
+  } catch {
+    // fallback
+  }
+  return new Date().toISOString().slice(0, 10);
+}
+
+function addIsoDays(iso: string, deltaDays: number): string {
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(iso)) return '';
+  const ms = Date.parse(`${iso}T00:00:00Z`);
+  if (Number.isNaN(ms)) return '';
+  return new Date(ms + deltaDays * 86_400_000).toISOString().slice(0, 10);
+}
+
+function diffIsoDays(fromIso: string, toIso: string): number {
+  const a = Date.parse(`${fromIso}T00:00:00Z`);
+  const b = Date.parse(`${toIso}T00:00:00Z`);
+  if (Number.isNaN(a) || Number.isNaN(b)) return 0;
+  return Math.round((b - a) / 86_400_000);
+}
+
+function formatIsoDdMmYyyy(iso: string): string {
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(iso)) return iso || '—';
+  return `${iso.slice(8, 10)}-${iso.slice(5, 7)}-${iso.slice(0, 4)}`;
+}
+
+const REVAL_MONTH_MATCH: Array<{ num: string; tokens: string[] }> = [
+  { num: '01', tokens: ['january', 'jan'] },
+  { num: '02', tokens: ['february', 'feb'] },
+  { num: '03', tokens: ['march', 'mar'] },
+  { num: '04', tokens: ['april', 'apr'] },
+  { num: '05', tokens: ['may'] },
+  { num: '06', tokens: ['june', 'jun'] },
+  { num: '07', tokens: ['july', 'jul'] },
+  { num: '08', tokens: ['august', 'aug'] },
+  { num: '09', tokens: ['september', 'sept', 'sep'] },
+  { num: '10', tokens: ['october', 'oct'] },
+  { num: '11', tokens: ['november', 'nov'] },
+  { num: '12', tokens: ['december', 'dec'] },
+];
+
+function extractYearAndMonthHints(sources: Array<string | undefined | null>, fallbackDate?: string): {
+  year: string;
+  monthNum: string;
+  monthTokens: string[];
+} {
+  for (const raw of sources) {
+    const text = String(raw || '').trim();
+    if (!text) continue;
+    const yearMatch = /\b(20\d{2})\b/.exec(text);
+    const lower = text.toLowerCase();
+    for (const entry of REVAL_MONTH_MATCH) {
+      if (entry.tokens.some((tok) => new RegExp(`\\b${tok}\\b`, 'i').test(lower))) {
+        return {
+          year: yearMatch ? yearMatch[1] : '',
+          monthNum: entry.num,
+          monthTokens: entry.tokens,
+        };
+      }
+    }
+  }
+  const iso = String(fallbackDate || '').trim();
+  const isoM = /^(\d{4})-(\d{2})/.exec(iso);
+  if (isoM) {
+    const entry = REVAL_MONTH_MATCH.find((m) => m.num === isoM[2]);
+    return {
+      year: isoM[1],
+      monthNum: isoM[2],
+      monthTokens: entry ? entry.tokens : [],
+    };
+  }
+  return { year: '', monthNum: '', monthTokens: [] };
+}
+
+function serializeRevaluationAckRow(row: Record<string, unknown>): RevaluationAcknowledgementRecord {
+  const semesters = safeJsonParse<number[]>(row.semesters_json, [])
+    .map((n) => Number(n))
+    .filter((n) => Number.isInteger(n) && n > 0)
+    .sort((a, b) => a - b);
+  const selectedPapers = safeJsonParse<RevaluationSelectedPaper[]>(row.selected_papers_json, []);
+  const feePerSubject = Number(row.fee_per_subject) || REVALUATION_FEE_PER_SUBJECT;
+  const semCounts = new Map<number, RevaluationSelectedPaper[]>();
+  for (const p of selectedPapers) {
+    const list = semCounts.get(Number(p.semester) || 0) || [];
+    list.push(p);
+    semCounts.set(Number(p.semester) || 0, list);
+  }
+  const semesterSummary: RevaluationSemesterSummaryItem[] = Array.from(semCounts.entries())
+    .sort((a, b) => a[0] - b[0])
+    .map(([semester, papers]) => ({
+      semester,
+      papers,
+      feeDue: papers.length * feePerSubject,
+    }));
+
+  return {
+    id: String(row.id),
+    acknowledgementNo: String(row.acknowledgement_no || ''),
+    verificationToken: String(row.verification_token || ''),
+    notificationId: String(row.notification_id || ''),
+    applicationId: String(row.application_id || ''),
+    studentId: String(row.student_id || ''),
+    rollNo: String(row.roll_no || ''),
+    semesters,
+    selectedPapers,
+    semesterSummary,
+    feePerSubject,
+    totalFeeDue: Number(row.total_fee_due) || 0,
+    totalFeePaid: Number(row.total_fee_paid) || 0,
+    receiptNos: safeJsonParse<string[]>(row.receipt_nos_json, []),
+    transactionIds: safeJsonParse<string[]>(row.transaction_ids_json, []),
+    issuedBy: String(row.issued_by || ''),
+    issuedAt: String(row.issued_at || ''),
+    status: String(row.status) === 'Voided' ? 'Voided' : 'Issued',
+    voidedBy: String(row.voided_by || ''),
+    voidedAt: String(row.voided_at || ''),
+    voidReason: String(row.void_reason || ''),
+    hiddenAt: row.hidden_at ? String(row.hidden_at) : null,
+    hiddenBy: String(row.hidden_by || ''),
+    hideReason: String(row.hide_reason || ''),
+    replacesAckId: String(row.replaces_ack_id || ''),
+    replacesAckNo: String(row.replaces_ack_no || ''),
+  };
+}
+
+function generateRevaluationAckNumber(): string {
+  const yr = new Date().getFullYear();
+  const row = db
+    .prepare('SELECT COUNT(*) AS cnt FROM revaluation_acknowledgements WHERE acknowledgement_no LIKE ?')
+    .get(`RGIL/RV/${yr}/%`) as unknown as { cnt: number };
+  const seq = String((Number(row?.cnt) || 0) + 1).padStart(4, '0');
+  const suffix = crypto.randomBytes(2).toString('hex').toUpperCase();
+  return `RGIL/RV/${yr}/${seq}-${suffix}`;
+}
+
+export function evaluateNotificationResultsRelease(
+  notif: ExamNotificationRecord,
+  asOfDateIso: string = getTodayIsoIST(),
+): {
+  resultsReleased: boolean;
+  acceptingApplications: boolean;
+  releasedSemestersByProgramme: { LLB: number[]; BALLB: number[] };
+  openSemestersByProgramme: { LLB: number[]; BALLB: number[] };
+  semesterWindows: RevaluationSemesterWindowItem[];
+  releaseReason: string;
+} {
+  const todayIso = normalizeResultDateIso(asOfDateIso) || getTodayIsoIST();
+  const llbList = Array.from(
+    new Set<number>([...notif.semestersByProgramme.LLB, ...notif.extraSupplementaryByProgramme.LLB]),
+  )
+    .filter((n) => Number.isInteger(n) && n > 0)
+    .sort((a, b) => a - b);
+  const ballbList = Array.from(
+    new Set<number>([...notif.semestersByProgramme.BALLB, ...notif.extraSupplementaryByProgramme.BALLB]),
+  )
+    .filter((n) => Number.isInteger(n) && n > 0)
+    .sort((a, b) => a - b);
+  const llbTargets = new Set<number>(llbList);
+  const ballbTargets = new Set<number>(ballbList);
+
+  const buildAwaitingWindows = (): RevaluationSemesterWindowItem[] => {
+    const out: RevaluationSemesterWindowItem[] = [];
+    for (const sem of llbList) {
+      out.push({
+        courseKey: 'LLB',
+        programmeLabel: 'LL.B. (3-Year)',
+        semester: sem,
+        releaseDate: '',
+        revaluationStartDate: '',
+        revaluationEndDate: '',
+        windowStatus: 'Awaiting',
+        daysRemaining: null,
+        source: '',
+      });
+    }
+    for (const sem of ballbList) {
+      out.push({
+        courseKey: 'BALLB',
+        programmeLabel: 'B.A. LL.B. (5-Year)',
+        semester: sem,
+        releaseDate: '',
+        revaluationStartDate: '',
+        revaluationEndDate: '',
+        windowStatus: 'Awaiting',
+        daysRemaining: null,
+        source: '',
+      });
+    }
+    return out;
+  };
+
+  if (notif.status === 'draft') {
+    return {
+      resultsReleased: false,
+      acceptingApplications: false,
+      releasedSemestersByProgramme: { LLB: [], BALLB: [] },
+      openSemestersByProgramme: { LLB: [], BALLB: [] },
+      semesterWindows: buildAwaitingWindows(),
+      releaseReason:
+        'Notification is still in Draft status. Results cannot be released until the examination is published and conducted.',
+    };
+  }
+
+  const examStart = normalizeResultDateIso(notif.examStartDate);
+  const notifStart = normalizeResultDateIso(notif.startDate);
+  const effectiveFloorDate = examStart || notifStart;
+
+  // Never show Results Released before the Examination Start Date (or notification Start Date if Exam Start Date is unset)
+  if (examStart && todayIso < examStart) {
+    return {
+      resultsReleased: false,
+      acceptingApplications: false,
+      releasedSemestersByProgramme: { LLB: [], BALLB: [] },
+      openSemestersByProgramme: { LLB: [], BALLB: [] },
+      semesterWindows: buildAwaitingWindows(),
+      releaseReason: `Examination has not started yet (Exam Start Date: ${formatIsoDdMmYyyy(examStart)}). Revaluation opens for 15 days from each semester's result release date.`,
+    };
+  }
+  if (!examStart && notifStart && todayIso < notifStart) {
+    return {
+      resultsReleased: false,
+      acceptingApplications: false,
+      releasedSemestersByProgramme: { LLB: [], BALLB: [] },
+      openSemestersByProgramme: { LLB: [], BALLB: [] },
+      semesterWindows: buildAwaitingWindows(),
+      releaseReason: `Examination notification starts on ${formatIsoDdMmYyyy(notifStart)}. Results have not been released yet.`,
+    };
+  }
+
+  const hints = extractYearAndMonthHints([notif.sessionLabel, notif.title], notif.examStartDate);
+
+  // Track earliest valid post-exam release date & authoritative source per (courseKey, semester)
+  const detected = new Map<
+    string,
+    { releaseDate: string; source: 'AKNU Portal Fetch' | 'Exam Timetable'; isManual: boolean }
+  >();
+  const recordDetection = (
+    cKey: 'LLB' | 'BALLB',
+    sem: number,
+    dateIso: string,
+    source: 'AKNU Portal Fetch' | 'Exam Timetable',
+    isManual: boolean,
+  ) => {
+    if (!dateIso || dateIso > todayIso) return;
+    if (effectiveFloorDate && dateIso < effectiveFloorDate) return;
+    const key = `${cKey}|${sem}`;
+    const prev = detected.get(key);
+    if (!prev) {
+      detected.set(key, { releaseDate: dateIso, source, isManual });
+      return;
+    }
+    if (isManual && !prev.isManual) {
+      detected.set(key, { releaseDate: dateIso, source, isManual: true });
+      return;
+    }
+    if (isManual === prev.isManual && dateIso < prev.releaseDate) {
+      detected.set(key, { releaseDate: dateIso, source, isManual });
+    }
+  };
+
+  // 1. Check declared exam timetables strictly belonging to this examination and declared on/after effectiveFloorDate
+  const schedRows = db
+    .prepare(
+      `SELECT notification_id, course, semester, first_exam_date, last_exam_date,
+              result_declaration_date, result_date_source, academic_year, notes
+       FROM exam_schedules
+       WHERE status = 'Results Declared' OR TRIM(result_declaration_date) != ''`,
+    )
+    .all() as unknown as Array<{
+    notification_id: string;
+    course: string;
+    semester: number;
+    first_exam_date: string;
+    last_exam_date: string;
+    result_declaration_date: string;
+    result_date_source: string;
+    academic_year: string;
+    notes: string;
+  }>;
+
+  for (const s of schedRows) {
+    const cKey = courseKeyOf(String(s.course || ''));
+    const sem = Number(s.semester) || 0;
+    if (cKey === 'LLB' && !llbTargets.has(sem)) continue;
+    if (cKey === 'BALLB' && !ballbTargets.has(sem)) continue;
+    if (cKey !== 'LLB' && cKey !== 'BALLB') continue;
+
+    const declDate = normalizeResultDateIso(s.result_declaration_date);
+    if (!declDate || declDate > todayIso) continue;
+    if (effectiveFloorDate && declDate < effectiveFloorDate) continue;
+
+    const sNotifId = String(s.notification_id || '').trim();
+    const sFirst = normalizeResultDateIso(s.first_exam_date);
+    const sLast = normalizeResultDateIso(s.last_exam_date);
+    const schedText = `${s.first_exam_date} ${s.last_exam_date} ${s.academic_year} ${s.notes}`.toLowerCase();
+
+    let matchesExam = false;
+    if (sNotifId) {
+      matchesExam = sNotifId === notif.id;
+    } else if (examStart) {
+      const winMin = addIsoDays(examStart, -10);
+      const winMax = addIsoDays(examStart, 75);
+      const lastMin = addIsoDays(examStart, -2);
+      const firstOk = Boolean(sFirst && winMin && winMax && sFirst >= winMin && sFirst <= winMax);
+      const lastOk = !sLast || (Boolean(lastMin) && sLast >= lastMin);
+      matchesExam = firstOk && lastOk;
+    } else {
+      const startFloor = notifStart ? addIsoDays(notifStart, -10) : '';
+      const notOlder = !sFirst || !startFloor || sFirst >= startFloor;
+      if (notOlder && hints.year) {
+        const hasYear = schedText.includes(hints.year);
+        const hasMonth =
+          hints.monthTokens.length === 0 ||
+          hints.monthTokens.some((tok) => schedText.includes(tok)) ||
+          (Boolean(hints.monthNum) &&
+            (String(s.first_exam_date || '').includes(`-${hints.monthNum}-`) ||
+              String(s.last_exam_date || '').includes(`-${hints.monthNum}-`)));
+        matchesExam = hasYear && hasMonth;
+      } else if (!hints.year) {
+        matchesExam = notOlder;
+      }
+    }
+
+    if (matchesExam) {
+      const isAuto = String(s.result_date_source || '').trim() === 'auto-detected';
+      recordDetection(
+        cKey,
+        sem,
+        declDate,
+        isAuto ? 'AKNU Portal Fetch' : 'Exam Timetable',
+        !isAuto,
+      );
+    }
+  }
+
+  // 2. Check fetched AKNU / saved results having an exact post-exam publish date (resultDate or ISO clearedDate)
+  const regStudentIdsRows = db
+    .prepare(
+      `SELECT DISTINCT student_id FROM exam_registrations
+       WHERE notification_id = ? AND status != 'Withdrawn'`,
+    )
+    .all(notif.id) as unknown as Array<{ student_id: string }>;
+  const regStuIds = new Set(regStudentIdsRows.map((r) => String(r.student_id)));
+
+  const resRows = db
+    .prepare(
+      `SELECT r.student_id, r.semester, r.data_json, st.course, st.reg_no
+       FROM results r
+       INNER JOIN students st ON st.id = r.student_id
+       WHERE st.deleted = 0`,
+    )
+    .all() as unknown as Array<{
+    student_id: string;
+    semester: number;
+    data_json: string;
+    course: string;
+    reg_no: string;
+  }>;
+
+  for (const r of resRows) {
+    const cKey = courseKeyOf(String(r.course || ''), String(r.reg_no || ''));
+    const sem = Number(r.semester) || 0;
+    if (cKey === 'LLB' && !llbTargets.has(sem)) continue;
+    if (cKey === 'BALLB' && !ballbTargets.has(sem)) continue;
+    if (cKey !== 'LLB' && cKey !== 'BALLB') continue;
+
+    const parsedData = safeJsonParse<{
+      session?: string;
+      clearedDate?: string;
+      resultDate?: string;
+    }>(r.data_json, {});
+    const sessLower = String(parsedData.session || '').toLowerCase();
+    const resDate =
+      normalizeResultDateIso(parsedData.resultDate) || normalizeResultDateIso(parsedData.clearedDate);
+
+    // Must have an actual calendar release date on or after exam/notification start date and <= today
+    if (!resDate || resDate > todayIso) continue;
+    if (effectiveFloorDate && resDate < effectiveFloorDate) continue;
+
+    if (notif.reference.startsWith('AUTO-RV|')) {
+      if (sessLower && hints.year) {
+        const hasSessionMatch =
+          sessLower.includes(hints.year) &&
+          (hints.monthTokens.length === 0 || hints.monthTokens.some((tok) => sessLower.includes(tok)));
+        if (!hasSessionMatch) continue;
+      }
+    } else if (regStuIds.size > 0 && !regStuIds.has(String(r.student_id))) {
+      const hasSessionMatch =
+        Boolean(hints.year) &&
+        sessLower.includes(hints.year) &&
+        (hints.monthTokens.length === 0 || hints.monthTokens.some((tok) => sessLower.includes(tok)));
+      if (!hasSessionMatch) continue;
+    }
+
+    recordDetection(cKey, sem, resDate, 'AKNU Portal Fetch', false);
+  }
+
+  const semesterWindows: RevaluationSemesterWindowItem[] = [];
+  const releasedLLB: number[] = [];
+  const releasedBALLB: number[] = [];
+  const openLLB: number[] = [];
+  const openBALLB: number[] = [];
+  const openSummaries: string[] = [];
+  const expiredSummaries: string[] = [];
+
+  const appendTargetWindow = (cKey: 'LLB' | 'BALLB', sem: number) => {
+    const prog = cKey === 'BALLB' ? 'B.A. LL.B. (5-Year)' : 'LL.B. (3-Year)';
+    const det = detected.get(`${cKey}|${sem}`);
+    if (!det) {
+      semesterWindows.push({
+        courseKey: cKey,
+        programmeLabel: prog,
+        semester: sem,
+        releaseDate: '',
+        revaluationStartDate: '',
+        revaluationEndDate: '',
+        windowStatus: 'Awaiting',
+        daysRemaining: null,
+        source: '',
+      });
+      return;
+    }
+
+    const releaseDate = det.releaseDate;
+    const endDate = addIsoDays(releaseDate, REVALUATION_WINDOW_DAYS);
+    const daysRemaining = diffIsoDays(todayIso, endDate);
+    const windowStatus: 'Open' | 'Expired' = daysRemaining >= 0 ? 'Open' : 'Expired';
+
+    if (cKey === 'LLB') {
+      releasedLLB.push(sem);
+      if (windowStatus === 'Open') openLLB.push(sem);
+    } else {
+      releasedBALLB.push(sem);
+      if (windowStatus === 'Open') openBALLB.push(sem);
+    }
+
+    semesterWindows.push({
+      courseKey: cKey,
+      programmeLabel: prog,
+      semester: sem,
+      releaseDate,
+      revaluationStartDate: releaseDate,
+      revaluationEndDate: endDate,
+      windowStatus,
+      daysRemaining,
+      source: det.source,
+    });
+
+    if (windowStatus === 'Open') {
+      openSummaries.push(
+        `${cKey} Sem ${sem}: Released ${formatIsoDdMmYyyy(releaseDate)} (${daysRemaining}d left until ${formatIsoDdMmYyyy(endDate)}, ${det.source})`,
+      );
+    } else {
+      expiredSummaries.push(
+        `${cKey} Sem ${sem}: Released ${formatIsoDdMmYyyy(releaseDate)}, 15-day window closed ${formatIsoDdMmYyyy(endDate)}`,
+      );
+    }
+  };
+
+  for (const sem of llbList) appendTargetWindow('LLB', sem);
+  for (const sem of ballbList) appendTargetWindow('BALLB', sem);
+
+  const resultsReleased = releasedLLB.length > 0 || releasedBALLB.length > 0;
+  const acceptingApplications = openLLB.length > 0 || openBALLB.length > 0;
+
+  let releaseReason =
+    'Results have not yet been released for the semesters and session of this examination.';
+  if (acceptingApplications) {
+    releaseReason = [...openSummaries, ...expiredSummaries].join('; ');
+  } else if (resultsReleased) {
+    releaseReason = `15-day revaluation window closed — ${expiredSummaries.join('; ')}`;
+  }
+
+  return {
+    resultsReleased,
+    acceptingApplications,
+    releasedSemestersByProgramme: {
+      LLB: releasedLLB,
+      BALLB: releasedBALLB,
+    },
+    openSemestersByProgramme: {
+      LLB: openLLB,
+      BALLB: openBALLB,
+    },
+    semesterWindows,
+    releaseReason,
+  };
+}
+
+export function getRevaluationExamEligibilityList(): RevaluationExamEligibilityItem[] {
+  const notifications = getAllExamNotifications('active');
+  return notifications.map((notif) => {
+    const rel = evaluateNotificationResultsRelease(notif);
+    const appCounts = db
+      .prepare(
+        `SELECT COUNT(*) AS cnt, COALESCE(SUM(CASE WHEN status IN ('Paid', 'Acknowledged') THEN 1 ELSE 0 END), 0) AS paid_cnt
+         FROM revaluation_applications
+         WHERE notification_id = ? AND status != 'Withdrawn'`,
+      )
+      .get(notif.id) as unknown as { cnt: number; paid_cnt: number };
+    return {
+      notification: notif,
+      resultsReleased: rel.resultsReleased,
+      acceptingApplications: rel.acceptingApplications,
+      releaseReason: rel.releaseReason,
+      releasedSemestersByProgramme: rel.releasedSemestersByProgramme,
+      openSemestersByProgramme: rel.openSemestersByProgramme,
+      semesterWindows: rel.semesterWindows,
+      applicationsCount: Number(appCounts?.cnt) || 0,
+      paidOrAckCount: Number(appCounts?.paid_cnt) || 0,
+    };
+  });
+}
+
+export interface AutoRevalResultEntry {
+  courseKey: 'LLB' | 'BALLB';
+  semester: number;
+  sessionLabel: string;
+  resultDate: string;
+}
+
+const AUTO_RV_MONTH_SHORT = [
+  'Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun',
+  'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec',
+];
+
+function deriveSessionLabelFromIso(iso: string): string {
+  const m = /^(\d{4})-(\d{2})-\d{2}$/.exec(iso);
+  if (!m) return 'Recent Results';
+  const idx = Number(m[2]) - 1;
+  const mon = AUTO_RV_MONTH_SHORT[idx] || m[2];
+  return `${mon} ${m[1]}`;
+}
+
+export function ensureAutoRevaluationFromResults(params?: {
+  entries?: AutoRevalResultEntry[];
+  lookbackDays?: number;
+  asOfDateIso?: string;
+  actorUsername?: string;
+}): { created: number; updated: number; notificationIds: string[] } {
+  const todayIso = normalizeResultDateIso(params?.asOfDateIso) || getTodayIsoIST();
+  const lookbackDays = Math.max(REVALUATION_WINDOW_DAYS, Math.min(90, Number(params?.lookbackDays ?? 30) || 30));
+  const minRecentIso = addIsoDays(todayIso, -lookbackDays);
+  const actorUsername = safeTruncate(params?.actorUsername || 'system', 80) || 'system';
+
+  const rawEntries: AutoRevalResultEntry[] = [];
+  if (Array.isArray(params?.entries)) {
+    for (const e of params.entries) {
+      const iso = normalizeResultDateIso(e.resultDate);
+      if (!iso || iso > todayIso || (minRecentIso && iso < minRecentIso)) continue;
+      if ((e.courseKey !== 'LLB' && e.courseKey !== 'BALLB') || !Number.isInteger(e.semester) || e.semester < 1) {
+        continue;
+      }
+      rawEntries.push({
+        courseKey: e.courseKey,
+        semester: e.semester,
+        sessionLabel: safeTruncate(e.sessionLabel, 60) || deriveSessionLabelFromIso(iso),
+        resultDate: iso,
+      });
+    }
+  } else {
+    const resRows = db
+      .prepare(
+        `SELECT r.semester, r.data_json, st.course, st.reg_no
+         FROM results r
+         INNER JOIN students st ON st.id = r.student_id
+         WHERE st.deleted = 0`,
+      )
+      .all() as unknown as Array<{
+      semester: number;
+      data_json: string;
+      course: string;
+      reg_no: string;
+    }>;
+    for (const r of resRows) {
+      const cKey = courseKeyOf(String(r.course || ''), String(r.reg_no || ''));
+      const sem = Number(r.semester) || 0;
+      if ((cKey !== 'LLB' && cKey !== 'BALLB') || sem < 1) continue;
+      const parsedData = safeJsonParse<{
+        session?: string;
+        clearedDate?: string;
+        resultDate?: string;
+      }>(r.data_json, {});
+      const iso =
+        normalizeResultDateIso(parsedData.resultDate) || normalizeResultDateIso(parsedData.clearedDate);
+      if (!iso || iso > todayIso || (minRecentIso && iso < minRecentIso)) continue;
+      rawEntries.push({
+        courseKey: cKey,
+        semester: sem,
+        sessionLabel: safeTruncate(parsedData.session, 60) || deriveSessionLabelFromIso(iso),
+        resultDate: iso,
+      });
+    }
+  }
+
+  if (rawEntries.length === 0) {
+    return { created: 0, updated: 0, notificationIds: [] };
+  }
+
+  // Deduplicate by (sessionKey, courseKey, semester) keeping earliest release date
+  const dedup = new Map<string, AutoRevalResultEntry>();
+  for (const e of rawEntries) {
+    const sKey = normKey(e.sessionLabel) || e.resultDate;
+    const key = `${sKey}|${e.courseKey}|${e.semester}`;
+    const prev = dedup.get(key);
+    if (!prev || e.resultDate < prev.resultDate) {
+      dedup.set(key, e);
+    }
+  }
+
+  const allNotifs = getAllExamNotifications('active').filter((n) => n.status !== 'draft');
+  const isCoveredByRegularNotification = (e: AutoRevalResultEntry): boolean => {
+    return allNotifs.some((n) => {
+      if (n.reference.startsWith('AUTO-RV|')) return false;
+      const sems = e.courseKey === 'LLB'
+        ? [...n.semestersByProgramme.LLB, ...n.extraSupplementaryByProgramme.LLB]
+        : [...n.semestersByProgramme.BALLB, ...n.extraSupplementaryByProgramme.BALLB];
+      if (!sems.includes(e.semester)) return false;
+      const floor = normalizeResultDateIso(n.examStartDate) || normalizeResultDateIso(n.startDate);
+      if (!floor || e.resultDate < floor) return false;
+      const ceil = addIsoDays(floor, 150);
+      return !ceil || e.resultDate <= ceil;
+    });
+  };
+
+  // Group uncovered entries by sessionKey
+  const bySession = new Map<
+    string,
+    { sessionLabel: string; earliestDate: string; llb: Set<number>; ballb: Set<number> }
+  >();
+  for (const e of dedup.values()) {
+    if (isCoveredByRegularNotification(e)) continue;
+    const sKey = normKey(e.sessionLabel) || e.resultDate;
+    let bucket = bySession.get(sKey);
+    if (!bucket) {
+      bucket = {
+        sessionLabel: e.sessionLabel,
+        earliestDate: e.resultDate,
+        llb: new Set<number>(),
+        ballb: new Set<number>(),
+      };
+      bySession.set(sKey, bucket);
+    }
+    if (e.resultDate < bucket.earliestDate) {
+      bucket.earliestDate = e.resultDate;
+    }
+    if (e.courseKey === 'LLB') bucket.llb.add(e.semester);
+    else bucket.ballb.add(e.semester);
+  }
+
+  if (bySession.size === 0) {
+    return { created: 0, updated: 0, notificationIds: [] };
+  }
+
+  const formatAutoTitle = (sessionLabel: string, llb: number[], ballb: number[]): string => {
+    const parts: string[] = [];
+    if (llb.length > 0) parts.push(`LL.B. S${llb.join(', S')}`);
+    if (ballb.length > 0) parts.push(`B.A. LL.B. S${ballb.join(', S')}`);
+    return `AKNU Revaluation — ${sessionLabel} (${parts.join(' · ')}) [Auto-Detected]`;
+  };
+
+  let created = 0;
+  let updated = 0;
+  const touchedIds: string[] = [];
+  const nowIso = new Date().toISOString();
+
+  runInTransaction(() => {
+    for (const [sKey, bucket] of bySession.entries()) {
+      const refCode = `AUTO-RV|${sKey}`;
+      const existing = allNotifs.find((n) => n.reference === refCode);
+      const nextLlb = Array.from(
+        new Set<number>([...(existing?.semestersByProgramme.LLB || []), ...bucket.llb]),
+      )
+        .filter((s) => s >= 1 && s <= 6)
+        .sort((a, b) => a - b);
+      const nextBallb = Array.from(
+        new Set<number>([...(existing?.semestersByProgramme.BALLB || []), ...bucket.ballb]),
+      )
+        .filter((s) => s >= 1 && s <= 10)
+        .sort((a, b) => a - b);
+      if (nextLlb.length === 0 && nextBallb.length === 0) continue;
+
+      const title = formatAutoTitle(bucket.sessionLabel, nextLlb, nextBallb);
+
+      if (existing) {
+        const existingFloor = normalizeResultDateIso(existing.examStartDate) || normalizeResultDateIso(existing.startDate);
+        const nextFloor =
+          !existingFloor || (bucket.earliestDate < existingFloor && diffIsoDays(bucket.earliestDate, existingFloor) <= 60)
+            ? bucket.earliestDate
+            : existingFloor;
+        const semsChanged =
+          JSON.stringify(nextLlb) !== JSON.stringify(existing.semestersByProgramme.LLB) ||
+          JSON.stringify(nextBallb) !== JSON.stringify(existing.semestersByProgramme.BALLB) ||
+          nextFloor !== existingFloor;
+        if (semsChanged) {
+          db.prepare(
+            `UPDATE exam_notifications
+             SET title = ?,
+                 semesters_by_programme_json = ?,
+                 exam_start_date = ?,
+                 start_date = ?,
+                 apply_from = ?,
+                 updated_at = ?
+             WHERE id = ?`,
+          ).run(
+            title,
+            JSON.stringify({ LLB: nextLlb, BALLB: nextBallb }),
+            nextFloor,
+            nextFloor,
+            nextFloor,
+            nowIso,
+            existing.id,
+          );
+          updated += 1;
+        }
+        touchedIds.push(existing.id);
+      } else {
+        const newId = `notif_rv_${crypto.randomUUID()}`;
+        db.prepare(
+          `INSERT INTO exam_notifications (
+            id, reference_no, title, session_label,
+            semesters_by_programme_json, extra_supplementary_json, optional_papers_by_target_json,
+            max_arrear_years, max_arrear_attempts,
+            apply_from, start_date, last_date_no_fine, last_date_with_fine, exam_start_date,
+            status, batches_advanced_at, file_path, source_file_name, source_mime_type, source_file_size,
+            source_file_sha256, source_document_id, university_fee_schedule_json, last_chance_rules_json,
+            created_by, created_at, updated_at
+          ) VALUES (?, ?, ?, ?, ?, '{"LLB":[],"BALLB":[]}', '{}', 0, 0, ?, ?, '', '', ?, 'closed', '', '', '', '', 0, '', '', 'null', '[]', ?, ?, ?)`,
+        ).run(
+          newId,
+          refCode,
+          title,
+          bucket.sessionLabel,
+          JSON.stringify({ LLB: nextLlb, BALLB: nextBallb }),
+          bucket.earliestDate,
+          bucket.earliestDate,
+          bucket.earliestDate,
+          actorUsername,
+          nowIso,
+          nowIso,
+        );
+        created += 1;
+        touchedIds.push(newId);
+      }
+    }
+  });
+
+  for (const nid of touchedIds) {
+    try {
+      reconcileRevaluationPaymentsForNotification(nid, actorUsername);
+    } catch {
+      // non-fatal
+    }
+  }
+  if (created > 0 || updated > 0) {
+    try {
+      refreshExamFeeClassifications();
+    } catch {
+      // non-fatal
+    }
+  }
+
+  return { created, updated, notificationIds: touchedIds };
+}
+
+export function recalculateRevaluationApplicationFromAllocations(
+  applicationId: string,
+  nowIso: string = new Date().toISOString(),
+): { feePaid: number; status: RevaluationApplicationStatus } | null {
+  const appRow = db
+    .prepare('SELECT id, fee_due, status FROM revaluation_applications WHERE id = ?')
+    .get(applicationId) as unknown as { id: string; fee_due: number; status: string } | undefined;
+  if (!appRow) return null;
+
+  const paidRow = db
+    .prepare(
+      `SELECT COALESCE(SUM(rpa.allocated_amount), 0) AS paid
+       FROM revaluation_payment_allocations rpa
+       INNER JOIN exam_fees ef ON ef.id = rpa.exam_fee_id
+       WHERE rpa.application_id = ?
+         AND rpa.status = 'active'
+         AND ef.deleted_at IS NULL
+         AND ef.fee_type = 'Revaluation'
+         AND COALESCE(ef.classification, '') != 'Ignored'`,
+    )
+    .get(applicationId) as unknown as { paid: number };
+
+  const activeAck = db
+    .prepare(
+      `SELECT id, acknowledgement_no, verification_token, issued_by, issued_at
+       FROM revaluation_acknowledgements
+       WHERE application_id = ? AND status = 'Issued'
+       ORDER BY issued_at DESC
+       LIMIT 1`,
+    )
+    .get(applicationId) as unknown as
+    | {
+        id: string;
+        acknowledgement_no: string;
+        verification_token: string;
+        issued_by: string;
+        issued_at: string;
+      }
+    | undefined;
+
+  const feePaid = Number((Number(paidRow?.paid) || 0).toFixed(2));
+  const feeDue = Number(appRow.fee_due) || 0;
+
+  let nextStatus: RevaluationApplicationStatus =
+    String(appRow.status) === 'Withdrawn'
+      ? 'Withdrawn'
+      : activeAck
+        ? 'Acknowledged'
+        : feeDue > 0 && feePaid >= feeDue - 0.009
+          ? 'Paid'
+          : 'Applied';
+
+  db.prepare(
+    `UPDATE revaluation_applications
+     SET fee_paid = ?,
+         status = ?,
+         acknowledgement_no = ?,
+         verification_token = ?,
+         issued_by = ?,
+         issued_at = ?,
+         updated_at = ?
+     WHERE id = ?`,
+  ).run(
+    feePaid,
+    nextStatus,
+    activeAck?.acknowledgement_no || '',
+    activeAck?.verification_token || '',
+    activeAck?.issued_by || '',
+    activeAck?.issued_at || '',
+    nowIso,
+    applicationId,
+  );
+
+  return { feePaid, status: nextStatus };
+}
+
+function isReceiptDateWithinSemesterWindows(
+  receiptDateRaw: string,
+  courseKey: 'LLB' | 'BALLB' | null,
+  semesters: number[],
+  windowMap: Map<string, RevaluationSemesterWindowItem>,
+): boolean {
+  const rDate = normalizeResultDateIso(receiptDateRaw);
+  if (!rDate || !courseKey || semesters.length === 0) return false;
+  for (const sem of semesters) {
+    const win = windowMap.get(`${courseKey}|${sem}`);
+    if (!win || !win.releaseDate || !win.revaluationEndDate) return false;
+    if (rDate < win.releaseDate || rDate > win.revaluationEndDate) return false;
+  }
+  return true;
+}
+
+export function reconcileRevaluationPaymentsForNotification(
+  notificationId: string,
+  actorUsername: string,
+): { matchedCount: number; allocatedTotal: number } {
+  const notif = getExamNotificationById(notificationId);
+  if (!notif) return { matchedCount: 0, allocatedTotal: 0 };
+
+  const rel = evaluateNotificationResultsRelease(notif);
+  if (!rel.resultsReleased) {
+    return { matchedCount: 0, allocatedTotal: 0 };
+  }
+  const windowMap = new Map<string, RevaluationSemesterWindowItem>();
+  for (const w of rel.semesterWindows) {
+    windowMap.set(`${w.courseKey}|${w.semester}`, w);
+  }
+
+  const apps = db
+    .prepare(
+      `SELECT id, student_id, roll_no, course, semesters_json, fee_due, fee_paid, status
+       FROM revaluation_applications
+       WHERE notification_id = ? AND status IN ('Applied', 'Paid')`,
+    )
+    .all(notificationId) as unknown as Array<{
+    id: string;
+    student_id: string;
+    roll_no: string;
+    course: string;
+    semesters_json: string;
+    fee_due: number;
+    fee_paid: number;
+    status: string;
+  }>;
+  if (apps.length === 0) return { matchedCount: 0, allocatedTotal: 0 };
+
+  const appByStudentId = new Map<string, (typeof apps)[number]>();
+  const appByRoll = new Map<string, (typeof apps)[number]>();
+  for (const a of apps) {
+    appByStudentId.set(String(a.student_id), a);
+    const cr = cleanRollMatch(a.roll_no);
+    if (cr) appByRoll.set(cr, a);
+  }
+
+  // Track already used Revaluation allocations across ALL notifications
+  const usedRows = db
+    .prepare(
+      `SELECT rpa.exam_fee_id, COALESCE(SUM(rpa.allocated_amount), 0) AS used
+       FROM revaluation_payment_allocations rpa
+       INNER JOIN exam_fees ef ON ef.id = rpa.exam_fee_id
+       INNER JOIN exam_notifications en ON en.id = rpa.notification_id
+       WHERE rpa.status = 'active' AND ef.deleted_at IS NULL AND en.deleted_at IS NULL
+       GROUP BY rpa.exam_fee_id`,
+    )
+    .all() as unknown as Array<{ exam_fee_id: string; used: number }>;
+  const usedByFee = new Map<string, number>();
+  for (const u of usedRows) {
+    usedByFee.set(String(u.exam_fee_id), Number(u.used) || 0);
+  }
+
+  // Check manual unlinks for this notification so auto-match does not undo intentional unlinks
+  const unlinkedRows = db
+    .prepare(
+      `SELECT exam_fee_id, application_id
+       FROM revaluation_payment_allocations
+       WHERE notification_id = ? AND status = 'unlinked'`,
+    )
+    .all(notificationId) as unknown as Array<{ exam_fee_id: string; application_id: string }>;
+  const manualUnlinkedPairs = new Set(
+    unlinkedRows.map((u) => `${String(u.exam_fee_id)}|${String(u.application_id)}`),
+  );
+
+  // Also load current paid per application
+  const appPaidRows = db
+    .prepare(
+      `SELECT rpa.application_id, COALESCE(SUM(rpa.allocated_amount), 0) AS paid
+       FROM revaluation_payment_allocations rpa
+       INNER JOIN exam_fees ef ON ef.id = rpa.exam_fee_id
+       WHERE rpa.notification_id = ? AND rpa.status = 'active' AND ef.deleted_at IS NULL
+       GROUP BY rpa.application_id`,
+    )
+    .all(notificationId) as unknown as Array<{ application_id: string; paid: number }>;
+  const paidByApp = new Map<string, number>();
+  for (const p of appPaidRows) {
+    paidByApp.set(String(p.application_id), Number(p.paid) || 0);
+  }
+
+  const revalFees = db
+    .prepare(
+      `SELECT id, receipt_no, receipt_date, amount, matched_student_id, roll_no
+       FROM exam_fees
+       WHERE deleted_at IS NULL
+         AND fee_type = 'Revaluation'
+         AND COALESCE(classification, '') != 'Ignored'
+       ORDER BY receipt_date ASC, created_at ASC, id ASC`,
+    )
+    .all() as unknown as Array<{
+    id: string;
+    receipt_no: string;
+    receipt_date: string;
+    amount: number;
+    matched_student_id: string;
+    roll_no: string;
+  }>;
+
+  const touchedFeeIds: string[] = [];
+  const touchedAppIds = new Set<string>();
+  let matchedCount = 0;
+  let allocatedTotal = 0;
+  const nowIso = new Date().toISOString();
+
+  runInTransaction(() => {
+    const insAlloc = db.prepare(
+      `INSERT INTO revaluation_payment_allocations (
+        id, exam_fee_id, application_id, notification_id, student_id,
+        allocated_amount, match_mode, allocated_by, notes, status,
+        created_at, updated_at
+      ) VALUES (?, ?, ?, ?, ?, ?, 'auto', ?, 'Auto-matched Revaluation Fee', 'active', ?, ?)`,
+    );
+    const updAlloc = db.prepare(
+      `UPDATE revaluation_payment_allocations
+       SET allocated_amount = ROUND(allocated_amount + ?, 2), updated_at = ?
+       WHERE id = ? AND status = 'active'`,
+    );
+
+    for (const fee of revalFees) {
+      const feeId = String(fee.id);
+      const appTarget =
+        (fee.matched_student_id ? appByStudentId.get(String(fee.matched_student_id)) : undefined) ||
+        appByRoll.get(cleanRollMatch(fee.roll_no));
+      if (!appTarget) continue;
+
+      // Enforce exact 15-day rule: receipt date must be within [releaseDate, releaseDate + 15 days] for this student's semester(s)
+      const cKey = courseKeyOf(String(appTarget.course || ''), String(appTarget.roll_no || ''));
+      const appSems = safeJsonParse<number[]>(appTarget.semesters_json, [])
+        .map((n) => Number(n))
+        .filter((n) => Number.isInteger(n) && n > 0);
+      if (
+        !isReceiptDateWithinSemesterWindows(
+          String(fee.receipt_date || ''),
+          cKey === 'BALLB' ? 'BALLB' : cKey === 'LLB' ? 'LLB' : null,
+          appSems,
+          windowMap,
+        )
+      ) {
+        continue;
+      }
+
+      if (manualUnlinkedPairs.has(`${feeId}|${appTarget.id}`)) continue;
+
+      const totalAmt = Number(fee.amount) || 0;
+      const usedAmt = usedByFee.get(feeId) || 0;
+      const avail = Math.max(0, Number((totalAmt - usedAmt).toFixed(2)));
+      if (avail <= 0.009) continue;
+
+      const currentPaid = paidByApp.get(appTarget.id) || 0;
+      const need = Math.max(0, Number(((Number(appTarget.fee_due) || 0) - currentPaid).toFixed(2)));
+      if (need <= 0.009) continue;
+
+      const grant = Math.min(avail, need);
+      const existingPair = db
+        .prepare(
+          `SELECT id FROM revaluation_payment_allocations
+           WHERE exam_fee_id = ? AND application_id = ? AND status = 'active'
+           LIMIT 1`,
+        )
+        .get(feeId, appTarget.id) as unknown as { id: string } | undefined;
+
+      if (existingPair) {
+        updAlloc.run(grant, nowIso, existingPair.id);
+      } else {
+        insAlloc.run(
+          `rvalloc_${crypto.randomUUID()}`,
+          feeId,
+          appTarget.id,
+          notificationId,
+          appTarget.student_id,
+          grant,
+          actorUsername,
+          nowIso,
+          nowIso,
+        );
+      }
+
+      usedByFee.set(feeId, Number((usedAmt + grant).toFixed(2)));
+      paidByApp.set(appTarget.id, Number((currentPaid + grant).toFixed(2)));
+      touchedFeeIds.push(feeId);
+      touchedAppIds.add(appTarget.id);
+      matchedCount += 1;
+      allocatedTotal = Number((allocatedTotal + grant).toFixed(2));
+    }
+
+    for (const appId of touchedAppIds) {
+      recalculateRevaluationApplicationFromAllocations(appId, nowIso);
+    }
+  });
+
+  if (touchedFeeIds.length > 0) {
+    refreshExamFeeClassifications(touchedFeeIds);
+  }
+  return { matchedCount, allocatedTotal };
+}
+
+export function reconcileRevaluationPaymentsForPush(params: {
+  feeIds: string[];
+  matchedStudentIds: string[];
+  actorUsername: string;
+}): number {
+  const uniqueStudents = Array.from(new Set(params.matchedStudentIds.filter(Boolean)));
+  const uniqueFees = Array.from(new Set(params.feeIds.filter(Boolean)));
+  if (uniqueStudents.length === 0 && uniqueFees.length === 0) return 0;
+
+  const notifRows =
+    uniqueStudents.length > 0
+      ? (db
+          .prepare(
+            `SELECT DISTINCT ra.notification_id
+             FROM revaluation_applications ra
+             INNER JOIN exam_notifications en ON en.id = ra.notification_id
+             WHERE en.deleted_at IS NULL
+               AND ra.status IN ('Applied', 'Paid')
+               AND ra.student_id IN (${uniqueStudents.map(() => '?').join(', ')})
+             ORDER BY en.created_at DESC`,
+          )
+          .all(...uniqueStudents) as unknown as Array<{ notification_id: string }>)
+      : (db
+          .prepare(
+            `SELECT DISTINCT ra.notification_id
+             FROM revaluation_applications ra
+             INNER JOIN exam_notifications en ON en.id = ra.notification_id
+             WHERE en.deleted_at IS NULL
+               AND ra.status IN ('Applied', 'Paid')
+             ORDER BY en.created_at DESC`,
+          )
+          .all() as unknown as Array<{ notification_id: string }>);
+
+  let touchedNotifs = 0;
+  for (const nr of notifRows) {
+    const res = reconcileRevaluationPaymentsForNotification(nr.notification_id, params.actorUsername);
+    if (res.matchedCount > 0) touchedNotifs += 1;
+  }
+  if (uniqueFees.length > 0) {
+    refreshExamFeeClassifications(uniqueFees);
+  }
+  return touchedNotifs;
+}
+
+export function upsertRevaluationApplication(params: {
+  notificationId: string;
+  studentId?: string;
+  rollNo?: string;
+  selectedPapers: Array<{ semester: number; paperCode: string; paperName?: string }>;
+  notes?: string;
+  actor: { id: string | null; username: string; role: string };
+  ipAddress?: string | null;
+}): RevaluationApplicationRecord {
+  const notif = getExamNotificationById(params.notificationId);
+  if (!notif) {
+    throw new Error('NOT_FOUND: Exam notification not found.');
+  }
+
+  const releaseCheck = evaluateNotificationResultsRelease(notif);
+  if (!releaseCheck.resultsReleased) {
+    throw new Error(
+      'BAD_REQUEST: Revaluation is available only after examination results are released for this exam.',
+    );
+  }
+
+  let studentRow: { id: string; reg_no: string; course: string; batch: string; data_json: string } | undefined;
+  if (params.studentId) {
+    studentRow = db
+      .prepare('SELECT id, reg_no, course, batch, data_json FROM students WHERE id = ? AND deleted = 0')
+      .get(params.studentId) as unknown as typeof studentRow;
+  } else if (params.rollNo) {
+    const clean = cleanRollMatch(params.rollNo);
+    const allStu = db
+      .prepare('SELECT id, reg_no, course, batch, data_json FROM students WHERE deleted = 0')
+      .all() as unknown as Array<NonNullable<typeof studentRow>>;
+    studentRow = allStu.find((s) => cleanRollMatch(s.reg_no) === clean);
+  }
+  if (!studentRow) {
+    throw new Error('NOT_FOUND: Student record not found.');
+  }
+
+  const stuCourse = studentRow.course;
+  const cKey = courseKeyOf(stuCourse, studentRow.reg_no);
+  const releasedSemsForCourse = new Set<number>(
+    cKey === 'BALLB'
+      ? releaseCheck.releasedSemestersByProgramme.BALLB
+      : cKey === 'LLB'
+        ? releaseCheck.releasedSemestersByProgramme.LLB
+        : [],
+  );
+
+  if (params.selectedPapers.length === 0) {
+    throw new Error('BAD_REQUEST: Select at least one subject for revaluation.');
+  }
+
+  const windowMap = new Map<string, RevaluationSemesterWindowItem>();
+  for (const w of releaseCheck.semesterWindows) {
+    windowMap.set(`${w.courseKey}|${w.semester}`, w);
+  }
+
+  const catalogByCode = new Map<string, PaperCatalogRecord>();
+  for (const cp of getAllPaperCatalog()) {
+    catalogByCode.set(cp.paperCode.toUpperCase(), cp);
+  }
+
+  const rawResultRows = db
+    .prepare('SELECT semester, paper_code, status, data_json FROM results WHERE student_id = ?')
+    .all(studentRow.id) as unknown as Array<{
+    semester: number;
+    paper_code: string;
+    status: string;
+    data_json: string;
+  }>;
+  const resultRows = rawResultRows.map((rr) => {
+    const parsed = safeJsonParse<{ subject?: string; grade?: string; totalMarks?: number; status?: string }>(
+      rr.data_json,
+      {},
+    );
+    return {
+      semester: Number(rr.semester) || 0,
+      paper_code: String(rr.paper_code || ''),
+      subject: String(parsed.subject || ''),
+      grade: String(parsed.grade || ''),
+      total_marks: Number(parsed.totalMarks || 0),
+      status: String(parsed.status || rr.status || ''),
+    };
+  });
+  const resultByCode = new Map<string, (typeof resultRows)[number]>();
+  for (const rr of resultRows) {
+    resultByCode.set(String(rr.paper_code || '').toUpperCase(), rr);
+  }
+
+  const courseKeyNorm = cKey === 'BALLB' ? 'BALLB' : cKey === 'LLB' ? 'LLB' : '';
+  const deduped = new Map<string, RevaluationSelectedPaper>();
+  for (const raw of params.selectedPapers) {
+    const sem = Number(raw.semester);
+    if (!releasedSemsForCourse.has(sem)) {
+      throw new Error(
+        `BAD_REQUEST: Results are not yet released for ${stuCourse} Semester ${sem} in this examination.`,
+      );
+    }
+    const semWin = courseKeyNorm ? windowMap.get(`${courseKeyNorm}|${sem}`) : undefined;
+    if (semWin && semWin.windowStatus === 'Expired') {
+      throw new Error(
+        `BAD_REQUEST: The 15-day revaluation window for ${stuCourse} Semester ${sem} closed on ${formatIsoDdMmYyyy(semWin.revaluationEndDate)} (results released on ${formatIsoDdMmYyyy(semWin.releaseDate)}).`,
+      );
+    }
+    const code = String(raw.paperCode || '').trim().toUpperCase();
+    if (!code) continue;
+    const cat = catalogByCode.get(code);
+    const resMatch = resultByCode.get(code);
+    const paperName =
+      String(raw.paperName || '').trim() ||
+      cat?.paperName ||
+      resMatch?.subject ||
+      code;
+    deduped.set(`${sem}|${code}`, {
+      semester: sem,
+      paperCode: code,
+      paperName,
+      grade: resMatch?.grade,
+      totalMarks: resMatch ? Number(resMatch.total_marks) : undefined,
+      status: resMatch?.status,
+    });
+  }
+
+  const normalizedPapers = Array.from(deduped.values()).sort((a, b) => {
+    if (a.semester !== b.semester) return a.semester - b.semester;
+    const ordA = catalogByCode.get(a.paperCode)?.paperOrder ?? 50;
+    const ordB = catalogByCode.get(b.paperCode)?.paperOrder ?? 50;
+    if (ordA !== ordB) return ordA - ordB;
+    return a.paperCode.localeCompare(b.paperCode);
+  });
+  if (normalizedPapers.length === 0) {
+    throw new Error('BAD_REQUEST: Select at least one valid subject for revaluation.');
+  }
+
+  const existing = db
+    .prepare(
+      'SELECT * FROM revaluation_applications WHERE notification_id = ? AND student_id = ?',
+    )
+    .get(notif.id, studentRow.id) as unknown as Record<string, unknown> | undefined;
+
+  if (existing) {
+    const activeAck = db
+      .prepare(
+        `SELECT acknowledgement_no FROM revaluation_acknowledgements
+         WHERE application_id = ? AND status = 'Issued' LIMIT 1`,
+      )
+      .get(String(existing.id)) as unknown as { acknowledgement_no?: string } | undefined;
+    if (activeAck?.acknowledgement_no) {
+      throw new Error(
+        `CONFLICT: Acknowledgement ${activeAck.acknowledgement_no} is already Issued. Void it before editing revaluation subjects.`,
+      );
+    }
+  }
+
+  const semesters = Array.from(new Set(normalizedPapers.map((p) => p.semester))).sort((a, b) => a - b);
+  const feePerSubject = REVALUATION_FEE_PER_SUBJECT;
+  const feeDue = normalizedPapers.length * feePerSubject;
+  const appId = existing ? String(existing.id) : `rvapp_${crypto.randomUUID()}`;
+  const nowIso = new Date().toISOString();
+
+  runInTransaction(() => {
+    if (existing) {
+      db.prepare(
+        `UPDATE revaluation_applications
+         SET semesters_json = ?,
+             selected_papers_json = ?,
+             subject_count = ?,
+             fee_per_subject = ?,
+             fee_due = ?,
+             notes = ?,
+             status = CASE WHEN status = 'Withdrawn' THEN 'Applied' ELSE status END,
+             updated_at = ?
+         WHERE id = ?`,
+      ).run(
+        JSON.stringify(semesters),
+        JSON.stringify(normalizedPapers),
+        normalizedPapers.length,
+        feePerSubject,
+        feeDue,
+        safeTruncate(params.notes, 300),
+        nowIso,
+        appId,
+      );
+    } else {
+      db.prepare(
+        `INSERT INTO revaluation_applications (
+          id, notification_id, student_id, roll_no, course, batch,
+          semesters_json, selected_papers_json, subject_count, fee_per_subject,
+          fee_due, fee_paid, status, notes, created_by, created_at, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 'Applied', ?, ?, ?, ?)`,
+      ).run(
+        appId,
+        notif.id,
+        studentRow.id,
+        studentRow.reg_no,
+        stuCourse,
+        studentRow.batch,
+        JSON.stringify(semesters),
+        JSON.stringify(normalizedPapers),
+        normalizedPapers.length,
+        feePerSubject,
+        feeDue,
+        safeTruncate(params.notes, 300),
+        params.actor.username,
+        nowIso,
+        nowIso,
+      );
+    }
+    recalculateRevaluationApplicationFromAllocations(appId, nowIso);
+  });
+
+  reconcileRevaluationPaymentsForNotification(notif.id, params.actor.username);
+
+  const dash = getRevaluationDashboard(notif.id, { includeHidden: true });
+  const saved = dash?.applications.find((a) => a.id === appId);
+  if (!saved) {
+    throw new Error('Failed to load saved revaluation application.');
+  }
+
+  writeAuditLog({
+    actorId: params.actor.id,
+    actorUsername: params.actor.username,
+    actorRole: params.actor.role,
+    action: existing ? 'REVALUATION_APPLICATION_UPDATED' : 'REVALUATION_APPLICATION_CREATED',
+    target: `${notif.id}:${studentRow.reg_no}`,
+    details: `${studentRow.reg_no} applied revaluation for ${normalizedPapers.length} subject(s) [Rs ${feeDue}]`,
+    after: { semesters, subjectCount: normalizedPapers.length, feeDue },
+    ipAddress: params.ipAddress ?? null,
+  });
+
+  return saved;
+}
+
+export function deleteRevaluationApplication(params: {
+  notificationId: string;
+  applicationId: string;
+  reason: string;
+  actor: { id: string | null; username: string; role: string };
+  ipAddress?: string | null;
+}): void {
+  const existing = db
+    .prepare('SELECT * FROM revaluation_applications WHERE id = ? AND notification_id = ?')
+    .get(params.applicationId, params.notificationId) as unknown as Record<string, unknown> | undefined;
+  if (!existing) {
+    throw new Error('NOT_FOUND: Revaluation application not found.');
+  }
+  const activeAck = db
+    .prepare(
+      `SELECT acknowledgement_no FROM revaluation_acknowledgements
+       WHERE application_id = ? AND status = 'Issued' LIMIT 1`,
+    )
+    .get(params.applicationId) as unknown as { acknowledgement_no?: string } | undefined;
+  if (activeAck?.acknowledgement_no) {
+    throw new Error(
+      `CONFLICT: Cannot delete application with Issued acknowledgement ${activeAck.acknowledgement_no}. Void it first.`,
+    );
+  }
+  const linkedAllocs = db
+    .prepare(
+      `SELECT id, exam_fee_id FROM revaluation_payment_allocations
+       WHERE application_id = ? AND status = 'active'`,
+    )
+    .all(params.applicationId) as unknown as Array<{ id: string; exam_fee_id: string }>;
+  const nowIso = new Date().toISOString();
+  runInTransaction(() => {
+    db.prepare(
+      `UPDATE revaluation_payment_allocations
+       SET status = 'unlinked', unlink_reason = ?, unlinked_by = ?, unlinked_at = ?, updated_at = ?
+       WHERE application_id = ? AND status = 'active'`,
+    ).run(params.reason, params.actor.username, nowIso, nowIso, params.applicationId);
+
+    db.prepare(
+      `UPDATE revaluation_applications
+       SET status = 'Withdrawn', fee_paid = 0, updated_at = ?
+       WHERE id = ?`,
+    ).run(nowIso, params.applicationId);
+  });
+  if (linkedAllocs.length > 0) {
+    refreshExamFeeClassifications(linkedAllocs.map((a) => a.exam_fee_id));
+  }
+  writeAuditLog({
+    actorId: params.actor.id,
+    actorUsername: params.actor.username,
+    actorRole: params.actor.role,
+    action: 'REVALUATION_APPLICATION_WITHDRAWN',
+    target: `${params.notificationId}:${String(existing.roll_no || params.applicationId)}`,
+    details: `Withdrew revaluation application ${params.applicationId}`,
+    reason: params.reason,
+    ipAddress: params.ipAddress ?? null,
+  });
+}
+
+export function attachRevaluationFeeAllocation(params: {
+  notificationId: string;
+  applicationId: string;
+  examFeeId: string;
+  amount?: number;
+  reason: string;
+  actor: { id: string | null; username: string; role: string };
+  ipAddress?: string | null;
+}): { feePaid: number; status: RevaluationApplicationStatus } {
+  const cleanReason = safeTruncate(params.reason, 250);
+  if (!cleanReason) {
+    throw new Error('BAD_REQUEST: A mandatory reason is required to attach a revaluation receipt.');
+  }
+
+  const fee = db
+    .prepare('SELECT * FROM exam_fees WHERE id = ?')
+    .get(params.examFeeId) as unknown as Record<string, unknown> | undefined;
+  if (!fee) {
+    throw new Error('NOT_FOUND: Fee receipt not found.');
+  }
+  if (fee.deleted_at) {
+    throw new Error('BAD_REQUEST: Cannot attach a deleted fee receipt.');
+  }
+  if (String(fee.fee_type || '').toLowerCase() !== 'revaluation') {
+    throw new Error(
+      'BAD_REQUEST: Only Revaluation Fee receipts can be attached to revaluation applications.',
+    );
+  }
+
+  const appRow = db
+    .prepare('SELECT * FROM revaluation_applications WHERE id = ? AND notification_id = ?')
+    .get(params.applicationId, params.notificationId) as unknown as Record<string, unknown> | undefined;
+  if (!appRow) {
+    throw new Error('NOT_FOUND: Revaluation application not found.');
+  }
+  if (String(appRow.status) === 'Withdrawn') {
+    throw new Error('BAD_REQUEST: Cannot attach a payment to a withdrawn revaluation application.');
+  }
+
+  const parentNotif = getExamNotificationById(params.notificationId);
+  if (parentNotif) {
+    const rel = evaluateNotificationResultsRelease(parentNotif);
+    const windowMap = new Map<string, RevaluationSemesterWindowItem>();
+    for (const w of rel.semesterWindows) {
+      windowMap.set(`${w.courseKey}|${w.semester}`, w);
+    }
+    const cKey = courseKeyOf(String(appRow.course || ''), String(appRow.roll_no || ''));
+    const appSems = safeJsonParse<number[]>(appRow.semesters_json, [])
+      .map((n) => Number(n))
+      .filter((n) => Number.isInteger(n) && n > 0);
+    if (
+      !isReceiptDateWithinSemesterWindows(
+        String(fee.receipt_date || ''),
+        cKey === 'BALLB' ? 'BALLB' : cKey === 'LLB' ? 'LLB' : null,
+        appSems,
+        windowMap,
+      )
+    ) {
+      const winSummary = appSems
+        .map((s) => {
+          const w = windowMap.get(`${cKey}|${s}`);
+          return w && w.releaseDate
+            ? `Sem ${s}: ${formatIsoDdMmYyyy(w.releaseDate)} to ${formatIsoDdMmYyyy(w.revaluationEndDate)}`
+            : `Sem ${s}: Not released`;
+        })
+        .join(', ');
+      throw new Error(
+        `BAD_REQUEST: Receipt date (${formatIsoDdMmYyyy(String(fee.receipt_date || ''))}) is outside the 15-day revaluation window (${winSummary}).`,
+      );
+    }
+  }
+
+  const activeAck = db
+    .prepare(
+      `SELECT acknowledgement_no FROM revaluation_acknowledgements
+       WHERE application_id = ? AND status = 'Issued' LIMIT 1`,
+    )
+    .get(params.applicationId) as unknown as { acknowledgement_no?: string } | undefined;
+  if (activeAck?.acknowledgement_no) {
+    throw new Error(
+      `CONFLICT: Acknowledgement ${activeAck.acknowledgement_no} is already Issued. Void it before changing payments.`,
+    );
+  }
+
+  const usedRow = db
+    .prepare(
+      `SELECT COALESCE(SUM(rpa.allocated_amount), 0) AS used
+       FROM revaluation_payment_allocations rpa
+       INNER JOIN exam_fees ef ON ef.id = rpa.exam_fee_id
+       INNER JOIN exam_notifications en ON en.id = rpa.notification_id
+       WHERE rpa.exam_fee_id = ? AND rpa.status = 'active' AND ef.deleted_at IS NULL AND en.deleted_at IS NULL`,
+    )
+    .get(params.examFeeId) as unknown as { used: number };
+  const avail = Math.max(0, Number(((Number(fee.amount) || 0) - (Number(usedRow?.used) || 0)).toFixed(2)));
+  if (avail <= 0.009) {
+    throw new Error('BAD_REQUEST: This revaluation receipt has no remaining unallocated balance.');
+  }
+
+  const appPaidRow = db
+    .prepare(
+      `SELECT COALESCE(SUM(allocated_amount), 0) AS paid
+       FROM revaluation_payment_allocations
+       WHERE application_id = ? AND status = 'active'`,
+    )
+    .get(params.applicationId) as unknown as { paid: number };
+  const paidSoFar = Number(appPaidRow?.paid) || 0;
+  const need = Math.max(0, Number(((Number(appRow.fee_due) || 0) - paidSoFar).toFixed(2)));
+
+  let reqAmt =
+    params.amount !== undefined && params.amount !== null && Number.isFinite(params.amount)
+      ? Number(Number(params.amount).toFixed(2))
+      : need > 0
+        ? Math.min(avail, need)
+        : avail;
+  if (reqAmt <= 0 || reqAmt > avail + 0.009) {
+    throw new Error(`BAD_REQUEST: Invalid allocation amount (available: Rs ${avail}).`);
+  }
+  reqAmt = Math.min(avail, reqAmt);
+
+  const nowIso = new Date().toISOString();
+  let result: { feePaid: number; status: RevaluationApplicationStatus } = {
+    feePaid: paidSoFar,
+    status: String(appRow.status) as RevaluationApplicationStatus,
+  };
+
+  runInTransaction(() => {
+    const existingPair = db
+      .prepare(
+        `SELECT id FROM revaluation_payment_allocations
+         WHERE exam_fee_id = ? AND application_id = ? AND status = 'active'`,
+      )
+      .get(params.examFeeId, params.applicationId) as unknown as { id: string } | undefined;
+
+    if (existingPair) {
+      db.prepare(
+        `UPDATE revaluation_payment_allocations
+         SET allocated_amount = ROUND(allocated_amount + ?, 2),
+             match_mode = 'manual',
+             allocated_by = ?,
+             notes = ?,
+             updated_at = ?
+         WHERE id = ?`,
+      ).run(reqAmt, params.actor.username, cleanReason, nowIso, existingPair.id);
+    } else {
+      db.prepare(
+        `INSERT INTO revaluation_payment_allocations (
+          id, exam_fee_id, application_id, notification_id, student_id,
+          allocated_amount, match_mode, allocated_by, notes, status,
+          created_at, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, 'manual', ?, ?, 'active', ?, ?)`,
+      ).run(
+        `rvalloc_${crypto.randomUUID()}`,
+        params.examFeeId,
+        params.applicationId,
+        params.notificationId,
+        String(appRow.student_id),
+        reqAmt,
+        params.actor.username,
+        cleanReason,
+        nowIso,
+        nowIso,
+      );
+    }
+    const calc = recalculateRevaluationApplicationFromAllocations(params.applicationId, nowIso);
+    if (calc) result = calc;
+  });
+
+  refreshExamFeeClassifications([params.examFeeId]);
+  writeAuditLog({
+    actorId: params.actor.id,
+    actorUsername: params.actor.username,
+    actorRole: params.actor.role,
+    action: 'REVALUATION_FEE_ATTACHED',
+    target: `${params.notificationId}:${String(appRow.roll_no)}`,
+    details: `Manually attached Rs ${reqAmt} from receipt ${String(fee.receipt_no || fee.id)} to revaluation application`,
+    reason: cleanReason,
+    ipAddress: params.ipAddress ?? null,
+  });
+
+  return result;
+}
+
+export function unlinkRevaluationFeeAllocation(params: {
+  notificationId: string;
+  allocationId: string;
+  reason: string;
+  actor: { id: string | null; username: string; role: string };
+  ipAddress?: string | null;
+}): { feePaid: number; status: RevaluationApplicationStatus } {
+  const cleanReason = safeTruncate(params.reason, 250);
+  if (!cleanReason) {
+    throw new Error('BAD_REQUEST: A mandatory reason is required to unlink a revaluation payment.');
+  }
+
+  const alloc = db
+    .prepare(
+      `SELECT * FROM revaluation_payment_allocations
+       WHERE id = ? AND notification_id = ? AND status = 'active'`,
+    )
+    .get(params.allocationId, params.notificationId) as unknown as Record<string, unknown> | undefined;
+  if (!alloc) {
+    throw new Error('NOT_FOUND: Active revaluation payment allocation not found.');
+  }
+
+  const activeAck = db
+    .prepare(
+      `SELECT acknowledgement_no FROM revaluation_acknowledgements
+       WHERE application_id = ? AND status = 'Issued' LIMIT 1`,
+    )
+    .get(String(alloc.application_id)) as unknown as { acknowledgement_no?: string } | undefined;
+  if (activeAck?.acknowledgement_no) {
+    throw new Error(
+      `CONFLICT: Acknowledgement ${activeAck.acknowledgement_no} is Issued. Void it before unlinking payment.`,
+    );
+  }
+
+  const nowIso = new Date().toISOString();
+  let result: { feePaid: number; status: RevaluationApplicationStatus } = {
+    feePaid: 0,
+    status: 'Applied',
+  };
+
+  runInTransaction(() => {
+    db.prepare(
+      `UPDATE revaluation_payment_allocations
+       SET status = 'unlinked', unlink_reason = ?, unlinked_by = ?, unlinked_at = ?, updated_at = ?
+       WHERE id = ?`,
+    ).run(cleanReason, params.actor.username, nowIso, nowIso, params.allocationId);
+
+    const calc = recalculateRevaluationApplicationFromAllocations(String(alloc.application_id), nowIso);
+    if (calc) result = calc;
+  });
+
+  refreshExamFeeClassifications([String(alloc.exam_fee_id)]);
+  writeAuditLog({
+    actorId: params.actor.id,
+    actorUsername: params.actor.username,
+    actorRole: params.actor.role,
+    action: 'REVALUATION_FEE_UNLINKED',
+    target: `${params.notificationId}:${String(alloc.application_id)}`,
+    details: `Unlinked revaluation allocation ${params.allocationId} (Rs ${Number(alloc.allocated_amount) || 0})`,
+    reason: cleanReason,
+    ipAddress: params.ipAddress ?? null,
+  });
+
+  return result;
+}
+
+export function issueRevaluationAcknowledgement(params: {
+  notificationId: string;
+  applicationId: string;
+  replacesAckId?: string;
+  reason?: string;
+  actor: { id: string | null; username: string; role: string };
+  ipAddress?: string | null;
+}): RevaluationAcknowledgementRecord {
+  const appRow = db
+    .prepare('SELECT * FROM revaluation_applications WHERE id = ? AND notification_id = ?')
+    .get(params.applicationId, params.notificationId) as unknown as Record<string, unknown> | undefined;
+  if (!appRow) {
+    throw new Error('NOT_FOUND: Revaluation application not found.');
+  }
+  if (String(appRow.status) === 'Withdrawn') {
+    throw new Error('BAD_REQUEST: Cannot issue acknowledgement for a withdrawn application.');
+  }
+
+  const existingIssued = db
+    .prepare(
+      `SELECT * FROM revaluation_acknowledgements
+       WHERE application_id = ? AND status = 'Issued' LIMIT 1`,
+    )
+    .get(params.applicationId) as unknown as Record<string, unknown> | undefined;
+  if (existingIssued) {
+    return serializeRevaluationAckRow(existingIssued);
+  }
+
+  const nowIso = new Date().toISOString();
+  const recalc = recalculateRevaluationApplicationFromAllocations(params.applicationId, nowIso);
+  const feeDue = Number(appRow.fee_due) || 0;
+  const feePaid = recalc?.feePaid ?? (Number(appRow.fee_paid) || 0);
+  if (feeDue <= 0 || feePaid + 0.009 < feeDue) {
+    throw new Error(
+      `BAD_REQUEST: Revaluation fee is not fully paid yet (Paid Rs ${feePaid} of Rs ${feeDue}).`,
+    );
+  }
+
+  const payRows = db
+    .prepare(
+      `SELECT ef.receipt_no, ef.payment_ref
+       FROM revaluation_payment_allocations rpa
+       INNER JOIN exam_fees ef ON ef.id = rpa.exam_fee_id
+       WHERE rpa.application_id = ?
+         AND rpa.status = 'active'
+         AND ef.deleted_at IS NULL
+         AND ef.fee_type = 'Revaluation'
+       ORDER BY ef.receipt_date ASC, rpa.created_at ASC`,
+    )
+    .all(params.applicationId) as unknown as Array<{ receipt_no: string; payment_ref: string }>;
+  const receiptNos = Array.from(new Set(payRows.map((p) => String(p.receipt_no || '').trim()).filter(Boolean)));
+  const txIds = Array.from(new Set(payRows.map((p) => String(p.payment_ref || '').trim()).filter(Boolean)));
+
+  let resolvedReplacesAckId = '';
+  let resolvedReplacesAckNo = '';
+  if (params.replacesAckId) {
+    const prev = db
+      .prepare('SELECT id, acknowledgement_no FROM revaluation_acknowledgements WHERE id = ?')
+      .get(params.replacesAckId) as unknown as { id: string; acknowledgement_no: string } | undefined;
+    if (prev) {
+      resolvedReplacesAckId = prev.id;
+      resolvedReplacesAckNo = prev.acknowledgement_no;
+    }
+  }
+
+  const ackId = `rvack_${crypto.randomUUID()}`;
+  const ackNo = generateRevaluationAckNumber();
+  const token = crypto.randomBytes(6).toString('hex').toUpperCase();
+
+  runInTransaction(() => {
+    db.prepare(
+      `INSERT INTO revaluation_acknowledgements (
+        id, acknowledgement_no, verification_token, notification_id, application_id,
+        student_id, roll_no, semesters_json, selected_papers_json, fee_per_subject,
+        total_fee_due, total_fee_paid, receipt_nos_json, transaction_ids_json,
+        issued_by, issued_at, status, replaces_ack_id, replaces_ack_no
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'Issued', ?, ?)`,
+    ).run(
+      ackId,
+      ackNo,
+      token,
+      params.notificationId,
+      params.applicationId,
+      String(appRow.student_id),
+      String(appRow.roll_no),
+      String(appRow.semesters_json || '[]'),
+      String(appRow.selected_papers_json || '[]'),
+      Number(appRow.fee_per_subject) || REVALUATION_FEE_PER_SUBJECT,
+      feeDue,
+      feePaid,
+      JSON.stringify(receiptNos),
+      JSON.stringify(txIds),
+      params.actor.username,
+      nowIso,
+      resolvedReplacesAckId,
+      resolvedReplacesAckNo,
+    );
+
+    db.prepare(
+      `UPDATE revaluation_applications
+       SET status = 'Acknowledged',
+           acknowledgement_no = ?,
+           verification_token = ?,
+           issued_by = ?,
+           issued_at = ?,
+           fee_paid = ?,
+           updated_at = ?
+       WHERE id = ?`,
+    ).run(ackNo, token, params.actor.username, nowIso, feePaid, nowIso, params.applicationId);
+  });
+
+  const saved = db
+    .prepare('SELECT * FROM revaluation_acknowledgements WHERE id = ?')
+    .get(ackId) as unknown as Record<string, unknown>;
+  const ack = serializeRevaluationAckRow(saved);
+
+  writeAuditLog({
+    actorId: params.actor.id,
+    actorUsername: params.actor.username,
+    actorRole: params.actor.role,
+    action: 'REVALUATION_ACKNOWLEDGEMENT_ISSUED',
+    target: `${params.notificationId}:${String(appRow.roll_no)}`,
+    details: `Issued revaluation acknowledgement ${ackNo} (Rs ${feePaid})`,
+    after: ack,
+    reason: safeTruncate(params.reason, 250) || undefined,
+    ipAddress: params.ipAddress ?? null,
+  });
+
+  return ack;
+}
+
+export function voidRevaluationAcknowledgement(params: {
+  notificationId: string;
+  ackId: string;
+  reason: string;
+  reissue?: boolean;
+  actor: { id: string | null; username: string; role: string };
+  ipAddress?: string | null;
+}): {
+  voided: RevaluationAcknowledgementRecord;
+  reissued: RevaluationAcknowledgementRecord | null;
+} {
+  const cleanReason = safeTruncate(params.reason, 250);
+  if (!cleanReason) {
+    throw new Error('BAD_REQUEST: A mandatory reason is required to void a revaluation acknowledgement.');
+  }
+
+  const row = db
+    .prepare('SELECT * FROM revaluation_acknowledgements WHERE id = ? AND notification_id = ?')
+    .get(params.ackId, params.notificationId) as unknown as Record<string, unknown> | undefined;
+  if (!row) {
+    throw new Error('NOT_FOUND: Revaluation acknowledgement not found.');
+  }
+  const before = serializeRevaluationAckRow(row);
+  if (before.status === 'Voided') {
+    throw new Error('BAD_REQUEST: This revaluation acknowledgement is already voided.');
+  }
+
+  const nowIso = new Date().toISOString();
+  runInTransaction(() => {
+    db.prepare(
+      `UPDATE revaluation_acknowledgements
+       SET status = 'Voided', voided_by = ?, voided_at = ?, void_reason = ?
+       WHERE id = ?`,
+    ).run(params.actor.username, nowIso, cleanReason, params.ackId);
+
+    recalculateRevaluationApplicationFromAllocations(before.applicationId, nowIso);
+  });
+
+  const voidedRow = db
+    .prepare('SELECT * FROM revaluation_acknowledgements WHERE id = ?')
+    .get(params.ackId) as unknown as Record<string, unknown>;
+  const voided = serializeRevaluationAckRow(voidedRow);
+
+  let reissued: RevaluationAcknowledgementRecord | null = null;
+  if (params.reissue) {
+    try {
+      reissued = issueRevaluationAcknowledgement({
+        notificationId: params.notificationId,
+        applicationId: before.applicationId,
+        replacesAckId: before.id,
+        reason: `Reissued after voiding ${before.acknowledgementNo}: ${cleanReason}`,
+        actor: params.actor,
+        ipAddress: params.ipAddress ?? null,
+      });
+    } catch {
+      reissued = null;
+    }
+  }
+
+  writeAuditLog({
+    actorId: params.actor.id,
+    actorUsername: params.actor.username,
+    actorRole: params.actor.role,
+    action: 'REVALUATION_ACKNOWLEDGEMENT_VOIDED',
+    target: `${params.notificationId}:${before.acknowledgementNo}`,
+    details: `Voided revaluation acknowledgement ${before.acknowledgementNo}`,
+    before,
+    after: voided,
+    reason: cleanReason,
+    ipAddress: params.ipAddress ?? null,
+  });
+
+  return { voided, reissued };
+}
+
+export function hideRevaluationAcknowledgement(params: {
+  notificationId: string;
+  ackId: string;
+  reason?: string;
+  actor: { id: string | null; username: string; role: string };
+  ipAddress?: string | null;
+}): RevaluationAcknowledgementRecord {
+  const row = db
+    .prepare('SELECT * FROM revaluation_acknowledgements WHERE id = ? AND notification_id = ?')
+    .get(params.ackId, params.notificationId) as unknown as Record<string, unknown> | undefined;
+  if (!row) {
+    throw new Error('NOT_FOUND: Revaluation acknowledgement not found.');
+  }
+  const ack = serializeRevaluationAckRow(row);
+  if (ack.status !== 'Voided') {
+    throw new Error('BAD_REQUEST: Only voided revaluation acknowledgements can be hidden.');
+  }
+
+  const nowIso = new Date().toISOString();
+  const cleanReason = safeTruncate(params.reason, 250) || 'Hidden from list';
+  db.prepare(
+    `UPDATE revaluation_acknowledgements
+     SET hidden_at = ?, hidden_by = ?, hide_reason = ?
+     WHERE id = ?`,
+  ).run(nowIso, params.actor.username, cleanReason, params.ackId);
+
+  const updated = db
+    .prepare('SELECT * FROM revaluation_acknowledgements WHERE id = ?')
+    .get(params.ackId) as unknown as Record<string, unknown>;
+  return serializeRevaluationAckRow(updated);
+}
+
+export function getRevaluationDashboard(
+  notificationId: string,
+  opts?: { includeHidden?: boolean },
+): RevaluationDashboardResponse | null {
+  const notif = getExamNotificationById(notificationId);
+  if (!notif) return null;
+
+  const rel = evaluateNotificationResultsRelease(notif);
+  const releasedLLBSet = new Set(rel.releasedSemestersByProgramme.LLB);
+  const releasedBALLBSet = new Set(rel.releasedSemestersByProgramme.BALLB);
+
+  const appRows = db
+    .prepare(
+      `SELECT * FROM revaluation_applications
+       WHERE notification_id = ? AND status != 'Withdrawn'
+       ORDER BY updated_at DESC, roll_no ASC`,
+    )
+    .all(notificationId) as unknown as Array<Record<string, unknown>>;
+
+  const stuRows = db
+    .prepare('SELECT id, reg_no, course, batch, data_json FROM students WHERE deleted = 0')
+    .all() as unknown as Array<{
+    id: string;
+    reg_no: string;
+    course: string;
+    batch: string;
+    data_json: string;
+  }>;
+  const studentMetaMap = new Map<string, { fullName: string; regNo: string; course: string; batch: string }>();
+  for (const s of stuRows) {
+    let fullName = '';
+    try {
+      fullName = String((JSON.parse(s.data_json) as { fullName?: string }).fullName || '');
+    } catch {
+      fullName = '';
+    }
+    studentMetaMap.set(String(s.id), {
+      fullName,
+      regNo: String(s.reg_no || ''),
+      course: String(s.course || ''),
+      batch: String(s.batch || ''),
+    });
+  }
+
+  const activeAllocs = db
+    .prepare(
+      `SELECT rpa.*, ef.receipt_id, ef.receipt_no, ef.receipt_date, ef.fee_head, ef.amount,
+              ef.payment_mode, ef.payment_ref
+       FROM revaluation_payment_allocations rpa
+       INNER JOIN exam_fees ef ON ef.id = rpa.exam_fee_id
+       WHERE rpa.notification_id = ?
+         AND rpa.status = 'active'
+         AND ef.deleted_at IS NULL
+       ORDER BY ef.receipt_date ASC, rpa.created_at ASC`,
+    )
+    .all(notificationId) as unknown as Array<Record<string, unknown>>;
+
+  const allocsByApp = new Map<string, RevaluationAllocatedReceiptItem[]>();
+  for (const a of activeAllocs) {
+    const appId = String(a.application_id);
+    const list = allocsByApp.get(appId) || [];
+    list.push({
+      allocationId: String(a.id),
+      examFeeId: String(a.exam_fee_id),
+      receiptId: String(a.receipt_id || ''),
+      receiptNo: String(a.receipt_no || ''),
+      receiptDate: String(a.receipt_date || ''),
+      feeHead: String(a.fee_head || 'Revaluation Fee') as ExamFeeHead,
+      amount: Number(a.amount) || 0,
+      allocatedAmount: Number(a.allocated_amount) || 0,
+      paymentMode: String(a.payment_mode || ''),
+      paymentRef: String(a.payment_ref || ''),
+      matchMode: String(a.match_mode) === 'manual' ? 'manual' : 'auto',
+    });
+    allocsByApp.set(appId, list);
+  }
+
+  const includeHidden = Boolean(opts?.includeHidden);
+  const ackRows = db
+    .prepare(
+      includeHidden
+        ? `SELECT * FROM revaluation_acknowledgements WHERE notification_id = ? ORDER BY issued_at DESC`
+        : `SELECT * FROM revaluation_acknowledgements WHERE notification_id = ? AND hidden_at IS NULL ORDER BY issued_at DESC`,
+    )
+    .all(notificationId) as unknown as Array<Record<string, unknown>>;
+  const acknowledgements = ackRows.map(serializeRevaluationAckRow);
+  const issuedAckByAppId = new Map<string, RevaluationAcknowledgementRecord>();
+  for (const ack of acknowledgements) {
+    if (ack.status === 'Issued' && !issuedAckByAppId.has(ack.applicationId)) {
+      issuedAckByAppId.set(ack.applicationId, ack);
+    }
+  }
+
+  const rawPaperResults = db
+    .prepare('SELECT student_id, semester, paper_code, status, data_json FROM results')
+    .all() as unknown as Array<{
+    student_id: string;
+    semester: number;
+    paper_code: string;
+    status: string;
+    data_json: string;
+  }>;
+  const allPaperResults = rawPaperResults.map((pr) => {
+    const parsed = safeJsonParse<{
+      subject?: string;
+      grade?: string;
+      totalMarks?: number;
+      status?: string;
+      clearedThrough?: string;
+    }>(pr.data_json, {});
+    return {
+      student_id: String(pr.student_id || ''),
+      semester: Number(pr.semester) || 0,
+      paper_code: String(pr.paper_code || ''),
+      subject: String(parsed.subject || ''),
+      grade: String(parsed.grade || ''),
+      total_marks: Number(parsed.totalMarks || 0),
+      status: String(parsed.status || pr.status || ''),
+      cleared_through: String(parsed.clearedThrough || ''),
+    };
+  });
+  const resultsByStuSem = new Map<string, typeof allPaperResults>();
+  for (const pr of allPaperResults) {
+    const k = `${pr.student_id}|${pr.semester}`;
+    const list = resultsByStuSem.get(k) || [];
+    list.push(pr);
+    resultsByStuSem.set(k, list);
+  }
+
+  const applications: RevaluationApplicationRecord[] = appRows.map((r) => {
+    const appId = String(r.id);
+    const stuId = String(r.student_id);
+    const meta = studentMetaMap.get(stuId);
+    const semesters = safeJsonParse<number[]>(r.semesters_json, []);
+    const rawSelectedPapers = safeJsonParse<RevaluationSelectedPaper[]>(r.selected_papers_json, []);
+    const selectedPapers: RevaluationSelectedPaper[] = rawSelectedPapers.map((sp) => {
+      const semResults = resultsByStuSem.get(`${stuId}|${Number(sp.semester) || 0}`) || [];
+      const cur = semResults.find(
+        (sr) => sr.paper_code.toUpperCase() === String(sp.paperCode || '').toUpperCase(),
+      );
+      if (!cur) return sp;
+
+      const beforeStatus = String(sp.status || '');
+      const currentStatus = cur.status;
+      const beforeGrade = String(sp.grade || '').toUpperCase();
+      const currentGrade = String(cur.grade || '').toUpperCase();
+      const beforeMarks = Number(sp.totalMarks || 0);
+      const currentMarks = Number(cur.total_marks || 0);
+      const clearedViaRv = cur.cleared_through === 'Revaluation' && currentStatus === 'Pass';
+
+      let outcomeStatus: RevaluationSelectedPaper['outcomeStatus'] = 'No Change';
+      if (clearedViaRv) {
+        outcomeStatus = 'Cleared via RV';
+      } else if (beforeStatus && beforeStatus !== 'Pass' && currentStatus === 'Pass') {
+        outcomeStatus = 'Cleared';
+      } else if (
+        (beforeGrade && currentGrade && beforeGrade !== currentGrade) ||
+        (beforeMarks > 0 && currentMarks > 0 && beforeMarks !== currentMarks)
+      ) {
+        outcomeStatus = 'Grade Changed';
+      }
+
+      return {
+        ...sp,
+        currentGrade: cur.grade || undefined,
+        currentTotalMarks: cur.total_marks || undefined,
+        currentStatus: currentStatus || undefined,
+        clearedThrough: cur.cleared_through || undefined,
+        outcomeStatus,
+      };
+    });
+
+    const hasCleared = selectedPapers.some(
+      (p) => p.outcomeStatus === 'Cleared via RV' || p.outcomeStatus === 'Cleared',
+    );
+    const hasChanged = selectedPapers.some((p) => p.outcomeStatus === 'Grade Changed');
+    const rvOutcomeSummary: RevaluationApplicationRecord['rvOutcomeSummary'] = hasCleared
+      ? 'Cleared'
+      : hasChanged
+        ? 'Changed'
+        : 'No Change';
+
+    const allocs = allocsByApp.get(appId) || [];
+    const ack = issuedAckByAppId.get(appId) || null;
+    const feeDue = Number(r.fee_due) || 0;
+    const feePaid = allocs.reduce((sum, a) => sum + Number(a.allocatedAmount || 0), 0);
+    const status: RevaluationApplicationStatus = ack
+      ? 'Acknowledged'
+      : feeDue > 0 && feePaid >= feeDue - 0.009
+        ? 'Paid'
+        : 'Applied';
+
+    return {
+      id: appId,
+      notificationId: String(r.notification_id),
+      studentId: stuId,
+      rollNo: meta?.regNo || String(r.roll_no || ''),
+      fullName: meta?.fullName || String(r.roll_no || ''),
+      course: meta?.course || String(r.course || ''),
+      batch: meta?.batch || String(r.batch || ''),
+      semesters,
+      selectedPapers,
+      subjectCount: Number(r.subject_count) || selectedPapers.length,
+      feePerSubject: Number(r.fee_per_subject) || REVALUATION_FEE_PER_SUBJECT,
+      feeDue,
+      feePaid,
+      status,
+      rvOutcomeSummary,
+      transactionIds: Array.from(new Set(allocs.map((a) => a.paymentRef).filter(Boolean))),
+      receiptNos: Array.from(new Set(allocs.map((a) => a.receiptNo).filter(Boolean))),
+      allocations: allocs,
+      acknowledgementNo: ack?.acknowledgementNo || String(r.acknowledgement_no || ''),
+      verificationToken: ack?.verificationToken || String(r.verification_token || ''),
+      issuedBy: ack?.issuedBy || String(r.issued_by || ''),
+      issuedAt: ack?.issuedAt || String(r.issued_at || ''),
+      notes: String(r.notes || ''),
+      createdBy: String(r.created_by || ''),
+      createdAt: String(r.created_at || ''),
+      updatedAt: String(r.updated_at || ''),
+    };
+  });
+
+  // Load synced Revaluation Fee receipts
+  const usedAllRevalRows = db
+    .prepare(
+      `SELECT rpa.exam_fee_id, COALESCE(SUM(rpa.allocated_amount), 0) AS used
+       FROM revaluation_payment_allocations rpa
+       INNER JOIN exam_notifications en ON en.id = rpa.notification_id
+       INNER JOIN exam_fees ef ON ef.id = rpa.exam_fee_id
+       WHERE rpa.status = 'active' AND en.deleted_at IS NULL AND ef.deleted_at IS NULL
+       GROUP BY rpa.exam_fee_id`,
+    )
+    .all() as unknown as Array<{ exam_fee_id: string; used: number }>;
+  const usedRevalMap = new Map<string, number>();
+  for (const u of usedAllRevalRows) {
+    usedRevalMap.set(String(u.exam_fee_id), Number(u.used) || 0);
+  }
+
+  const revalFeeRows = db
+    .prepare(
+      `SELECT id, receipt_id, receipt_no, receipt_date, academic_year, fee_head, fee_type,
+              amount, payment_mode, payment_ref, counter, roll_no, student_name,
+              matched_student_id, matched, classification, synced_at
+       FROM exam_fees
+       WHERE deleted_at IS NULL AND fee_type = 'Revaluation'
+       ORDER BY receipt_date DESC, updated_at DESC`,
+    )
+    .all() as unknown as Array<Record<string, unknown>>;
+
+  const receipts = revalFeeRows.map((rf) => {
+    const id = String(rf.id);
+    const amount = Number(rf.amount) || 0;
+    const allocatedAmount = Number((usedRevalMap.get(id) || 0).toFixed(2));
+    return {
+      id,
+      receiptId: String(rf.receipt_id || ''),
+      receiptNo: String(rf.receipt_no || ''),
+      receiptDate: String(rf.receipt_date || ''),
+      academicYear: String(rf.academic_year || ''),
+      feeHead: String(rf.fee_head || 'Revaluation Fee') as ExamFeeHead,
+      feeType: 'Revaluation' as ExamFeeType,
+      amount,
+      allocatedAmount,
+      unallocatedAmount: Math.max(0, Number((amount - allocatedAmount).toFixed(2))),
+      paymentMode: String(rf.payment_mode || ''),
+      paymentRef: String(rf.payment_ref || ''),
+      counter: String(rf.counter || ''),
+      rollNo: String(rf.roll_no || ''),
+      studentName: String(rf.student_name || ''),
+      matchedStudentId: String(rf.matched_student_id || ''),
+      matched: Number(rf.matched) === 1,
+      classification: String(rf.classification || 'Unallocated'),
+      syncedAt: String(rf.synced_at || ''),
+    };
+  });
+
+  // Build candidate search options with released-semester subjects for this exam
+  const regCandidateRows = db
+    .prepare(
+      `SELECT DISTINCT er.student_id, st.reg_no, st.course, st.batch, st.data_json
+       FROM exam_registrations er
+       INNER JOIN students st ON st.id = er.student_id
+       WHERE er.notification_id = ? AND er.status != 'Withdrawn' AND st.deleted = 0
+       ORDER BY st.reg_no ASC`,
+    )
+    .all(notificationId) as unknown as Array<{
+    student_id: string;
+    reg_no: string;
+    course: string;
+    batch: string;
+    data_json: string;
+  }>;
+
+  const catalogByCourseSem = new Map<string, PaperCatalogRecord[]>();
+  for (const cp of getAllPaperCatalog()) {
+    const key = `${cp.courseKey}|${cp.semester}`;
+    const list = catalogByCourseSem.get(key) || [];
+    list.push(cp);
+    catalogByCourseSem.set(key, list);
+  }
+  for (const list of catalogByCourseSem.values()) {
+    list.sort((a, b) => a.paperOrder - b.paperOrder || a.paperCode.localeCompare(b.paperCode));
+  }
+
+  // resultsByStuSem already built above
+
+  const regSemsByStu = new Map<string, Set<number>>();
+  const regSemRows = db
+    .prepare(
+      `SELECT student_id, semester FROM exam_registrations
+       WHERE notification_id = ? AND status != 'Withdrawn'`,
+    )
+    .all(notificationId) as unknown as Array<{ student_id: string; semester: number }>;
+  for (const rs of regSemRows) {
+    const set = regSemsByStu.get(String(rs.student_id)) || new Set<number>();
+    set.add(Number(rs.semester) || 0);
+    regSemsByStu.set(String(rs.student_id), set);
+  }
+
+  const candidateSeedList =
+    regCandidateRows.length > 0
+      ? regCandidateRows
+      : stuRows.map((s) => ({
+          student_id: s.id,
+          reg_no: s.reg_no,
+          course: s.course,
+          batch: s.batch,
+          data_json: s.data_json,
+        }));
+
+  const candidates: RevaluationCandidateSearchEntry[] = [];
+  for (const cs of candidateSeedList) {
+    const cKey = courseKeyOf(cs.course, cs.reg_no);
+    const releasedForCourse = cKey === 'BALLB' ? releasedBALLBSet : cKey === 'LLB' ? releasedLLBSet : new Set<number>();
+    if (releasedForCourse.size === 0) continue;
+
+    let fullName = '';
+    try {
+      fullName = String((JSON.parse(cs.data_json) as { fullName?: string }).fullName || '');
+    } catch {
+      fullName = '';
+    }
+
+    const stuRegSems = regSemsByStu.get(cs.student_id);
+    const availableSemesters = Array.from(releasedForCourse)
+      .filter((sem) => !stuRegSems || stuRegSems.size === 0 || stuRegSems.has(sem))
+      .sort((a, b) => a - b);
+
+    const subjectsBySemester: Record<number, RevaluationDashboardResponse['candidates'][number]['subjectsBySemester'][number]> = {};
+    for (const sem of availableSemesters) {
+      const stuRes = resultsByStuSem.get(`${cs.student_id}|${sem}`) || [];
+      const catPapers = catalogByCourseSem.get(`${cKey}|${sem}`) || [];
+      const resMap = new Map<string, (typeof stuRes)[number]>();
+      for (const sr of stuRes) {
+        resMap.set(String(sr.paper_code || '').toUpperCase(), sr);
+      }
+
+      const paperMap = new Map<string, RevaluationDashboardResponse['candidates'][number]['subjectsBySemester'][number][number]>();
+      for (const cp of catPapers) {
+        const sr = resMap.get(cp.paperCode.toUpperCase());
+        paperMap.set(cp.paperCode.toUpperCase(), {
+          semester: sem,
+          paperCode: cp.paperCode,
+          paperName: cp.paperName,
+          paperType: cp.paperType,
+          grade: sr?.grade,
+          totalMarks: sr ? Number(sr.total_marks) : undefined,
+          status: sr?.status,
+        });
+      }
+      for (const sr of stuRes) {
+        const code = String(sr.paper_code || '').toUpperCase();
+        if (!code || paperMap.has(code)) continue;
+        paperMap.set(code, {
+          semester: sem,
+          paperCode: code,
+          paperName: sr.subject || code,
+          grade: sr.grade,
+          totalMarks: Number(sr.total_marks),
+          status: sr.status,
+        });
+      }
+
+      const orderMap = new Map(catPapers.map((c) => [c.paperCode.toUpperCase(), c.paperOrder]));
+      subjectsBySemester[sem] = Array.from(paperMap.values()).sort((a, b) => {
+        const oa = orderMap.get(a.paperCode.toUpperCase()) ?? 50;
+        const ob = orderMap.get(b.paperCode.toUpperCase()) ?? 50;
+        if (oa !== ob) return oa - ob;
+        return a.paperCode.localeCompare(b.paperCode);
+      });
+    }
+
+    if (availableSemesters.length > 0) {
+      candidates.push({
+        studentId: cs.student_id,
+        regNo: cs.reg_no,
+        fullName: fullName || cs.reg_no,
+        course: cs.course,
+        batch: cs.batch,
+        availableSemesters,
+        subjectsBySemester,
+      });
+    }
+  }
+
+  const totalDue = Number(applications.reduce((s, a) => s + a.feeDue, 0).toFixed(2));
+  const totalPaid = Number(applications.reduce((s, a) => s + a.feePaid, 0).toFixed(2));
+
+  return {
+    notification: notif,
+    resultsReleased: rel.resultsReleased,
+    acceptingApplications: rel.acceptingApplications,
+    releaseReason: rel.releaseReason,
+    releasedSemestersByProgramme: rel.releasedSemestersByProgramme,
+    openSemestersByProgramme: rel.openSemestersByProgramme,
+    semesterWindows: rel.semesterWindows,
+    applications,
+    receipts,
+    acknowledgements,
+    candidates,
+    summary: {
+      totalApplications: applications.length,
+      appliedCount: applications.filter((a) => a.status === 'Applied').length,
+      paidCount: applications.filter((a) => a.status === 'Paid').length,
+      acknowledgedCount: applications.filter((a) => a.status === 'Acknowledged').length,
+      totalSubjects: applications.reduce((s, a) => s + a.subjectCount, 0),
+      totalDue,
+      totalPaid,
+    },
+  };
+}
+

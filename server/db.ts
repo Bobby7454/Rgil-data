@@ -363,8 +363,8 @@ db.exec(`
     receipt_no TEXT NOT NULL DEFAULT '',
     receipt_date TEXT NOT NULL DEFAULT '',
     academic_year TEXT NOT NULL DEFAULT '',
-    fee_head TEXT NOT NULL CHECK(fee_head IN ('Exam Fee', 'UG Exam Fee', 'UG Supply Fee')),
-    fee_type TEXT NOT NULL CHECK(fee_type IN ('Regular', 'Supplementary')),
+    fee_head TEXT NOT NULL CHECK(fee_head IN ('Exam Fee', 'UG Exam Fee', 'UG Supply Fee', 'Revaluation Fee')),
+    fee_type TEXT NOT NULL CHECK(fee_type IN ('Regular', 'Supplementary', 'Revaluation')),
     amount REAL NOT NULL DEFAULT 0,
     payment_mode TEXT NOT NULL DEFAULT '',
     payment_ref TEXT NOT NULL DEFAULT '',
@@ -1266,6 +1266,261 @@ db.exec(`
     db.exec("ALTER TABLE exam_acknowledgements ADD COLUMN replaces_ack_no TEXT NOT NULL DEFAULT ''");
   }
   db.exec('CREATE INDEX IF NOT EXISTS idx_exam_ack_hidden ON exam_acknowledgements(notification_id, status, hidden_at)');
+
+  // Stage 3: Expand exam_fees CHECK constraints to support Revaluation Fee & add isolated Revaluation tables
+  const examFeesSchemaRow = db
+    .prepare("SELECT sql FROM sqlite_master WHERE type='table' AND name='exam_fees'")
+    .get() as unknown as { sql?: string } | undefined;
+  if (
+    examFeesSchemaRow?.sql &&
+    (!examFeesSchemaRow.sql.includes("'Revaluation Fee'") ||
+      !examFeesSchemaRow.sql.includes("'Revaluation'"))
+  ) {
+    if (DB_EXISTED_BEFORE_OPEN && DB_FILE !== ':memory:') {
+      try {
+        const backupDir = path.join(path.dirname(DB_FILE), 'backups');
+        fs.mkdirSync(backupDir, { recursive: true });
+        const stamp = new Date().toISOString().replace(/[:.]/g, '-');
+        const backupPath = path
+          .join(backupDir, `rgil-pre-revaluation-${stamp}.sqlite`)
+          .replace(/'/g, "''");
+        db.exec(`VACUUM INTO '${backupPath}'`);
+      } catch (err) {
+        console.warn('Pre-Revaluation DB backup skipped:', err instanceof Error ? err.message : err);
+      }
+    }
+    db.exec('PRAGMA foreign_keys = OFF;');
+    db.exec('BEGIN IMMEDIATE');
+    try {
+      db.exec(`
+        CREATE TABLE exam_fees_reval_mig (
+          id TEXT PRIMARY KEY,
+          receipt_id TEXT NOT NULL,
+          receipt_no TEXT NOT NULL DEFAULT '',
+          receipt_date TEXT NOT NULL DEFAULT '',
+          academic_year TEXT NOT NULL DEFAULT '',
+          fee_head TEXT NOT NULL CHECK(fee_head IN ('Exam Fee', 'UG Exam Fee', 'UG Supply Fee', 'Revaluation Fee')),
+          fee_type TEXT NOT NULL CHECK(fee_type IN ('Regular', 'Supplementary', 'Revaluation')),
+          amount REAL NOT NULL DEFAULT 0,
+          payment_mode TEXT NOT NULL DEFAULT '',
+          payment_ref TEXT NOT NULL DEFAULT '',
+          counter TEXT NOT NULL DEFAULT '',
+          roll_no TEXT NOT NULL DEFAULT '',
+          student_name TEXT NOT NULL DEFAULT '',
+          father_name TEXT NOT NULL DEFAULT '',
+          course TEXT NOT NULL DEFAULT '',
+          batch TEXT NOT NULL DEFAULT '',
+          fee_student_id TEXT NOT NULL DEFAULT '',
+          matched_student_id TEXT NOT NULL DEFAULT '',
+          matched INTEGER NOT NULL DEFAULT 0,
+          source TEXT NOT NULL DEFAULT 'fee-counter',
+          capture TEXT NOT NULL DEFAULT 'live',
+          received_at TEXT NOT NULL DEFAULT '',
+          timing_classification TEXT NOT NULL DEFAULT 'Historical',
+          classification TEXT NOT NULL DEFAULT 'Unallocated',
+          classification_reason TEXT NOT NULL DEFAULT '',
+          historical_override INTEGER NOT NULL DEFAULT 0,
+          cleanup_batch_id TEXT NOT NULL DEFAULT '',
+          deleted_at TEXT DEFAULT NULL,
+          deleted_by TEXT NOT NULL DEFAULT '',
+          delete_reason TEXT NOT NULL DEFAULT '',
+          restored_at TEXT NOT NULL DEFAULT '',
+          restored_by TEXT NOT NULL DEFAULT '',
+          synced_at TEXT NOT NULL,
+          created_at TEXT NOT NULL,
+          updated_at TEXT NOT NULL,
+          UNIQUE(receipt_id, fee_head)
+        );
+        INSERT INTO exam_fees_reval_mig (
+          id, receipt_id, receipt_no, receipt_date, academic_year,
+          fee_head, fee_type, amount, payment_mode, payment_ref,
+          counter, roll_no, student_name, father_name, course,
+          batch, fee_student_id, matched_student_id, matched, source,
+          capture, received_at, timing_classification, classification,
+          classification_reason, historical_override, cleanup_batch_id,
+          deleted_at, deleted_by, delete_reason, restored_at, restored_by,
+          synced_at, created_at, updated_at
+        )
+        SELECT
+          id, receipt_id, receipt_no, receipt_date, academic_year,
+          fee_head, fee_type, amount, payment_mode, payment_ref,
+          counter, roll_no, student_name, father_name, course,
+          batch, fee_student_id, matched_student_id, matched, source,
+          capture, received_at, timing_classification, classification,
+          classification_reason, historical_override, cleanup_batch_id,
+          deleted_at, deleted_by, delete_reason, restored_at, restored_by,
+          synced_at, created_at, updated_at
+        FROM exam_fees;
+        DROP TABLE exam_fees;
+        ALTER TABLE exam_fees_reval_mig RENAME TO exam_fees;
+        CREATE INDEX IF NOT EXISTS idx_exam_fees_roll_no ON exam_fees(roll_no);
+        CREATE INDEX IF NOT EXISTS idx_exam_fees_ay_type ON exam_fees(academic_year, fee_type);
+        CREATE INDEX IF NOT EXISTS idx_exam_fees_date ON exam_fees(receipt_date DESC);
+        CREATE INDEX IF NOT EXISTS idx_exam_fees_matched ON exam_fees(matched);
+        CREATE INDEX IF NOT EXISTS idx_exam_fees_deleted ON exam_fees(deleted_at);
+      `);
+      db.exec('COMMIT');
+    } catch (err) {
+      try {
+        db.exec('ROLLBACK');
+      } catch {
+        // ignore
+      }
+      throw err;
+    } finally {
+      db.exec('PRAGMA foreign_keys = ON;');
+    }
+  }
+
+  db.exec(`
+    CREATE TABLE IF NOT EXISTS revaluation_applications (
+      id TEXT PRIMARY KEY,
+      notification_id TEXT NOT NULL,
+      student_id TEXT NOT NULL,
+      roll_no TEXT NOT NULL,
+      course TEXT NOT NULL DEFAULT '',
+      batch TEXT NOT NULL DEFAULT '',
+      semesters_json TEXT NOT NULL DEFAULT '[]',
+      selected_papers_json TEXT NOT NULL DEFAULT '[]',
+      subject_count INTEGER NOT NULL DEFAULT 0,
+      fee_per_subject REAL NOT NULL DEFAULT 1000,
+      fee_due REAL NOT NULL DEFAULT 0,
+      fee_paid REAL NOT NULL DEFAULT 0,
+      status TEXT NOT NULL DEFAULT 'Applied' CHECK(status IN ('Applied', 'Paid', 'Acknowledged', 'Withdrawn')),
+      acknowledgement_no TEXT NOT NULL DEFAULT '',
+      verification_token TEXT NOT NULL DEFAULT '',
+      issued_by TEXT NOT NULL DEFAULT '',
+      issued_at TEXT NOT NULL DEFAULT '',
+      notes TEXT NOT NULL DEFAULT '',
+      created_by TEXT NOT NULL DEFAULT '',
+      created_at TEXT NOT NULL,
+      updated_at TEXT NOT NULL,
+      UNIQUE(notification_id, student_id),
+      FOREIGN KEY (notification_id) REFERENCES exam_notifications(id) ON DELETE CASCADE
+    );
+
+    CREATE INDEX IF NOT EXISTS idx_reval_app_notif_stu
+      ON revaluation_applications(notification_id, student_id, status);
+    CREATE INDEX IF NOT EXISTS idx_reval_app_roll
+      ON revaluation_applications(roll_no);
+
+    CREATE TABLE IF NOT EXISTS revaluation_payment_allocations (
+      id TEXT PRIMARY KEY,
+      exam_fee_id TEXT NOT NULL,
+      application_id TEXT NOT NULL,
+      notification_id TEXT NOT NULL,
+      student_id TEXT NOT NULL,
+      allocated_amount REAL NOT NULL DEFAULT 0,
+      match_mode TEXT NOT NULL DEFAULT 'auto' CHECK(match_mode IN ('auto', 'manual')),
+      allocated_by TEXT NOT NULL DEFAULT 'system',
+      notes TEXT NOT NULL DEFAULT '',
+      status TEXT NOT NULL DEFAULT 'active' CHECK(status IN ('active', 'unlinked')),
+      unlink_reason TEXT NOT NULL DEFAULT '',
+      unlinked_by TEXT NOT NULL DEFAULT '',
+      unlinked_at TEXT NOT NULL DEFAULT '',
+      created_at TEXT NOT NULL,
+      updated_at TEXT NOT NULL,
+      FOREIGN KEY (exam_fee_id) REFERENCES exam_fees(id) ON DELETE CASCADE,
+      FOREIGN KEY (application_id) REFERENCES revaluation_applications(id) ON DELETE CASCADE,
+      FOREIGN KEY (notification_id) REFERENCES exam_notifications(id) ON DELETE CASCADE
+    );
+
+    CREATE INDEX IF NOT EXISTS idx_reval_alloc_fee
+      ON revaluation_payment_allocations(exam_fee_id, status);
+    CREATE INDEX IF NOT EXISTS idx_reval_alloc_app
+      ON revaluation_payment_allocations(application_id, status);
+    CREATE INDEX IF NOT EXISTS idx_reval_alloc_notif_stu
+      ON revaluation_payment_allocations(notification_id, student_id, status);
+    CREATE UNIQUE INDEX IF NOT EXISTS idx_reval_alloc_active_uniq
+      ON revaluation_payment_allocations(exam_fee_id, application_id)
+      WHERE status = 'active';
+
+    CREATE TABLE IF NOT EXISTS revaluation_acknowledgements (
+      id TEXT PRIMARY KEY,
+      acknowledgement_no TEXT NOT NULL UNIQUE,
+      verification_token TEXT NOT NULL UNIQUE,
+      notification_id TEXT NOT NULL,
+      application_id TEXT NOT NULL,
+      student_id TEXT NOT NULL,
+      roll_no TEXT NOT NULL,
+      semesters_json TEXT NOT NULL DEFAULT '[]',
+      selected_papers_json TEXT NOT NULL DEFAULT '[]',
+      fee_per_subject REAL NOT NULL DEFAULT 1000,
+      total_fee_due REAL NOT NULL DEFAULT 0,
+      total_fee_paid REAL NOT NULL DEFAULT 0,
+      receipt_nos_json TEXT NOT NULL DEFAULT '[]',
+      transaction_ids_json TEXT NOT NULL DEFAULT '[]',
+      issued_by TEXT NOT NULL DEFAULT '',
+      issued_at TEXT NOT NULL,
+      status TEXT NOT NULL DEFAULT 'Issued' CHECK(status IN ('Issued', 'Voided')),
+      voided_by TEXT NOT NULL DEFAULT '',
+      voided_at TEXT NOT NULL DEFAULT '',
+      void_reason TEXT NOT NULL DEFAULT '',
+      hidden_at TEXT DEFAULT NULL,
+      hidden_by TEXT NOT NULL DEFAULT '',
+      hide_reason TEXT NOT NULL DEFAULT '',
+      replaces_ack_id TEXT NOT NULL DEFAULT '',
+      replaces_ack_no TEXT NOT NULL DEFAULT '',
+      FOREIGN KEY (notification_id) REFERENCES exam_notifications(id) ON DELETE CASCADE,
+      FOREIGN KEY (application_id) REFERENCES revaluation_applications(id) ON DELETE CASCADE
+    );
+
+    CREATE INDEX IF NOT EXISTS idx_reval_ack_notif_stu
+      ON revaluation_acknowledgements(notification_id, student_id, status);
+    CREATE INDEX IF NOT EXISTS idx_reval_ack_hidden
+      ON revaluation_acknowledgements(notification_id, status, hidden_at);
+
+    CREATE TABLE IF NOT EXISTS automation_runs (
+      id TEXT PRIMARY KEY,
+      job_key TEXT NOT NULL,
+      title TEXT NOT NULL,
+      trigger_source TEXT NOT NULL DEFAULT 'manual',
+      actor_username TEXT NOT NULL DEFAULT 'system',
+      status TEXT NOT NULL DEFAULT 'applied' CHECK(status IN ('applied', 'reverted', 'partial_reverted')),
+      summary TEXT NOT NULL DEFAULT '',
+      affected_count INTEGER NOT NULL DEFAULT 0,
+      reverted_at TEXT DEFAULT NULL,
+      reverted_by TEXT NOT NULL DEFAULT '',
+      revert_reason TEXT NOT NULL DEFAULT '',
+      created_at TEXT NOT NULL
+    );
+
+    CREATE INDEX IF NOT EXISTS idx_automation_runs_created
+      ON automation_runs(created_at DESC);
+    CREATE INDEX IF NOT EXISTS idx_automation_runs_status
+      ON automation_runs(status, created_at DESC);
+
+    CREATE TABLE IF NOT EXISTS automation_run_items (
+      id TEXT PRIMARY KEY,
+      run_id TEXT NOT NULL,
+      entity_type TEXT NOT NULL CHECK(entity_type IN ('student', 'exam_fee')),
+      entity_id TEXT NOT NULL,
+      entity_label TEXT NOT NULL DEFAULT '',
+      action_label TEXT NOT NULL DEFAULT '',
+      before_json TEXT NOT NULL,
+      after_json TEXT NOT NULL,
+      reverted INTEGER NOT NULL DEFAULT 0,
+      created_at TEXT NOT NULL,
+      FOREIGN KEY (run_id) REFERENCES automation_runs(id) ON DELETE CASCADE
+    );
+
+    CREATE INDEX IF NOT EXISTS idx_automation_items_run
+      ON automation_run_items(run_id, reverted);
+
+    CREATE TABLE IF NOT EXISTS automation_settings (
+      key TEXT PRIMARY KEY,
+      value_json TEXT NOT NULL,
+      updated_by TEXT NOT NULL DEFAULT 'system',
+      updated_at TEXT NOT NULL
+    );
+
+    CREATE TABLE IF NOT EXISTS daily_summaries (
+      summary_date TEXT PRIMARY KEY,
+      payload_json TEXT NOT NULL,
+      generated_by TEXT NOT NULL DEFAULT 'system',
+      generated_at TEXT NOT NULL
+    );
+  `);
 }
 
 // Idempotent paper_catalog seed (preserves existing staff configuration such as counts_for_fee)

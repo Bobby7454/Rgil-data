@@ -227,6 +227,54 @@ export function formatAckCourseOnly(rawCourse: string | null | undefined): strin
   return stripped;
 }
 
+const ROMAN_SEM_MAP = ['', 'I', 'II', 'III', 'IV', 'V', 'VI', 'VII', 'VIII', 'IX', 'X'];
+
+export function toRomanSemester(sem: number): string {
+  const n = Math.trunc(Number(sem) || 0);
+  if (n >= 1 && n < ROMAN_SEM_MAP.length) return ROMAN_SEM_MAP[n];
+  return n > 0 ? String(n) : '';
+}
+
+export function formatRomanSemesterList(semesters: number[]): string {
+  const uniqueSorted = Array.from(
+    new Set(semesters.map((s) => Math.trunc(Number(s) || 0)).filter((s) => s > 0)),
+  ).sort((a, b) => a - b);
+  const romans = uniqueSorted.map(toRomanSemester).filter(Boolean);
+  if (romans.length === 0) return '';
+  if (romans.length === 1) return romans[0];
+  if (romans.length === 2) return `${romans[0]} & ${romans[1]}`;
+  return `${romans.slice(0, -1).join(', ')} & ${romans[romans.length - 1]}`;
+}
+
+export function formatAckCourseHeadingLabel(
+  rawCourse?: string | null,
+  rollNo?: string | null,
+): '3 Years of LL.B' | '5 Years of B.A. LL.B' {
+  const stripped = stripBbaFromText(rawCourse).toUpperCase();
+  if (
+    stripped.includes('B.A') ||
+    stripped.includes('BA.LL') ||
+    stripped.includes('BALLB') ||
+    stripped.includes('5-Y') ||
+    stripped.includes('5 Y')
+  ) {
+    return '5 Years of B.A. LL.B';
+  }
+  if (
+    stripped.includes('LL.B') ||
+    stripped.includes('LLB') ||
+    stripped.includes('3-Y') ||
+    stripped.includes('3 Y')
+  ) {
+    return '3 Years of LL.B';
+  }
+  const cleanRoll = String(rollNo || '').trim().replace(/\s+/g, '');
+  if (/^\d{2}90296/.test(cleanRoll) || /296/.test(cleanRoll.slice(2, 7))) {
+    return '5 Years of B.A. LL.B';
+  }
+  return '3 Years of LL.B';
+}
+
 const MONTH_INDEX_MAP: Record<string, number> = {
   jan: 0,
   january: 0,
@@ -253,6 +301,116 @@ const MONTH_INDEX_MAP: Record<string, number> = {
   dec: 11,
   december: 11,
 };
+
+const FULL_MONTH_NAMES = [
+  'January',
+  'February',
+  'March',
+  'April',
+  'May',
+  'June',
+  'July',
+  'August',
+  'September',
+  'October',
+  'November',
+  'December',
+];
+
+const MONTH_YEAR_RE =
+  /\b(jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|june?|july?|aug(?:ust)?|sep(?:t|tember)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?)\b[^0-9]*(20\d{2})\b/i;
+
+export function extractNotificationFullMonthYear(
+  notification?: {
+    sessionLabel?: string | null;
+    examSession?: string | null;
+    title?: string | null;
+    examStartDate?: string | null;
+  } | null,
+  fallbackIso?: string | null,
+): string {
+  if (notification) {
+    for (const txt of [notification.sessionLabel, notification.examSession, notification.title]) {
+      const s = String(txt || '').trim();
+      if (!s) continue;
+      const m = MONTH_YEAR_RE.exec(s);
+      if (m) {
+        const idx = MONTH_INDEX_MAP[m[1].toLowerCase()];
+        if (Number.isInteger(idx) && FULL_MONTH_NAMES[idx]) {
+          return `${FULL_MONTH_NAMES[idx]} - ${m[2]}`;
+        }
+      }
+    }
+    const startRaw = String(notification.examStartDate || '').trim();
+    if (startRaw) {
+      const isoMatch = /^(\d{4})-(\d{2})-(\d{2})/.exec(startRaw);
+      if (isoMatch) {
+        const mIdx = Number(isoMatch[2]) - 1;
+        if (mIdx >= 0 && mIdx < 12) {
+          return `${FULL_MONTH_NAMES[mIdx]} - ${isoMatch[1]}`;
+        }
+      }
+    }
+  }
+  const fb = String(fallbackIso || '').trim();
+  if (fb) {
+    const dt = new Date(fb);
+    if (!Number.isNaN(dt.getTime())) {
+      return `${FULL_MONTH_NAMES[dt.getMonth()]} - ${dt.getFullYear()}`;
+    }
+  }
+  return '';
+}
+
+export function buildExamAcknowledgementHeading(params: {
+  course?: string | null;
+  rollNo?: string | null;
+  regularSemesters: number[];
+  supplementarySemesters: number[];
+  notification?: {
+    sessionLabel?: string | null;
+    examSession?: string | null;
+    title?: string | null;
+    examStartDate?: string | null;
+  } | null;
+  issuedAt?: string | null;
+}): string {
+  const courseLabel = formatAckCourseHeadingLabel(params.course, params.rollNo);
+  const hasReg = params.regularSemesters.length > 0;
+  const hasSupp = params.supplementarySemesters.length > 0;
+  const semText = formatRomanSemesterList([
+    ...params.regularSemesters,
+    ...params.supplementarySemesters,
+  ]);
+  const typeLabel =
+    hasReg && hasSupp ? 'Regular & Backlog' : hasReg ? 'Regular' : 'Backlog';
+  const monthYear = extractNotificationFullMonthYear(params.notification, params.issuedAt);
+  const semPart = semText ? `${semText} Semester ` : 'Semester ';
+  return `AKNU UG Professional Courses — ${courseLabel} ${semPart}End Examinations (${typeLabel})${
+    monthYear ? ` ${monthYear}` : ''
+  }`;
+}
+
+export function buildRevaluationAcknowledgementHeading(params: {
+  course?: string | null;
+  rollNo?: string | null;
+  semesters: number[];
+  notification?: {
+    sessionLabel?: string | null;
+    examSession?: string | null;
+    title?: string | null;
+    examStartDate?: string | null;
+  } | null;
+  issuedAt?: string | null;
+}): string {
+  const courseLabel = formatAckCourseHeadingLabel(params.course, params.rollNo);
+  const semText = formatRomanSemesterList(params.semesters);
+  const monthYear = extractNotificationFullMonthYear(params.notification, params.issuedAt);
+  const semPart = semText ? `${semText} Semester ` : 'Semester ';
+  return `AKNU UG Professional Courses — ${courseLabel} ${semPart}Revaluation${
+    monthYear ? ` ${monthYear}` : ''
+  }`;
+}
 
 function academicYearFromYearMonth(year: number, monthIndex0: number): string {
   const startYear = monthIndex0 >= 5 ? year : year - 1;

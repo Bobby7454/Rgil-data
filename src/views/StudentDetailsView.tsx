@@ -1306,23 +1306,36 @@ export const StudentDetailsView: React.FC = () => {
                   </div>
                 )}
 
-                {discontinuationEval.semesters.length > 0 && (
-                  <div className="flex flex-wrap gap-gutter-xs pt-1">
-                    {discontinuationEval.semesters.map((s) => (
-                      <span
-                        key={s.semester}
-                        className={`px-2.5 py-1 rounded-xs font-mono text-mono-md border ${
-                          s.allAbsent
-                            ? 'bg-light-error-container text-light-on-error-container border-light-error/30'
-                            : 'bg-light-surface-container-low text-light-on-surface border-light-outline-variant'
-                        }`}
-                      >
-                        Sem {s.semester}: {s.attendedCount}/{s.totalPapers} attended
-                        {s.allAbsent ? ' · All AB' : ' · Rule 9 OK'}
-                      </span>
-                    ))}
-                  </div>
-                )}
+                {discontinuationEval.semesters.length > 0 && (() => {
+                  const maxAttendedSem = discontinuationEval.rule9EligibleSemesters.reduce(
+                    (m, sem) => Math.max(m, sem),
+                    0,
+                  );
+                  return (
+                    <div className="flex flex-wrap gap-gutter-xs pt-1">
+                      {discontinuationEval.semesters.map((s) => {
+                        const isSupersededAllAb = s.allAbsent && s.semester < maxAttendedSem;
+                        return (
+                          <span
+                            key={s.semester}
+                            className={`px-2.5 py-1 rounded-xs font-mono text-mono-md border ${
+                              s.allAbsent && !isSupersededAllAb
+                                ? 'bg-light-error-container text-light-on-error-container border-light-error/30'
+                                : 'bg-light-surface-container-low text-light-on-surface border-light-outline-variant'
+                            }`}
+                          >
+                            Sem {s.semester}: {s.attendedCount}/{s.totalPapers} attended
+                            {s.allAbsent
+                              ? isSupersededAllAb
+                                ? ` · All AB (superseded by Sem ${maxAttendedSem})`
+                                : ' · All AB'
+                              : ' · Rule 9 OK'}
+                          </span>
+                        );
+                      })}
+                    </div>
+                  );
+                })()}
               </div>
             ) : (
               <form onSubmit={handleSaveStatus} className="grid grid-cols-1 md:grid-cols-2 gap-gutter-md bg-light-surface-container-low p-gutter-md rounded-sm border border-light-outline-variant">

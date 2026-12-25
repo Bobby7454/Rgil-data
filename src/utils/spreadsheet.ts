@@ -5,7 +5,7 @@ import {
   STUDENT_FORM_ORDER,
   STUDENT_HEADER_RULES,
 } from '../data/aknuCatalog';
-import type { ExamFeeRecord, PaperResultRecord, StudentRecord } from '../types/academic';
+import type { ExamFeeRecord, PaperResultRecord, RevaluationApplicationRecord, StudentRecord } from '../types/academic';
 
 function formatCellText(v: unknown): string {
   if (v instanceof Date) {
@@ -555,3 +555,88 @@ export async function parseSpreadsheetFile(file: File): Promise<Record<string, u
     return next;
   });
 }
+
+function formatRvOutcomeText(app: RevaluationApplicationRecord): string {
+  const details = app.selectedPapers.map((p) => {
+    const before = p.grade || p.status || '—';
+    const after = p.currentGrade || p.currentStatus || before;
+    const tag = p.outcomeStatus ? ` [${p.outcomeStatus}]` : '';
+    return `${p.paperCode}: ${before} -> ${after}${tag}`;
+  });
+  return `${app.rvOutcomeSummary || 'No Change'} (${details.join('; ')})`;
+}
+
+function revaluationExportRows(items: RevaluationApplicationRecord[]): Record<string, string | number>[] {
+  return items.map((app) => ({
+    'Roll No': app.rollNo,
+    'Student Name': app.fullName,
+    Course: app.course,
+    Batch: app.batch,
+    Semesters: app.semesters.map((s) => `Sem ${s}`).join(', '),
+    'Subject Count': app.subjectCount,
+    Subjects: app.selectedPapers.map((p) => `${p.paperCode} - ${p.paperName} (Sem ${p.semester})`).join('; '),
+    'Fee Per Subject': app.feePerSubject,
+    'Total Fee Due': app.feeDue,
+    'Amount Paid': app.feePaid,
+    Status: app.status,
+    'RV Result Outcome': formatRvOutcomeText(app),
+    'Receipt Nos': (app.receiptNos || []).join(', '),
+    'Transaction Refs': (app.transactionIds || []).join(', '),
+    'Acknowledgement No': app.acknowledgementNo || '',
+    'Issued By': app.issuedBy || '',
+    'Issued At': app.issuedAt || '',
+    Notes: app.notes || '',
+  }));
+}
+
+export function exportRevaluationExcel(
+  items: RevaluationApplicationRecord[],
+  fileName = 'rgil-revaluation-applications.xlsx',
+): void {
+  const rows = revaluationExportRows(items);
+  const wb = XLSX.utils.book_new();
+  XLSX.utils.book_append_sheet(wb, XLSX.utils.json_to_sheet(rows), 'Revaluation');
+  XLSX.writeFile(wb, fileName);
+}
+
+export function exportRevaluationCsv(
+  items: RevaluationApplicationRecord[],
+  fileName = 'rgil-revaluation-applications.csv',
+): void {
+  const rows = revaluationExportRows(items);
+  const headers = [
+    'Roll No',
+    'Student Name',
+    'Course',
+    'Batch',
+    'Semesters',
+    'Subject Count',
+    'Subjects',
+    'Fee Per Subject',
+    'Total Fee Due',
+    'Amount Paid',
+    'Status',
+    'RV Result Outcome',
+    'Receipt Nos',
+    'Transaction Refs',
+    'Acknowledgement No',
+    'Issued By',
+    'Issued At',
+    'Notes',
+  ];
+  const lines = [
+    headers.map((h) => escapeCsvCell(h)).join(','),
+    ...rows.map((row) => headers.map((h) => escapeCsvCell(row[h])).join(',')),
+  ];
+  const csvContent = `\uFEFF${lines.join('\r\n')}`;
+  const blob = new Blob([csvContent], { type: 'text/csv;charset=utf-8;' });
+  const url = URL.createObjectURL(blob);
+  const link = document.createElement('a');
+  link.href = url;
+  link.download = fileName;
+  document.body.appendChild(link);
+  link.click();
+  document.body.removeChild(link);
+  setTimeout(() => URL.revokeObjectURL(url), 1000);
+}
+

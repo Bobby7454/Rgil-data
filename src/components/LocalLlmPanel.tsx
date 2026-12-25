@@ -879,7 +879,7 @@ export const LocalLlmPanel: React.FC = () => {
       setReportOutput({
         answer: String(res.answer || res.text || ''),
         engine: String(res.engine || 'offline'),
-        model: String(res.model || status?.activeModel || 'qwen3.5:4b'),
+        model: String(res.model || status?.activeModel || 'qwen3.5:9b'),
         durationMs: Number(res.durationMs || 0),
       });
     } catch (err) {
@@ -1038,7 +1038,7 @@ export const LocalLlmPanel: React.FC = () => {
                 </select>
               ) : (
                 <span className="font-mono text-[12px] text-light-on-surface">
-                  {status?.activeModel || 'qwen3.5:4b'}
+                  {status?.activeModel || 'qwen3.5:9b'}
                 </span>
               )}
             </div>
@@ -2283,10 +2283,10 @@ export const LocalLlmPanel: React.FC = () => {
           <div className="flex flex-wrap items-center justify-between gap-2 pb-3 border-b border-light-outline-variant">
             <div>
               <h2 className="font-headline text-title-lg text-light-on-surface">
-                Offline Ollama Configuration (Intel i5 · 16 GB RAM)
+                Offline Ollama Configuration (Ubuntu Server)
               </h2>
               <p className="font-body text-body-sm text-light-on-surface-variant">
-                100% local execution with zero cloud API calls. Recommended default: <code className="font-mono">qwen3.5:4b</code> plus optional <code className="font-mono">nomic-embed-text</code> for vector RAG.
+                100% local execution with zero cloud API calls. Recommended default: <code className="font-mono">qwen3.5:9b</code> plus optional <code className="font-mono">nomic-embed-text</code> for vector RAG.
               </p>
             </div>
             <div className="inline-flex items-center gap-1.5 font-label text-label-md">
@@ -2310,8 +2310,8 @@ export const LocalLlmPanel: React.FC = () => {
                 1. Pull Recommended Local Models
               </h3>
               <pre className="p-3 rounded-sm bg-light-surface-container-low border border-light-outline-variant font-mono text-[12px] text-light-on-surface overflow-x-auto">
-{`# Install primary reasoning model (~2.7 GB, fast on i5 CPU)
-ollama pull qwen3.5:4b
+{`# Install primary reasoning model
+ollama pull qwen3.5:9b
 
 # Optional: local vector embeddings for hybrid RAG (~274 MB)
 ollama pull nomic-embed-text

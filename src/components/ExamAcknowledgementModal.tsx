@@ -3,9 +3,12 @@ import { createPortal } from 'react-dom';
 import type {
   ExamAcknowledgementRecord,
   ExamNotificationRecord,
+  RevaluationAcknowledgementRecord,
 } from '../types/academic';
 import {
   amountToIndianWords,
+  buildExamAcknowledgementHeading,
+  buildRevaluationAcknowledgementHeading,
   deriveAckAcademicYear,
   formatAckCourseOnly,
   formatAckDate,
@@ -14,7 +17,6 @@ import {
   getPaidSupplementaryComponents,
   markAckAsPrinted,
   sortAckPapers,
-  stripBbaFromText,
 } from '../utils/acknowledgementFormat';
 
 export interface ExamAcknowledgementStudentMeta {
@@ -25,7 +27,8 @@ export interface ExamAcknowledgementStudentMeta {
 }
 
 interface ExamAcknowledgementModalProps {
-  acknowledgement: ExamAcknowledgementRecord | null;
+  acknowledgement?: ExamAcknowledgementRecord | null;
+  revaluationAcknowledgement?: RevaluationAcknowledgementRecord | null;
   notification: ExamNotificationRecord | null;
   studentMeta?: ExamAcknowledgementStudentMeta | null;
   canVoid: boolean;
@@ -43,7 +46,8 @@ function formatInr(amount: number | null | undefined): string {
 }
 
 export const ExamAcknowledgementModal: React.FC<ExamAcknowledgementModalProps> = ({
-  acknowledgement,
+  acknowledgement = null,
+  revaluationAcknowledgement = null,
   notification,
   studentMeta,
   canVoid,
@@ -56,17 +60,20 @@ export const ExamAcknowledgementModal: React.FC<ExamAcknowledgementModalProps> =
   const [voidError, setVoidError] = useState('');
   const [logoFailed, setLogoFailed] = useState(false);
 
+  const activeAck = revaluationAcknowledgement || acknowledgement;
+  const isRevaluation = Boolean(revaluationAcknowledgement);
+
   useEffect(() => {
     setLogoFailed(false);
     setShowVoidForm(false);
     setVoidError('');
-  }, [acknowledgement?.id]);
+  }, [activeAck?.id]);
 
   useEffect(() => {
-    if (!acknowledgement) return;
+    if (!activeAck) return;
     document.body.classList.add('ack-print-active');
     const handleAfterPrint = () => {
-      markAckAsPrinted(acknowledgement.id);
+      markAckAsPrinted(activeAck.id);
     };
     const handleKeyDown = (e: KeyboardEvent) => {
       if (e.key === 'Escape' && !submittingVoid) {
@@ -80,42 +87,85 @@ export const ExamAcknowledgementModal: React.FC<ExamAcknowledgementModalProps> =
       window.removeEventListener('afterprint', handleAfterPrint);
       window.removeEventListener('keydown', handleKeyDown);
     };
-  }, [acknowledgement, onClose, submittingVoid]);
+  }, [activeAck, onClose, submittingVoid]);
 
-  if (!acknowledgement || typeof document === 'undefined') return null;
+  if (!activeAck || typeof document === 'undefined') return null;
 
-  const paidRegular = getPaidRegularComponents(
-    acknowledgement.regularSummary,
-    acknowledgement.totalFeePaid,
-  );
-  const paidSupp = getPaidSupplementaryComponents(
-    acknowledgement.supplementarySummary,
-    acknowledgement.totalFeePaid,
-  );
+  const paidRegular = acknowledgement
+    ? getPaidRegularComponents(acknowledgement.regularSummary, acknowledgement.totalFeePaid)
+    : [];
+  const paidSupp = acknowledgement
+    ? getPaidSupplementaryComponents(
+        acknowledgement.supplementarySummary,
+        acknowledgement.totalFeePaid,
+      )
+    : [];
 
-  const cleanNotificationTitle = notification ? stripBbaFromText(notification.title) : '';
   const cleanCourse = formatAckCourseOnly(studentMeta?.course);
   const courseWithBatch =
     studentMeta?.batch && cleanCourse !== '—'
       ? `${cleanCourse} (${studentMeta.batch})`
       : studentMeta?.batch || cleanCourse;
-  const amountWords = amountToIndianWords(acknowledgement.totalFeePaid);
-  const issueDateStr = formatAckDate(acknowledgement.issuedAt);
+  const amountWords = amountToIndianWords(activeAck.totalFeePaid);
+  const issueDateStr = formatAckDate(activeAck.issuedAt);
   const academicYear = deriveAckAcademicYear(
     notification?.sessionLabel,
     notification?.examStartDate,
-    acknowledgement.issuedAt,
+    activeAck.issuedAt,
   );
 
-  const paidSectionsCount = paidRegular.length + paidSupp.length;
-  const totalPapersCount =
-    paidRegular.reduce((sum, r) => sum + r.papers.length, 0) +
-    paidSupp.reduce((sum, s) => sum + s.papers.length, 0);
+  const dynamicExamHeading = revaluationAcknowledgement
+    ? buildRevaluationAcknowledgementHeading({
+        course: studentMeta?.course,
+        rollNo: revaluationAcknowledgement.rollNo,
+        semesters: revaluationAcknowledgement.semesters,
+        notification,
+        issuedAt: revaluationAcknowledgement.issuedAt,
+      })
+    : buildExamAcknowledgementHeading({
+        course: studentMeta?.course,
+        rollNo: acknowledgement?.rollNo,
+        regularSemesters: paidRegular.map((r) => r.semester),
+        supplementarySemesters: paidSupp.map((s) => s.semester),
+        notification,
+        issuedAt: acknowledgement?.issuedAt,
+      });
+
+  const paidSections = revaluationAcknowledgement
+    ? (revaluationAcknowledgement.semesterSummary || []).map((sec) => ({
+        key: `rv-${sec.semester}`,
+        heading: `Revaluation Subject (Semester ${sec.semester} · ₹${(revaluationAcknowledgement.feePerSubject || 1000).toLocaleString('en-IN')}/subject)`,
+        papers: sortAckPapers(sec.papers).map((p) => ({
+          paperCode: p.paperCode,
+          paperName: p.paperName,
+        })),
+      }))
+    : [
+        ...paidRegular.map((reg) => ({
+          key: `reg-${reg.semester}`,
+          heading: `Subject (Semester ${reg.semester}, Regular)`,
+          papers: sortAckPapers(reg.papers).map((p) => ({
+            paperCode: p.paperCode,
+            paperName: p.paperName,
+          })),
+        })),
+        ...paidSupp.map((supp) => ({
+          key: `supp-${supp.semester}`,
+          heading: `Subject (Semester ${supp.semester}, Supplementary)`,
+          papers: sortAckPapers(supp.papers).map((p) => ({
+            paperCode: p.paperCode,
+            paperName: `${p.paperName}${p.needsVerification ? ' (Verify)' : ''}`,
+          })),
+        })),
+      ];
+
+  const paidSectionsCount = paidSections.length;
+  const totalPapersCount = paidSections.reduce((sum, sec) => sum + sec.papers.length, 0);
   const isCompactStack = paidSectionsCount > 1 || totalPapersCount > 8;
   const isExtremeTwoUp = totalPapersCount > 13;
 
   const handlePrint = () => {
-    markAckAsPrinted(acknowledgement.id);
+    markAckAsPrinted(activeAck.id);
     window.print();
   };
 
@@ -128,7 +178,7 @@ export const ExamAcknowledgementModal: React.FC<ExamAcknowledgementModalProps> =
     setVoidError('');
     setSubmittingVoid(true);
     try {
-      await onVoid(acknowledgement.id, { reason: cleanReason, reissue });
+      await onVoid(activeAck.id, { reason: cleanReason, reissue });
       setShowVoidForm(false);
       setVoidReason('');
     } finally {
@@ -136,31 +186,14 @@ export const ExamAcknowledgementModal: React.FC<ExamAcknowledgementModalProps> =
     }
   };
 
-  const paidSections = [
-    ...paidRegular.map((reg) => ({
-      key: `reg-${reg.semester}`,
-      heading: `Subject (Semester ${reg.semester}, Regular)`,
-      papers: sortAckPapers(reg.papers).map((p) => ({
-        paperCode: p.paperCode,
-        paperName: p.paperName,
-      })),
-    })),
-    ...paidSupp.map((supp) => ({
-      key: `supp-${supp.semester}`,
-      heading: `Subject (Semester ${supp.semester}, Supplementary)`,
-      papers: sortAckPapers(supp.papers).map((p) => ({
-        paperCode: p.paperCode,
-        paperName: `${p.paperName}${p.needsVerification ? ' (Verify)' : ''}`,
-      })),
-    })),
-  ];
+  const receiptLabel = isRevaluation ? 'Revaluation Fee Receipt' : 'Examination Fee Receipt';
 
   const modalTree = (
     <div
       id="ack-print-portal"
       role="dialog"
       aria-modal="true"
-      aria-label="Examination Fee Receipt"
+      aria-label={receiptLabel}
       className="fixed inset-0 z-50 bg-black/60 flex items-center justify-center p-2 sm:p-4"
     >
       <style>{'@media print { @page { size: A4 portrait; margin: 6mm 8mm; } }'}</style>
@@ -169,13 +202,11 @@ export const ExamAcknowledgementModal: React.FC<ExamAcknowledgementModalProps> =
         {/* Top Dialog Action Bar (hidden during printing) */}
         <div className="px-4 py-2 bg-neutral-100 border-b border-neutral-300 flex flex-wrap items-center justify-between gap-2 print:hidden shrink-0">
           <div className="flex flex-wrap items-center gap-2">
-            <span className="font-label text-label-md text-neutral-900">
-              Examination Fee Receipt
-            </span>
+            <span className="font-label text-label-md text-neutral-900">{receiptLabel}</span>
           </div>
           <div className="flex flex-wrap items-center gap-2">
             <a
-              href={`/verify?ack=${encodeURIComponent(acknowledgement.acknowledgementNo)}`}
+              href={`/verify?ack=${encodeURIComponent(activeAck.acknowledgementNo)}`}
               target="_blank"
               rel="noopener noreferrer"
               className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-xs border border-neutral-700 text-neutral-900 bg-white hover:bg-neutral-50 font-label text-label-sm"
@@ -195,7 +226,7 @@ export const ExamAcknowledgementModal: React.FC<ExamAcknowledgementModalProps> =
               </span>
               <span>Print Receipt</span>
             </button>
-            {canVoid && acknowledgement.status === 'Issued' && (
+            {canVoid && activeAck.status === 'Issued' && (
               <button
                 type="button"
                 onClick={() => setShowVoidForm((v) => !v)}
@@ -218,10 +249,10 @@ export const ExamAcknowledgementModal: React.FC<ExamAcknowledgementModalProps> =
         </div>
 
         {/* Void / Reissue Form Panel (hidden during printing) */}
-        {showVoidForm && canVoid && acknowledgement.status === 'Issued' && (
+        {showVoidForm && canVoid && activeAck.status === 'Issued' && (
           <div className="p-4 bg-red-50 border-b border-red-300 flex flex-col gap-2.5 print:hidden shrink-0">
             <div className="font-label text-label-md text-red-900">
-              Void Acknowledgement {acknowledgement.acknowledgementNo}
+              Void Acknowledgement {activeAck.acknowledgementNo}
             </div>
             <p className="font-body text-body-sm text-red-900">
               Voiding marks this acknowledgement invalid in the audit log. You can also Void &amp;
@@ -236,7 +267,7 @@ export const ExamAcknowledgementModal: React.FC<ExamAcknowledgementModalProps> =
                   setVoidReason(e.target.value);
                   setVoidError('');
                 }}
-                placeholder="e.g. Revised optional paper / correction to counter receipt allocation"
+                placeholder="e.g. Revised subject / correction to counter receipt allocation"
                 className="px-3 py-2 rounded-sm border border-red-300 bg-white font-body text-body-md"
               />
             </label>
@@ -264,202 +295,196 @@ export const ExamAcknowledgementModal: React.FC<ExamAcknowledgementModalProps> =
 
         {/* Screen Preview Workspace */}
         <div className="ack-scroll-stage flex-1 overflow-y-auto bg-neutral-200 p-3 sm:p-5 print:p-0 print:bg-white">
-          {/* Printable Sheet: Top Half of A4 Portrait (210 × 148 mm) */}
+          {/* Printable Sheet: Fits comfortably within Top Half of A4 Portrait (210 × 148 mm) */}
           <article
             id="ack-print-sheet"
-            className={`mx-auto w-full max-w-[194mm] min-h-[132mm] bg-white text-black border border-black flex flex-col justify-between ${
-              isCompactStack ? 'px-5 py-3.5 gap-2' : 'px-6 py-4 gap-2.5'
+            className={`mx-auto w-full max-w-[194mm] bg-white text-black border border-black flex flex-col ${
+              isCompactStack ? 'px-5 py-3 gap-1.5' : 'px-6 py-3.5 gap-2'
             }`}
           >
-            <div className="flex flex-col gap-2.5">
-              {/* 1. Header: Logo + College Name + Examination Fee Receipt + Notification */}
-              <header className="border-b border-black pb-2.5 flex items-center gap-3">
-                {!logoFailed ? (
-                  <img
-                    src="/assets/rgil-logo.png"
-                    alt="Rajiv Gandhi Institute of Law, Kakinada"
-                    onError={() => setLogoFailed(true)}
-                    className="w-12 h-12 object-contain border border-neutral-300 p-0.5 bg-white shrink-0"
-                  />
-                ) : (
-                  <div
-                    aria-hidden="true"
-                    className="w-12 h-12 rounded-full border border-black flex items-center justify-center text-[10px] font-bold shrink-0 bg-white text-black"
-                  >
-                    RGIL
-                  </div>
-                )}
-                <div className="min-w-0">
-                  <div className="text-[15px] font-bold uppercase tracking-tight text-black leading-tight">
-                    RAJIV GANDHI INSTITUTE OF LAW, KAKINADA
-                  </div>
-                  <h1 className="text-[13px] font-bold text-black leading-tight mt-0.5">
-                    Examination Fee Receipt
-                  </h1>
-                  {(cleanNotificationTitle || notification?.sessionLabel) && (
-                    <div className="text-[12px] font-semibold leading-snug text-black mt-0.5 break-words">
-                      {cleanNotificationTitle}
-                      {notification?.sessionLabel &&
-                      !cleanNotificationTitle
-                        .toLowerCase()
-                        .includes(notification.sessionLabel.toLowerCase())
-                        ? `, ${notification.sessionLabel}`
-                        : ''}
-                    </div>
-                  )}
-                </div>
-              </header>
-
-              {acknowledgement.status === 'Voided' && (
-                <div className="px-2.5 py-1 border border-red-800 bg-white text-red-900 text-[9.5px] leading-tight">
-                  <strong>VOIDED ACKNOWLEDGEMENT</strong> —{' '}
-                  {acknowledgement.voidReason ? `${acknowledgement.voidReason} · ` : ''}
-                  Voided by {acknowledgement.voidedBy || 'staff'} on{' '}
-                  {formatAckDateTime(acknowledgement.voidedAt)}.
+            {/* 1. Header: Logo + College Name + Receipt Title + Standardized Heading */}
+            <header className="border-b border-black pb-2 flex items-center gap-3">
+              {!logoFailed ? (
+                <img
+                  src="/assets/rgil-logo.png"
+                  alt="Rajiv Gandhi Institute of Law, Kakinada"
+                  onError={() => setLogoFailed(true)}
+                  className="w-12 h-12 object-contain border border-neutral-300 p-0.5 bg-white shrink-0"
+                />
+              ) : (
+                <div
+                  aria-hidden="true"
+                  className="w-12 h-12 rounded-full border border-black flex items-center justify-center text-[10px] font-bold shrink-0 bg-white text-black"
+                >
+                  RGIL
                 </div>
               )}
-
-              {/* 2. Two-Column Student & Receipt Metadata */}
-              <section
-                aria-label="Student and Receipt Details"
-                className="grid grid-cols-12 gap-x-6 text-[10.5px] leading-snug tabular-nums"
-              >
-                <div className="col-span-7 flex flex-col gap-1">
-                  <div className="grid grid-cols-[74px_1fr] items-baseline gap-2">
-                    <span className="text-neutral-600 text-[10px]">Name</span>
-                    <span className="font-bold text-black break-words">
-                      {studentMeta?.fullName || 'On Record'}
-                    </span>
-                  </div>
-                  <div className="grid grid-cols-[74px_1fr] items-baseline gap-2">
-                    <span className="text-neutral-600 text-[10px]">Roll No</span>
-                    <span className="font-bold text-black tabular-nums">
-                      {acknowledgement.rollNo}
-                    </span>
-                  </div>
-                  <div className="grid grid-cols-[74px_1fr] items-baseline gap-2">
-                    <span className="text-neutral-600 text-[10px]">Course</span>
-                    <span className="font-bold text-black">{courseWithBatch}</span>
-                  </div>
-                  <div className="grid grid-cols-[74px_1fr] items-baseline gap-2">
-                    <span className="text-neutral-600 text-[10px]">Acad. Year</span>
-                    <span className="font-bold text-black tabular-nums">{academicYear}</span>
-                  </div>
+              <div className="min-w-0">
+                <div className="text-[15px] font-bold uppercase tracking-tight text-black leading-tight">
+                  RAJIV GANDHI INSTITUTE OF LAW, KAKINADA
                 </div>
-
-                <div className="col-span-5 flex flex-col gap-1">
-                  <div className="grid grid-cols-[74px_1fr] items-baseline gap-2">
-                    <span className="text-neutral-600 text-[10px]">Date</span>
-                    <span className="font-bold text-black tabular-nums">{issueDateStr}</span>
-                  </div>
-                  <div className="grid grid-cols-[74px_1fr] items-baseline gap-2">
-                    <span className="text-neutral-600 text-[10px]">Receipt No</span>
-                    <span className="font-bold text-black break-all tabular-nums">
-                      {acknowledgement.receiptNos.length > 0
-                        ? acknowledgement.receiptNos.join(', ')
-                        : '—'}
-                    </span>
-                  </div>
-                  <div className="grid grid-cols-[74px_1fr] items-baseline gap-2">
-                    <span className="text-neutral-600 text-[10px]">Ack No</span>
-                    <span className="font-bold text-black break-all tabular-nums">
-                      {acknowledgement.acknowledgementNo}
-                    </span>
-                  </div>
-                  <div className="grid grid-cols-[74px_1fr] items-baseline gap-2">
-                    <span className="text-neutral-600 text-[10px]">Token No</span>
-                    <span className="font-bold text-black tabular-nums">
-                      {acknowledgement.verificationToken}
-                    </span>
-                  </div>
+                <h1 className="text-[13px] font-bold text-black leading-tight mt-0.5">
+                  {receiptLabel}
+                </h1>
+                <div className="text-[12px] font-semibold leading-snug text-black mt-0.5 break-words">
+                  {dynamicExamHeading}
                 </div>
-              </section>
+              </div>
+            </header>
 
-              {/* 3. Paid Semesters & Subjects Table(s) */}
-              <section aria-label="Paid Examination Subjects" className="flex flex-col gap-2">
-                {paidSections.map((sec) =>
-                  isExtremeTwoUp ? (
-                    <div key={sec.key} className="border-t border-b border-black">
-                      <div className="py-1 border-b border-neutral-400 flex items-baseline justify-between gap-2 text-[9.5px] font-bold text-black">
-                        <span>{sec.heading}</span>
-                      </div>
-                      <ul className="grid grid-cols-2 gap-x-4 py-1 gap-y-0.5 text-[8.8px] leading-tight text-black">
-                        {sec.papers.map((p, idx) => (
-                          <li key={`${sec.key}-${p.paperCode}`} className="flex items-baseline gap-1.5 min-w-0">
-                            <span className="text-neutral-600 tabular-nums shrink-0">{idx + 1}.</span>
-                            <span className="font-semibold shrink-0">{p.paperCode}</span>
-                            <span className="break-words">{p.paperName}</span>
-                          </li>
-                        ))}
-                      </ul>
-                    </div>
-                  ) : (
-                    <table key={sec.key} className="w-full border-collapse text-left">
-                      <thead>
-                        <tr className="border-t border-b border-black text-[10px] font-bold text-black">
-                          <th className={`w-9 font-bold ${isCompactStack ? 'py-1' : 'py-1.5'} pr-2`}>
-                            No.
-                          </th>
-                          <th className={`w-28 font-bold ${isCompactStack ? 'py-1' : 'py-1.5'} pr-2`}>
-                            Code
-                          </th>
-                          <th className={`font-bold ${isCompactStack ? 'py-1' : 'py-1.5'}`}>
-                            <span>{sec.heading}</span>
-                          </th>
-                        </tr>
-                      </thead>
-                      <tbody className="divide-y divide-neutral-200 border-b border-black">
-                        {sec.papers.map((p, idx) => (
-                          <tr
-                            key={`${sec.key}-${p.paperCode}`}
-                            className={`text-black ${
-                              isCompactStack ? 'text-[9.2px] leading-tight' : 'text-[10px] leading-snug'
-                            }`}
-                          >
-                            <td className={`pl-1.5 pr-2 tabular-nums ${isCompactStack ? 'py-0.5' : 'py-1'}`}>
-                              {idx + 1}
-                            </td>
-                            <td className={`pr-2 tabular-nums whitespace-nowrap ${isCompactStack ? 'py-0.5' : 'py-1'}`}>
-                              {p.paperCode}
-                            </td>
-                            <td className={`break-words ${isCompactStack ? 'py-0.5' : 'py-1'}`}>
-                              {p.paperName}
-                            </td>
-                          </tr>
-                        ))}
-                      </tbody>
-                    </table>
-                  ),
-                )}
-              </section>
+            {activeAck.status === 'Voided' && (
+              <div className="px-2.5 py-1 border border-red-800 bg-white text-red-900 text-[10.5px] leading-tight">
+                <strong>VOIDED ACKNOWLEDGEMENT</strong> —{' '}
+                {activeAck.voidReason ? `${activeAck.voidReason} · ` : ''}
+                Voided by {activeAck.voidedBy || 'staff'} on{' '}
+                {formatAckDateTime(activeAck.voidedAt)}.
+              </div>
+            )}
 
-              {/* 4. Amount Paid & Transaction Ref */}
-              <section aria-label="Payment Summary" className="pt-0.5 flex flex-col gap-1 tabular-nums">
-                <div className="flex flex-wrap items-baseline justify-between gap-2">
-                  <div className="text-[14px] font-bold text-black leading-tight">
-                    Amount Paid: {formatInr(acknowledgement.totalFeePaid)}
-                  </div>
-                  <div className="text-[10.5px] font-medium text-black">{amountWords}</div>
-                </div>
-                <div className="grid grid-cols-[100px_1fr] items-baseline gap-2 text-[10px]">
-                  <span className="text-neutral-600">Transaction Ref</span>
-                  <span className="font-bold text-black tabular-nums">
-                    {acknowledgement.transactionIds.length > 0
-                      ? acknowledgement.transactionIds.join(', ')
-                      : '—'}
+            {/* 2. Two-Column Student & Receipt Metadata */}
+            <section
+              aria-label="Student and Receipt Details"
+              className="grid grid-cols-12 gap-x-6 text-[11.5px] leading-snug tabular-nums"
+            >
+              <div className="col-span-7 flex flex-col gap-1">
+                <div className="grid grid-cols-[78px_1fr] items-baseline gap-2">
+                  <span className="text-neutral-600 text-[10.5px]">Name</span>
+                  <span className="font-bold text-black break-words">
+                    {studentMeta?.fullName || 'On Record'}
                   </span>
                 </div>
-              </section>
-            </div>
+                <div className="grid grid-cols-[78px_1fr] items-baseline gap-2">
+                  <span className="text-neutral-600 text-[10.5px]">Roll No</span>
+                  <span className="font-bold text-black tabular-nums">{activeAck.rollNo}</span>
+                </div>
+                <div className="grid grid-cols-[78px_1fr] items-baseline gap-2">
+                  <span className="text-neutral-600 text-[10.5px]">Course</span>
+                  <span className="font-bold text-black">{courseWithBatch}</span>
+                </div>
+                <div className="grid grid-cols-[78px_1fr] items-baseline gap-2">
+                  <span className="text-neutral-600 text-[10.5px]">Acad. Year</span>
+                  <span className="font-bold text-black tabular-nums">{academicYear}</span>
+                </div>
+              </div>
 
-            {/* 5. Footer: Issued By only (Authorised Signatory removed per request) */}
-            <footer className="pt-3 flex items-center justify-between gap-4 text-[9.5px] text-neutral-600 tabular-nums">
-              <span>
-                Issued By: {acknowledgement.issuedBy} · {formatAckDateTime(acknowledgement.issuedAt)}
-              </span>
-              {acknowledgement.replacesAckNo && (
-                <span>Replaces: {acknowledgement.replacesAckNo}</span>
+              <div className="col-span-5 flex flex-col gap-1">
+                <div className="grid grid-cols-[78px_1fr] items-baseline gap-2">
+                  <span className="text-neutral-600 text-[10.5px]">Date</span>
+                  <span className="font-bold text-black tabular-nums">{issueDateStr}</span>
+                </div>
+                <div className="grid grid-cols-[78px_1fr] items-baseline gap-2">
+                  <span className="text-neutral-600 text-[10.5px]">Receipt No</span>
+                  <span className="font-bold text-black break-all tabular-nums">
+                    {activeAck.receiptNos.length > 0 ? activeAck.receiptNos.join(', ') : '—'}
+                  </span>
+                </div>
+                <div className="grid grid-cols-[78px_1fr] items-baseline gap-2">
+                  <span className="text-neutral-600 text-[10.5px]">Ack No</span>
+                  <span className="font-bold text-black break-all tabular-nums">
+                    {activeAck.acknowledgementNo}
+                  </span>
+                </div>
+                <div className="grid grid-cols-[78px_1fr] items-baseline gap-2">
+                  <span className="text-neutral-600 text-[10.5px]">Token No</span>
+                  <span className="font-bold text-black tabular-nums">
+                    {activeAck.verificationToken}
+                  </span>
+                </div>
+              </div>
+            </section>
+
+            {/* 3. Paid Semesters & Subjects Table(s) */}
+            <section aria-label="Paid Examination Subjects" className="flex flex-col gap-1.5">
+              {paidSections.map((sec) =>
+                isExtremeTwoUp ? (
+                  <div key={sec.key} className="border-t border-b border-black">
+                    <div className="py-1 border-b border-neutral-400 flex items-baseline justify-between gap-2 text-[10.5px] font-bold text-black">
+                      <span>{sec.heading}</span>
+                    </div>
+                    <ul className="grid grid-cols-2 gap-x-4 py-1 gap-y-0.5 text-[9.5px] leading-tight text-black">
+                      {sec.papers.map((p, idx) => (
+                        <li
+                          key={`${sec.key}-${p.paperCode}`}
+                          className="flex items-baseline gap-1.5 min-w-0"
+                        >
+                          <span className="text-neutral-600 tabular-nums shrink-0">{idx + 1}.</span>
+                          <span className="font-semibold shrink-0">{p.paperCode}</span>
+                          <span className="break-words">{p.paperName}</span>
+                        </li>
+                      ))}
+                    </ul>
+                  </div>
+                ) : (
+                  <table key={sec.key} className="w-full border-collapse text-left">
+                    <thead>
+                      <tr className="border-t border-b border-black text-[11px] font-bold text-black">
+                        <th className={`w-9 font-bold ${isCompactStack ? 'py-1' : 'py-1'} pr-2`}>
+                          No.
+                        </th>
+                        <th className={`w-28 font-bold ${isCompactStack ? 'py-1' : 'py-1'} pr-2`}>
+                          Code
+                        </th>
+                        <th className={`font-bold ${isCompactStack ? 'py-1' : 'py-1'}`}>
+                          <span>{sec.heading}</span>
+                        </th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-neutral-200 border-b border-black">
+                      {sec.papers.map((p, idx) => (
+                        <tr
+                          key={`${sec.key}-${p.paperCode}`}
+                          className={`text-black ${
+                            isCompactStack
+                              ? 'text-[10px] leading-tight'
+                              : 'text-[11px] leading-snug'
+                          }`}
+                        >
+                          <td
+                            className={`pl-1.5 pr-2 tabular-nums ${isCompactStack ? 'py-0.5' : 'py-0.5'}`}
+                          >
+                            {idx + 1}
+                          </td>
+                          <td
+                            className={`pr-2 tabular-nums whitespace-nowrap ${isCompactStack ? 'py-0.5' : 'py-0.5'}`}
+                          >
+                            {p.paperCode}
+                          </td>
+                          <td className={`break-words ${isCompactStack ? 'py-0.5' : 'py-0.5'}`}>
+                            {p.paperName}
+                          </td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                ),
               )}
+            </section>
+
+            {/* 4. Amount Paid & Transaction Ref */}
+            <section
+              aria-label="Payment Summary"
+              className="pt-0.5 flex flex-col gap-1 tabular-nums"
+            >
+              <div className="flex flex-wrap items-baseline justify-between gap-2">
+                <div className="text-[14px] font-bold text-black leading-tight">
+                  Amount Paid: {formatInr(activeAck.totalFeePaid)}
+                </div>
+                <div className="text-[11.5px] font-medium text-black">{amountWords}</div>
+              </div>
+              <div className="grid grid-cols-[112px_1fr] items-baseline gap-2 text-[11px]">
+                <span className="text-neutral-600">Transaction Ref</span>
+                <span className="font-bold text-black tabular-nums">
+                  {activeAck.transactionIds.length > 0 ? activeAck.transactionIds.join(', ') : '—'}
+                </span>
+              </div>
+            </section>
+
+            {/* 5. Footer tightly tucked below Transaction Ref */}
+            <footer className="mt-1.5 pt-2 border-t border-neutral-300 flex items-center justify-between gap-4 text-[10.5px] text-neutral-700 tabular-nums">
+              <span>
+                Issued By: {activeAck.issuedBy} · {formatAckDateTime(activeAck.issuedAt)}
+              </span>
+              {activeAck.replacesAckNo && <span>Replaces: {activeAck.replacesAckNo}</span>}
             </footer>
           </article>
         </div>

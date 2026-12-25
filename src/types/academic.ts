@@ -179,6 +179,7 @@ export interface PaperResultRecord {
   status: ResultStatus;
   clearedThrough: 'Regular' | 'Supplementary' | 'Revaluation' | 'Not cleared';
   clearedDate: string;
+  resultDate?: string;
   attempts: number;
   history?: string;
   gradePoint?: number;
@@ -413,8 +414,8 @@ export interface ParsedTimetableResponse {
   candidates: ParsedTimetableCandidate[];
 }
 
-export type ExamFeeHead = 'Exam Fee' | 'UG Exam Fee' | 'UG Supply Fee';
-export type ExamFeeType = 'Regular' | 'Supplementary';
+export type ExamFeeHead = 'Exam Fee' | 'UG Exam Fee' | 'UG Supply Fee' | 'Revaluation Fee';
+export type ExamFeeType = 'Regular' | 'Supplementary' | 'Revaluation';
 export type ExamFeeCaptureMode = 'live' | 'resync';
 export type ExamFeeTimingClassification = 'Live' | 'Backfilled' | 'Historical' | 'Ignored';
 export type ExamFeeClassification =
@@ -432,7 +433,7 @@ export interface ExamFeeAllocationSummary {
   notificationId: string;
   notificationTitle?: string;
   studentId: string;
-  kind: 'Regular' | 'Supplementary';
+  kind: 'Regular' | 'Supplementary' | 'Revaluation';
   semester: number;
   allocatedAmount: number;
   matchMode: 'auto' | 'manual';
@@ -1445,6 +1446,316 @@ export interface CandidatePaymentExplanationPayload {
   totalSurplus: number;
   receipts: CandidateReceiptExplanationItem[];
 }
+
+export interface RevaluationSelectedPaper {
+  semester: number;
+  paperCode: string;
+  paperName: string;
+  paperType?: 'theory' | 'seminar_clinical' | 'optional' | '';
+  grade?: string;
+  totalMarks?: number;
+  status?: string;
+  currentGrade?: string;
+  currentTotalMarks?: number;
+  currentStatus?: string;
+  clearedThrough?: string;
+  outcomeStatus?: 'Cleared via RV' | 'Cleared' | 'Grade Changed' | 'No Change';
+}
+
+export type RevaluationApplicationStatus = 'Applied' | 'Paid' | 'Acknowledged' | 'Withdrawn';
+
+export interface RevaluationAllocatedReceiptItem {
+  allocationId: string;
+  examFeeId: string;
+  receiptId: string;
+  receiptNo: string;
+  receiptDate: string;
+  feeHead: ExamFeeHead;
+  amount: number;
+  allocatedAmount: number;
+  paymentMode: string;
+  paymentRef: string;
+  matchMode: 'auto' | 'manual';
+}
+
+export interface RevaluationApplicationRecord {
+  id: string;
+  notificationId: string;
+  studentId: string;
+  rollNo: string;
+  fullName: string;
+  course: string;
+  batch: string;
+  semesters: number[];
+  selectedPapers: RevaluationSelectedPaper[];
+  subjectCount: number;
+  feePerSubject: number;
+  feeDue: number;
+  feePaid: number;
+  status: RevaluationApplicationStatus;
+  rvOutcomeSummary?: 'Cleared' | 'Changed' | 'No Change';
+  transactionIds: string[];
+  receiptNos: string[];
+  allocations: RevaluationAllocatedReceiptItem[];
+  acknowledgementNo: string;
+  verificationToken: string;
+  issuedBy: string;
+  issuedAt: string;
+  notes: string;
+  createdBy: string;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface RevaluationSemesterSummaryItem {
+  semester: number;
+  papers: RevaluationSelectedPaper[];
+  feeDue: number;
+}
+
+export interface RevaluationAcknowledgementRecord {
+  id: string;
+  acknowledgementNo: string;
+  verificationToken: string;
+  notificationId: string;
+  applicationId: string;
+  studentId: string;
+  rollNo: string;
+  semesters: number[];
+  selectedPapers: RevaluationSelectedPaper[];
+  semesterSummary: RevaluationSemesterSummaryItem[];
+  feePerSubject: number;
+  totalFeeDue: number;
+  totalFeePaid: number;
+  receiptNos: string[];
+  transactionIds: string[];
+  issuedBy: string;
+  issuedAt: string;
+  status: 'Issued' | 'Voided';
+  voidedBy?: string;
+  voidedAt?: string;
+  voidReason?: string;
+  hiddenAt?: string | null;
+  hiddenBy?: string;
+  hideReason?: string;
+  replacesAckId?: string;
+  replacesAckNo?: string;
+}
+
+export interface RevaluationSemesterWindowItem {
+  courseKey: 'LLB' | 'BALLB';
+  programmeLabel: string;
+  semester: number;
+  releaseDate: string;
+  revaluationStartDate: string;
+  revaluationEndDate: string;
+  windowStatus: 'Awaiting' | 'Open' | 'Expired';
+  daysRemaining: number | null;
+  source: 'AKNU Portal Fetch' | 'Exam Timetable' | '';
+}
+
+export interface RevaluationExamEligibilityItem {
+  notification: ExamNotificationRecord;
+  resultsReleased: boolean;
+  acceptingApplications?: boolean;
+  releaseReason: string;
+  releasedSemestersByProgramme: {
+    LLB: number[];
+    BALLB: number[];
+  };
+  openSemestersByProgramme?: {
+    LLB: number[];
+    BALLB: number[];
+  };
+  semesterWindows?: RevaluationSemesterWindowItem[];
+  applicationsCount: number;
+  paidOrAckCount: number;
+}
+
+export interface RevaluationStudentSubjectOption {
+  semester: number;
+  paperCode: string;
+  paperName: string;
+  paperType?: 'theory' | 'seminar_clinical' | 'optional' | '';
+  grade?: string;
+  totalMarks?: number;
+  status?: string;
+}
+
+export interface RevaluationCandidateSearchEntry {
+  studentId: string;
+  regNo: string;
+  fullName: string;
+  course: string;
+  batch: string;
+  availableSemesters: number[];
+  subjectsBySemester: Record<number, RevaluationStudentSubjectOption[]>;
+}
+
+export interface RevaluationReceiptItem {
+  id: string;
+  receiptId: string;
+  receiptNo: string;
+  receiptDate: string;
+  academicYear: string;
+  feeHead: ExamFeeHead;
+  feeType: ExamFeeType;
+  amount: number;
+  allocatedAmount: number;
+  unallocatedAmount: number;
+  paymentMode: string;
+  paymentRef: string;
+  counter: string;
+  rollNo: string;
+  studentName: string;
+  matchedStudentId: string;
+  matched: boolean;
+  classification: string;
+  syncedAt: string;
+}
+
+export interface RevaluationDashboardResponse {
+  notification: ExamNotificationRecord;
+  resultsReleased: boolean;
+  acceptingApplications?: boolean;
+  releaseReason: string;
+  releasedSemestersByProgramme: {
+    LLB: number[];
+    BALLB: number[];
+  };
+  openSemestersByProgramme?: {
+    LLB: number[];
+    BALLB: number[];
+  };
+  semesterWindows?: RevaluationSemesterWindowItem[];
+  applications: RevaluationApplicationRecord[];
+  receipts: RevaluationReceiptItem[];
+  acknowledgements: RevaluationAcknowledgementRecord[];
+  candidates: RevaluationCandidateSearchEntry[];
+  summary: {
+    totalApplications: number;
+    appliedCount: number;
+    paidCount: number;
+    acknowledgedCount: number;
+    totalSubjects: number;
+    totalDue: number;
+    totalPaid: number;
+  };
+}
+
+export interface AutomationPrefsConfig {
+  autoLinkFeesOnStudentSave: boolean;
+  autoSyncStaleClassifications: boolean;
+  dailySummaryEnabled: boolean;
+}
+
+export interface SharedScholarshipRulesConfig {
+  eligibleCastes: string[];
+  eligibleQuotas: string[];
+  includeEwsSpecialCategory: boolean;
+  maxArrearsAllowed: number;
+  minCgpa: number;
+  requireAadhaar: boolean;
+  excludeDiscontinued: boolean;
+}
+
+export interface AutomationSettingsPayload {
+  prefs: AutomationPrefsConfig;
+  scholarshipRules: SharedScholarshipRulesConfig;
+  updatedAt?: string;
+  updatedBy?: string;
+}
+
+export interface AutomationRunItemRecord {
+  id: string;
+  runId: string;
+  entityType: 'student' | 'exam_fee';
+  entityId: string;
+  entityLabel: string;
+  actionLabel: string;
+  beforeData: Record<string, unknown>;
+  afterData: Record<string, unknown>;
+  reverted: boolean;
+  createdAt: string;
+}
+
+export interface AutomationRunRecord {
+  id: string;
+  jobKey: string;
+  title: string;
+  triggerSource: string;
+  actorUsername: string;
+  status: 'applied' | 'reverted' | 'partial_reverted';
+  summary: string;
+  affectedCount: number;
+  revertedAt: string | null;
+  revertedBy: string;
+  revertReason: string;
+  createdAt: string;
+  items?: AutomationRunItemRecord[];
+}
+
+export interface DailySummaryReport {
+  summaryDate: string;
+  generatedAt: string;
+  generatedBy: string;
+  feeCounter: {
+    lastSyncedAt: string;
+    todayCount: number;
+    todayTotal: number;
+    yesterdayCount: number;
+    yesterdayTotal: number;
+    byHeadToday: Array<{ feeHead: string; count: number; total: number }>;
+    unmatchedCount: number;
+    unmatchedReceipts: Array<{
+      id: string;
+      receiptNo: string;
+      rollNo: string;
+      studentName: string;
+      feeHead: string;
+      amount: number;
+      receiptDate: string;
+    }>;
+    unallocatedOrOverpaidCount: number;
+    tombstonedCount: number;
+  };
+  examsAndRevaluation: {
+    openNotificationsCount: number;
+    activeRevaluationWindows: Array<{
+      notificationId: string;
+      notificationTitle: string;
+      courseKey: string;
+      semester: number;
+      releaseDate: string;
+      revaluationEndDate: string;
+      daysRemaining: number;
+      applicationsCount: number;
+      paidCount: number;
+    }>;
+    overdueExamSchedulesCount: number;
+  };
+  studentsAndQuality: {
+    activeStudents: number;
+    discontinuedCount: number;
+    staleClassificationsCount: number;
+    nameMismatchReceiptsCount: number;
+    duplicateGroupsCount: number;
+    missingApaarsCount: number;
+    missingAadhaarCount: number;
+    missingMobileCount: number;
+  };
+  systemHealth: {
+    sessionSecretConfigured: boolean;
+    examFeeApiKeyConfigured: boolean;
+    ollamaConfiguredModel: string;
+    ollamaBaseUrl: string;
+    latestLocalBackupAt: string | null;
+  };
+  recentRuns: AutomationRunRecord[];
+}
+
+
+
 
 
 

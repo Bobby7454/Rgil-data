@@ -703,9 +703,9 @@ export const AddResultModal: React.FC<AddResultModalProps> = ({
             </div>
           </div>
 
-          {semPreview.allAbsent && (
+          {semPreview.allAbsent && defaultAttemptMode === 'Regular' && (
             <div className="px-3 py-2 rounded-sm bg-light-error-container border border-light-error/30 text-light-on-error-container font-body text-body-md">
-              AKNU Rule 3 notice: Every selected paper in Semester {semester} is marked Absent (AB). Saving a regular semester with 0 attended papers will automatically flag this student as <strong>Discontinued</strong>.
+              AKNU Rule 3 notice: Every selected Regular paper in Semester {semester} is marked Absent (AB). Saving a full regular semester with 0 attended papers will automatically flag this student as <strong>Discontinued</strong>.
             </div>
           )}
 

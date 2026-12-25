@@ -5,6 +5,7 @@ export type ExamHubSection =
   | 'candidates'
   | 'fee-ledger'
   | 'acknowledgements'
+  | 'revaluation'
   | 'reports'
   | 'timetables';
 
@@ -18,6 +19,7 @@ export type RouteKey =
   | 'exams/candidates'
   | 'exams/fee-ledger'
   | 'exams/acknowledgements'
+  | 'exams/revaluation'
   | 'exams/reports'
   | 'exams/timetables'
   | 'automation'
@@ -94,6 +96,7 @@ const VALID_EXAM_SECTIONS = new Set<ExamHubSection>([
   'candidates',
   'fee-ledger',
   'acknowledgements',
+  'revaluation',
   'reports',
   'timetables',
 ]);
@@ -128,6 +131,7 @@ const ROUTE_LABELS: Record<RouteKey, string> = {
   'exams/candidates': 'Examinations › Candidates',
   'exams/fee-ledger': 'Examinations › Fee Ledger',
   'exams/acknowledgements': 'Examinations › Acknowledgements',
+  'exams/revaluation': 'Examinations › Revaluation',
   'exams/reports': 'Examinations › Reports',
   'exams/timetables': 'Examinations › Timetables',
   automation: 'Automation & Insights',
@@ -163,6 +167,7 @@ export function isListRouteKey(routeKey: RouteKey): boolean {
     routeKey === 'exams/candidates' ||
     routeKey === 'exams/fee-ledger' ||
     routeKey === 'exams/acknowledgements' ||
+    routeKey === 'exams/revaluation' ||
     routeKey === 'exams/reports' ||
     routeKey === 'exams/timetables' ||
     routeKey === 'corrections' ||

@@ -2,10 +2,12 @@ import crypto from 'node:crypto';
 import type { Express, NextFunction, Request, Response } from 'express';
 import { db, runInTransaction, writeAuditLog } from './db.ts';
 import {
+  recalculateRevaluationApplicationFromAllocations,
+  reconcileOpenNotificationsForFeePush,
+  reconcileRevaluationPaymentsForPush,
   recordNotificationPaymentDelta,
   recordNotificationPaymentDeltaAll,
   recalculateNotificationRegistrationsFromAllocations,
-  reconcileOpenNotificationsForFeePush,
   refreshExamFeeClassifications,
 } from './examNotifications.ts';
 import { courseKeyOf, normProgramme } from '../src/data/aknuCatalog.ts';
@@ -36,6 +38,7 @@ const VALID_EXAM_FEE_HEAD_MAP = new Map<string, { head: ExamFeeHead; defaultType
   ['exam fee', { head: 'Exam Fee', defaultType: 'Regular' }],
   ['ug exam fee', { head: 'UG Exam Fee', defaultType: 'Regular' }],
   ['ug supply fee', { head: 'UG Supply Fee', defaultType: 'Supplementary' }],
+  ['revaluation fee', { head: 'Revaluation Fee', defaultType: 'Revaluation' }],
 ]);
 
 type FeeAuthRequest = Request & {
@@ -158,6 +161,50 @@ function loadActiveAllocationsByFeeId(): Map<string, ExamFeeAllocationSummary[]>
       studentId: String(r.student_id),
       kind: String(r.kind) === 'Supplementary' ? 'Supplementary' : 'Regular',
       semester: Number(r.semester) || 0,
+      allocatedAmount: Number(r.allocated_amount) || 0,
+      matchMode: String(r.match_mode) === 'manual' ? 'manual' : 'auto',
+      allocatedBy: String(r.allocated_by || 'system'),
+      notes: String(r.notes || ''),
+      status: String(r.status) === 'unlinked' ? 'unlinked' : 'active',
+      createdAt: String(r.created_at || ''),
+    });
+    map.set(feeId, list);
+  }
+
+  // Also include Revaluation allocations on Revaluation Fee receipts
+  const revalRows = db
+    .prepare(
+      `SELECT rpa.id, rpa.exam_fee_id, rpa.application_id, rpa.notification_id,
+              en.title AS notification_title, rpa.student_id,
+              ra.semesters_json AS semesters_json,
+              rpa.allocated_amount, rpa.match_mode, rpa.allocated_by, rpa.notes,
+              rpa.status, rpa.created_at
+       FROM revaluation_payment_allocations rpa
+       INNER JOIN revaluation_applications ra ON ra.id = rpa.application_id
+       INNER JOIN exam_notifications en ON en.id = rpa.notification_id
+       INNER JOIN exam_fees ef ON ef.id = rpa.exam_fee_id
+       WHERE rpa.status = 'active' AND en.deleted_at IS NULL AND ef.deleted_at IS NULL
+       ORDER BY rpa.created_at ASC`,
+    )
+    .all() as unknown as Array<Record<string, unknown>>;
+  for (const r of revalRows) {
+    const feeId = String(r.exam_fee_id || '');
+    const list = map.get(feeId) || [];
+    let sems: number[] = [];
+    try {
+      sems = JSON.parse(String(r.semesters_json || '[]')) as number[];
+    } catch {
+      sems = [];
+    }
+    list.push({
+      id: String(r.id),
+      examFeeId: feeId,
+      registrationId: String(r.application_id),
+      notificationId: String(r.notification_id),
+      notificationTitle: String(r.notification_title || ''),
+      studentId: String(r.student_id),
+      kind: 'Revaluation',
+      semester: Number(sems[0]) || 0,
       allocatedAmount: Number(r.allocated_amount) || 0,
       matchMode: String(r.match_mode) === 'manual' ? 'manual' : 'auto',
       allocatedBy: String(r.allocated_by || 'system'),
@@ -395,17 +442,26 @@ function mapDbExamFeeRow(
 
 export function listExamFeeRecords(opts?: {
   includeDeleted?: boolean;
+  feeScope?: 'exam' | 'revaluation' | 'all';
 }): { items: ExamFeeRecord[]; deletedCount: number; lastSynced: string | null } {
   const includeDeleted = opts?.includeDeleted === true;
+  const scope = opts?.feeScope || 'all';
+  const scopeClause =
+    scope === 'exam'
+      ? "fee_type != 'Revaluation'"
+      : scope === 'revaluation'
+        ? "fee_type = 'Revaluation'"
+        : '1=1';
+
   const rows = db
     .prepare(
       includeDeleted
-        ? 'SELECT * FROM exam_fees ORDER BY receipt_date DESC, updated_at DESC'
-        : 'SELECT * FROM exam_fees WHERE deleted_at IS NULL ORDER BY receipt_date DESC, updated_at DESC',
+        ? `SELECT * FROM exam_fees WHERE ${scopeClause} ORDER BY receipt_date DESC, updated_at DESC`
+        : `SELECT * FROM exam_fees WHERE deleted_at IS NULL AND ${scopeClause} ORDER BY receipt_date DESC, updated_at DESC`,
     )
     .all() as unknown as DbExamFeeRow[];
   const delCntRow = db
-    .prepare('SELECT COUNT(*) AS cnt FROM exam_fees WHERE deleted_at IS NOT NULL')
+    .prepare(`SELECT COUNT(*) AS cnt FROM exam_fees WHERE deleted_at IS NOT NULL AND ${scopeClause}`)
     .get() as unknown as { cnt: number };
   const deletedCount = Number(delCntRow?.cnt || 0);
 
@@ -546,7 +602,9 @@ function buildDeletePreviewInternal(rawIds: string[]): {
   preview: ExamFeeDeletePreview;
   targetFeeRows: DbExamFeeRow[];
   activeAllocRows: Array<Record<string, unknown>>;
+  activeRevalAllocRows: Array<Record<string, unknown>>;
   impactedAckRows: Array<Record<string, unknown>>;
+  impactedRevalAckRows: Array<Record<string, unknown>>;
   affectedPairs: Array<{
     notificationId: string;
     notificationTitle: string;
@@ -752,6 +810,49 @@ function buildDeletePreviewInternal(rawIds: string[]): {
     String(targetFeeRows[0].receipt_no || '').trim() ||
     String(targetFeeRows[0].receipt_id || '').trim() ||
     String(targetFeeRows[0].id);
+  // Also inspect isolated Revaluation allocations & acknowledgements if Revaluation receipts are among deletions
+  const activeRevalAllocRows = db
+    .prepare(
+      `SELECT rpa.*, en.title AS notification_title
+       FROM revaluation_payment_allocations rpa
+       INNER JOIN exam_notifications en ON en.id = rpa.notification_id
+       WHERE rpa.exam_fee_id IN (${feePlaceholders})
+         AND rpa.status = 'active'
+         AND en.deleted_at IS NULL`,
+    )
+    .all(...feeIds) as unknown as Array<Record<string, unknown>>;
+
+  const revalAckMap = new Map<string, Record<string, unknown>>();
+  for (const a of activeRevalAllocRows) {
+    const rows = db
+      .prepare(
+        `SELECT ack.*, en.title AS notification_title
+         FROM revaluation_acknowledgements ack
+         INNER JOIN exam_notifications en ON en.id = ack.notification_id
+         WHERE ack.application_id = ? AND ack.status = 'Issued' AND en.deleted_at IS NULL`,
+      )
+      .all(String(a.application_id)) as unknown as Array<Record<string, unknown>>;
+    for (const r of rows) {
+      revalAckMap.set(String(r.id), r);
+    }
+  }
+  const impactedRevalAckRows = Array.from(revalAckMap.values());
+  for (const ra of impactedRevalAckRows) {
+    const sid = String(ra.student_id);
+    const meta = studentMetaById.get(sid);
+    impactedAcknowledgements.push({
+      acknowledgementId: String(ra.id),
+      acknowledgementNo: String(ra.acknowledgement_no || ''),
+      notificationId: String(ra.notification_id || ''),
+      notificationTitle: `${String(ra.notification_title || '')} (Revaluation)`,
+      studentId: sid,
+      rollNo: meta?.regNo || String(ra.roll_no || ''),
+      fullName: meta?.fullName || '',
+      issuedAt: String(ra.issued_at || ''),
+      isPartial: false,
+    });
+  }
+
   const requiresTypedReceiptNo = impactedAcknowledgements.length > 0;
   const expectedConfirmValue =
     targetFeeRows.length === 1 ? firstLabel : `DELETE ${targetFeeRows.length} RECEIPTS`;
@@ -770,7 +871,7 @@ function buildDeletePreviewInternal(rawIds: string[]): {
       paymentRef: r.payment_ref,
       deletedAt: r.deleted_at ? String(r.deleted_at) : null,
     })),
-    affectedAllocationsCount: activeAllocRows.length,
+    affectedAllocationsCount: activeAllocRows.length + activeRevalAllocRows.length,
     affectedStudents,
     impactedAcknowledgements,
     requiresTypedReceiptNo,
@@ -781,7 +882,9 @@ function buildDeletePreviewInternal(rawIds: string[]): {
     preview,
     targetFeeRows,
     activeAllocRows,
+    activeRevalAllocRows,
     impactedAckRows,
+    impactedRevalAckRows,
     affectedPairs,
   };
 }
@@ -803,8 +906,15 @@ export function softDeleteExamFees(params: {
     throw new Error('BAD_REQUEST: A mandatory reason is required to delete fee receipt(s).');
   }
 
-  const { preview, targetFeeRows, activeAllocRows, impactedAckRows, affectedPairs } =
-    buildDeletePreviewInternal(params.ids);
+  const {
+    preview,
+    targetFeeRows,
+    activeAllocRows,
+    activeRevalAllocRows,
+    impactedAckRows,
+    impactedRevalAckRows,
+    affectedPairs,
+  } = buildDeletePreviewInternal(params.ids);
 
   if (preview.requiresTypedReceiptNo) {
     const typed = truncateStr(params.confirmReceiptNo ?? params.confirmText, 120);
@@ -934,6 +1044,60 @@ export function softDeleteExamFees(params: {
           notificationId: nid,
           voidReason,
         });
+      }
+    }
+
+    // Unlink any Revaluation allocations & void impacted Revaluation acknowledgements cleanly
+    if (activeRevalAllocRows.length > 0) {
+      const unlinkRevalStmt = db.prepare(
+        `UPDATE revaluation_payment_allocations
+         SET status = 'unlinked',
+             unlink_reason = ?,
+             unlinked_by = ?,
+             unlinked_at = ?,
+             updated_at = ?
+         WHERE id = ? AND status = 'active'`,
+      );
+      const voidRevalAckStmt = db.prepare(
+        `UPDATE revaluation_acknowledgements
+         SET status = 'Voided',
+             voided_by = ?,
+             voided_at = ?,
+             void_reason = ?
+         WHERE id = ? AND status = 'Issued'`,
+      );
+      const impactedAppIds = new Set<string>();
+      for (const rAlloc of activeRevalAllocRows) {
+        const rLabel =
+          receiptLabelsById.get(String(rAlloc.exam_fee_id)) || String(rAlloc.exam_fee_id);
+        const uInfo = unlinkRevalStmt.run(
+          `Receipt ${rLabel} deleted: ${cleanReason}`.slice(0, 250),
+          params.actor.username,
+          nowIso,
+          nowIso,
+          String(rAlloc.id),
+        );
+        if (Number(uInfo.changes) > 0) unlinkedAllocationsCount++;
+        impactedAppIds.add(String(rAlloc.application_id));
+      }
+      for (const ra of impactedRevalAckRows) {
+        const ackId = String(ra.id);
+        const vReason = `Receipt ${primaryReceiptLabel} deleted: ${cleanReason}`.slice(0, 250);
+        const vInfo = voidRevalAckStmt.run(params.actor.username, nowIso, vReason, ackId);
+        if (Number(vInfo.changes) > 0) {
+          voidedAcknowledgements.push({
+            id: ackId,
+            acknowledgementNo: String(ra.acknowledgement_no || ''),
+            rollNo: String(ra.roll_no || ''),
+            studentId: String(ra.student_id || ''),
+            notificationId: String(ra.notification_id || ''),
+            voidReason: vReason,
+          });
+        }
+        impactedAppIds.add(String(ra.application_id));
+      }
+      for (const appId of impactedAppIds) {
+        recalculateRevaluationApplicationFromAllocations(appId, nowIso);
       }
     }
 
@@ -1104,11 +1268,18 @@ export function restoreExamFee(params: {
       : row.matched_student_id
         ? [row.matched_student_id]
         : [];
-    const openCnt = reconcileOpenNotificationsForFeePush({
-      feeIds: [cleanId],
-      matchedStudentIds,
-      actorUsername: params.actor.username,
-    });
+    const openCnt =
+      String(row.fee_type || '').toLowerCase() === 'revaluation'
+        ? reconcileRevaluationPaymentsForPush({
+            feeIds: [cleanId],
+            matchedStudentIds,
+            actorUsername: params.actor.username,
+          })
+        : reconcileOpenNotificationsForFeePush({
+            feeIds: [cleanId],
+            matchedStudentIds,
+            actorUsername: params.actor.username,
+          });
     if (openCnt === 0) {
       refreshExamFeeClassifications([cleanId]);
     }
@@ -1279,11 +1450,13 @@ export function registerExamFeeRoutes({
         const academicYear = normalizeAcademicYear(truncateStr(item.academic_year, 24), receiptDate);
         const feeTypeRaw = truncateStr(item.fee_type, 24).toLowerCase();
         const feeType: ExamFeeType =
-          feeTypeRaw === 'supplementary'
-            ? 'Supplementary'
-            : feeTypeRaw === 'regular'
-              ? 'Regular'
-              : headSpec.defaultType;
+          feeTypeRaw === 'revaluation'
+            ? 'Revaluation'
+            : feeTypeRaw === 'supplementary'
+              ? 'Supplementary'
+              : feeTypeRaw === 'regular'
+                ? 'Regular'
+                : headSpec.defaultType;
 
         const parsedAmount = Number(item.amount);
         const amount = Number.isFinite(parsedAmount) && parsedAmount >= 0
@@ -1424,17 +1597,33 @@ export function registerExamFeeRoutes({
       let reconciledNotifications = 0;
       if (toUpsert.size > 0) {
         try {
-          const upsertedFeeIds: string[] = [];
-          const matchedStudentIds: string[] = [];
+          const examFeeIds: string[] = [];
+          const examStudentIds: string[] = [];
+          const revalFeeIds: string[] = [];
+          const revalStudentIds: string[] = [];
           for (const row of toUpsert.values()) {
-            upsertedFeeIds.push(row.id);
-            if (row.matchedStudentId) matchedStudentIds.push(row.matchedStudentId);
+            if (row.feeType === 'Revaluation') {
+              revalFeeIds.push(row.id);
+              if (row.matchedStudentId) revalStudentIds.push(row.matchedStudentId);
+            } else {
+              examFeeIds.push(row.id);
+              if (row.matchedStudentId) examStudentIds.push(row.matchedStudentId);
+            }
           }
-          reconciledNotifications = reconcileOpenNotificationsForFeePush({
-            feeIds: upsertedFeeIds,
-            matchedStudentIds,
-            actorUsername: source,
-          });
+          if (examFeeIds.length > 0) {
+            reconciledNotifications += reconcileOpenNotificationsForFeePush({
+              feeIds: examFeeIds,
+              matchedStudentIds: examStudentIds,
+              actorUsername: source,
+            });
+          }
+          if (revalFeeIds.length > 0) {
+            reconciledNotifications += reconcileRevaluationPaymentsForPush({
+              feeIds: revalFeeIds,
+              matchedStudentIds: revalStudentIds,
+              actorUsername: source,
+            });
+          }
         } catch {
           // Non-fatal: receipts are saved and can be reconciled manually
         }
@@ -1464,7 +1653,24 @@ export function registerExamFeeRoutes({
     try {
       const includeDeleted =
         req.query.include_deleted === '1' || req.query.include_deleted === 'true';
-      const { items, deletedCount, lastSynced } = listExamFeeRecords({ includeDeleted });
+      const qType = truncateStr(req.query.fee_type, 24);
+      const qHead = truncateStr(req.query.fee_head, 60);
+      const includeReval =
+        req.query.include_revaluation === '1' ||
+        req.query.include_revaluation === 'true' ||
+        qType.toLowerCase() === 'revaluation' ||
+        qHead.toLowerCase() === 'revaluation fee';
+      const feeScope: 'exam' | 'revaluation' | 'all' =
+        qType.toLowerCase() === 'revaluation' || qHead.toLowerCase() === 'revaluation fee'
+          ? 'revaluation'
+          : includeReval
+            ? 'all'
+            : 'exam';
+
+      const { items, deletedCount, lastSynced } = listExamFeeRecords({
+        includeDeleted,
+        feeScope,
+      });
       const qRoll = cleanFeeRollNo(req.query.roll_no);
       const qCourseRaw = truncateStr(req.query.course, 80);
       const qCourseKey = qCourseRaw && qCourseRaw.toLowerCase() !== 'all' && qCourseRaw.toLowerCase() !== 'all courses'
@@ -1476,8 +1682,6 @@ export function registerExamFeeRoutes({
         : '';
       const qAyRaw = truncateStr(req.query.academic_year, 24);
       const qAy = qAyRaw && qAyRaw.toLowerCase() !== 'all' ? normalizeAcademicYear(qAyRaw) : '';
-      const qType = truncateStr(req.query.fee_type, 24);
-      const qHead = truncateStr(req.query.fee_head, 60);
       const qDateFrom = normalizeFeeDateIso(req.query.date_from);
       const qDateTo = normalizeFeeDateIso(req.query.date_to);
       const qSearch = truncateStr(req.query.search, 120).toLowerCase();
@@ -1515,7 +1719,10 @@ export function registerExamFeeRoutes({
 
   app.get('/api/exam-fees/summary', requireAuth, requirePermission('canView'), (_req: Request, res: Response) => {
     try {
-      const { items, lastSynced } = listExamFeeRecords({ includeDeleted: false });
+      const { items, lastSynced } = listExamFeeRecords({
+        includeDeleted: false,
+        feeScope: 'exam',
+      });
       let totalAmount = 0;
       let regularAmount = 0;
       let regularCount = 0;

@@ -8,6 +8,7 @@ import {
   classifyAttemptMode,
   decodeRegNo,
   evaluateStudentDiscontinuation,
+  foldAknuRowsToPapers,
   releaseGroupLabel,
   totalSemestersForCourse,
   type AknuIncomingRow,
@@ -170,6 +171,7 @@ function downloadLookupCsv(regNo: string, cards: ReleaseCard[]) {
 export const FetchAknuView: React.FC = () => {
   const {
     activeStudents,
+    results,
     cohortProgressMap,
     syncLogs,
     aknuJob,
@@ -451,40 +453,29 @@ export const FetchAknuView: React.FC = () => {
 
   const liveRule9Eval = useMemo(() => {
     if (!lookupData) return null;
-    const mappedPapers: PaperResultRecord[] = (lookupData.parsed.rows || [])
-      .filter((r) => r.semester && r.semester >= 1)
-      .map((r, idx) => {
-        const cat = classifyGrade(r.grade);
-        const up = r.grade.trim().toUpperCase();
-        const isAb = up === 'AB' || up === 'ABS' || up === 'ABSENT';
-        return {
-          id: `live-${idx}`,
-          studentId: lookupReg,
-          regNo: lookupReg,
-          studentName: lookupData.parsed.name || '',
-          course: decodedLive.courseDisplay || 'LL.B. (3-Year)',
-          semester: r.semester || 1,
-          session: r.session || '',
-          paperCode: `P${r.order || idx + 1}`,
-          subject: r.subjectName,
-          internalMarks: 0,
-          externalMarks: 0,
-          totalMarks: 0,
-          credits: r.credits || 6,
-          grade: r.grade,
-          status: isAb ? 'AB' : cat === 'pass' ? 'Pass' : 'Fail',
-          clearedThrough: cat === 'pass' ? 'Regular' : 'Not cleared',
-          clearedDate: r.date || '',
-          attempts: 1,
-        };
-      });
     const existingStu = activeStudents.find((s) => s.regNo === lookupReg);
     const liveCourse = existingStu?.course || decodedLive.courseDisplay || 'LL.B. (3-Year)';
     const liveBatch = existingStu?.batch || decodedLive.batchLabel || '';
+    const existingPapers = results.filter(
+      (r) => r.regNo === lookupReg || (existingStu && r.studentId === existingStu.id),
+    );
+    const studentId = existingStu?.id || lookupReg;
+    const folded = foldAknuRowsToPapers(
+      studentId,
+      lookupReg,
+      lookupData.parsed.name || existingStu?.fullName || '',
+      liveCourse,
+      liveBatch,
+      lookupData.parsed.rows || [],
+      existingPapers,
+    );
+    const mergedMap = new Map(existingPapers.map((p) => [p.id, p]));
+    for (const p of folded.papers) mergedMap.set(p.id, p);
+    const mergedLivePapers = Array.from(mergedMap.values());
     const cohort = cohortProgressMap.get(canonicalCohortKey(liveCourse, liveBatch, lookupReg));
-    return evaluateStudentDiscontinuation(mappedPapers, {
+    return evaluateStudentDiscontinuation(mergedLivePapers, {
       isRegularBatchCheck: singleRegularCheck,
-      fetchNotFound: (lookupData.parsed.rows || []).length === 0,
+      fetchNotFound: (lookupData.parsed.rows || []).length === 0 && existingPapers.length === 0,
       cohortCompletedSemester: cohort?.completedSemester,
       cohortPublishedSemesters: cohort?.publishedSemesters,
       batchLabel: liveBatch,
@@ -492,7 +483,7 @@ export const FetchAknuView: React.FC = () => {
       readmittedSemester: existingStu?.readmittedSemester || 0,
       allowZeroPaperCohortCheck: singleRegularCheck,
     });
-  }, [activeStudents, cohortProgressMap, decodedLive.batchLabel, decodedLive.courseDisplay, lookupData, lookupReg, singleRegularCheck]);
+  }, [activeStudents, cohortProgressMap, decodedLive.batchLabel, decodedLive.courseDisplay, lookupData, lookupReg, results, singleRegularCheck]);
 
   const clearedSubjectsCount = useMemo(
     () => subjectSummaries.filter((s) => Boolean(s.cleared)).length,

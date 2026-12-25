@@ -55,6 +55,7 @@ import {
   computeCohortProgressMap,
   courseKeyOf,
   evaluateStudentDiscontinuation,
+  normalizeResultDateIso,
   normProgramme,
   totalSemestersForCourse,
 } from './src/data/aknuCatalog.ts';
@@ -64,6 +65,20 @@ import {
 } from './server/examTimetableParser.ts';
 import { registerExamFeeRoutes } from './server/examFees.ts';
 import {
+  autoLinkUnmatchedFeesToStudents,
+  buildAndSaveDailySummary,
+  getAutomationRunById,
+  getAutomationSettings,
+  listAutomationRuns,
+  recordAutomationRun,
+  runWholeSoftwareAutoCheck,
+  startAutomationScheduler,
+  undoAutomationRun,
+  updateAutomationSettings,
+  type AutomationRunItemInput,
+} from './server/automationHub.ts';
+import {
+  ensureAutoRevaluationFromResults,
   recomputeBatchSemesterProgress,
   registerExamNotificationRoutes,
 } from './server/examNotifications.ts';
@@ -301,6 +316,13 @@ function sanitizeResultRecord(raw: Record<string, unknown>, actorId: string): Re
     status,
     clearedThrough: truncateStr(raw.clearedThrough || 'Not cleared', 40),
     clearedDate: truncateStr(raw.clearedDate || 'Not cleared', 32),
+    ...(normalizeResultDateIso(raw.resultDate as string) || normalizeResultDateIso(raw.clearedDate as string)
+      ? {
+          resultDate:
+            normalizeResultDateIso(raw.resultDate as string) ||
+            normalizeResultDateIso(raw.clearedDate as string),
+        }
+      : {}),
     attempts: Math.max(1, Number(raw.attempts) || 1),
     history: truncateStr(raw.history, 240),
     gradePoint: Number(raw.gradePoint) || 0,
@@ -460,12 +482,12 @@ function reconcileCohortDiscontinuations(
   );
 
   const updates: Record<string, unknown>[] = [];
+  const restored: Record<string, unknown>[] = [];
 
   for (const s of parsedStudents) {
     const status = String(s.status || '');
     if (
       s.deleted ||
-      status === 'Discontinued' ||
       status === 'Final' ||
       Boolean(s.statusManuallyEdited) ||
       String(s.transferStatus || '') === 'Transferred Out'
@@ -479,7 +501,6 @@ function reconcileCohortDiscontinuations(
     const batch = String(s.batch || '');
     const cKey = canonicalCohortKey(course, batch, regNo);
     const cohort = cKey ? cohortMap.get(cKey) : undefined;
-    if (!cohort || cohort.completedSemester <= 0) continue;
 
     const byId = stuId ? papersByStudentId.get(stuId) || [] : [];
     const byReg = regNo ? papersByRegNo.get(regNo.trim().toUpperCase()) || [] : [];
@@ -489,6 +510,42 @@ function reconcileCohortDiscontinuations(
         : byId.length > 0
           ? byId
           : byReg;
+
+    if (status === 'Discontinued') {
+      const reason = String(s.discontinuedReason || '');
+      const isAutoAllAbsentReason = reason.startsWith(
+        'Discontinued — Marked AB in all papers for Sem ',
+      );
+      if (!isAutoAllAbsentReason || stuPapers.length === 0) continue;
+      const evalCheck = evaluateStudentDiscontinuation(stuPapers, {
+        cohortCompletedSemester: cohort?.completedSemester,
+        cohortPublishedSemesters: cohort?.publishedSemesters,
+        batchLabel: batch,
+        totalSemesters: Number(s.totalSemesters) || totalSemestersForCourse(course),
+        readmittedSemester: Number(s.readmittedSemester) || 0,
+        allowZeroPaperCohortCheck: false,
+      });
+      if (!evalCheck.discontinued && evalCheck.rule9EligibleSemesters.length > 0) {
+        const hasArrears =
+          Number(s.arrearsCount || 0) > 0 || stuPapers.some((p) => p.status !== 'Pass');
+        const totalSems = Number(s.totalSemesters) || totalSemestersForCourse(course);
+        const semCount = new Set(stuPapers.map((p) => p.semester)).size;
+        const restoredStatus = hasArrears
+          ? 'Arrears'
+          : semCount >= totalSems
+            ? 'Final'
+            : 'Provisional';
+        restored.push({
+          ...s,
+          status: restoredStatus,
+          discontinuedReason: '',
+          discontinuedSemester: 0,
+        });
+      }
+      continue;
+    }
+
+    if (!cohort || cohort.completedSemester <= 0) continue;
 
     const hasBeenAknuSynced = /synced from aknu|discontinued check/i.test(
       String(s.lastSynced || ''),
@@ -514,14 +571,17 @@ function reconcileCohortDiscontinuations(
     }
   }
 
-  if (updates.length === 0) return 0;
+  if (updates.length === 0 && restored.length === 0) return 0;
 
   const actorId = actor?.id || 'system';
   runInTransaction(() => {
     for (const u of updates) {
       upsertStudentRow(u, actorId);
     }
-    if (actor) {
+    for (const r of restored) {
+      upsertStudentRow(r, actorId);
+    }
+    if (updates.length > 0 && actor) {
       writeAuditLog({
         actorId: actor.id,
         actorUsername: actor.username,
@@ -535,39 +595,28 @@ function reconcileCohortDiscontinuations(
         ipAddress: ipAddress || null,
       });
     }
+    if (restored.length > 0) {
+      writeAuditLog({
+        actorId: actor?.id || 'system',
+        actorUsername: actor?.username || 'system',
+        actorRole: actor?.role || 'system',
+        action: 'AUTO_RESTORED_RULE9_FALSE_POSITIVE',
+        target: `${restored.length} student(s)`,
+        details: `Restored ${restored.length} student(s) falsely auto-flagged Discontinued for an earlier all-AB semester despite attending later semesters: ${restored
+          .slice(0, 5)
+          .map((r) => `${String(r.fullName || r.regNo)} (${String(r.regNo)})`)
+          .join(', ')}${restored.length > 5 ? '…' : ''}.`,
+        ipAddress: ipAddress || null,
+      });
+    }
   });
 
-  return updates.length;
+  return updates.length + restored.length;
 }
 
-const SHORT_MONTH_MAP: Record<string, string> = {
-  jan: '01', feb: '02', mar: '03', apr: '04', may: '05', jun: '06',
-  jul: '07', aug: '08', sep: '09', sept: '09', oct: '10', nov: '11', dec: '12',
-};
-
 function parseExactResultDateIso(raw: unknown): string | null {
-  const s = String(raw || '').trim();
-  if (!s) return null;
-  if (/^\d{4}-\d{2}-\d{2}$/.test(s)) return s;
-  const dmy = /^(\d{1,2})[-/.](\d{1,2})[-/.](20\d{2})$/.exec(s);
-  if (dmy) {
-    const dd = dmy[1].padStart(2, '0');
-    const mm = dmy[2].padStart(2, '0');
-    const yyyy = dmy[3];
-    if (Number(mm) >= 1 && Number(mm) <= 12 && Number(dd) >= 1 && Number(dd) <= 31) {
-      return `${yyyy}-${mm}-${dd}`;
-    }
-  }
-  const dMonY = /^(\d{1,2})\s+([A-Za-z]{3,9})[,\s]+(20\d{2})$/.exec(s);
-  if (dMonY) {
-    const dd = dMonY[1].padStart(2, '0');
-    const monKey = dMonY[2].toLowerCase().slice(0, 4);
-    const mm = SHORT_MONTH_MAP[monKey] || SHORT_MONTH_MAP[monKey.slice(0, 3)];
-    if (mm && Number(dd) >= 1 && Number(dd) <= 31) {
-      return `${dMonY[3]}-${mm}-${dd}`;
-    }
-  }
-  return null;
+  const iso = normalizeResultDateIso(raw == null ? '' : String(raw));
+  return iso || null;
 }
 
 function autoLinkExamSchedulesFromResults(
@@ -668,7 +717,7 @@ function syncPendingExamsFromStoredResults(
   const entries: Array<{ course: string; batch: string; semester: number; candidateDateIso: string | null }> = [];
 
   const checkResultsStmt = db.prepare(
-    `SELECT COUNT(r.id) AS cnt, MIN(substr(r.created_at, 1, 10)) AS first_saved_date
+    `SELECT r.data_json, substr(r.created_at, 1, 10) AS saved_date
      FROM results r
      INNER JOIN students s ON (r.student_id = s.id OR r.reg_no = s.reg_no)
      WHERE s.deleted = 0
@@ -679,19 +728,35 @@ function syncPendingExamsFromStoredResults(
 
   for (const exam of pendingRows) {
     if (idSet && !idSet.has(exam.id)) continue;
-    const hit = checkResultsStmt.get(exam.course, exam.batch, Number(exam.semester)) as unknown as
-      | { cnt: number; first_saved_date: string | null }
-      | undefined;
-    if (hit && Number(hit.cnt) > 0) {
-      const savedDate =
-        hit.first_saved_date && /^\d{4}-\d{2}-\d{2}$/.test(hit.first_saved_date)
-          ? hit.first_saved_date
-          : null;
+    const rows = checkResultsStmt.all(exam.course, exam.batch, Number(exam.semester)) as unknown as Array<{
+      data_json: string;
+      saved_date: string | null;
+    }>;
+    if (rows.length > 0) {
+      const lastExam = String(exam.last_exam_date || '');
+      let earliestOfficial: string | null = null;
+      let earliestSaved: string | null = null;
+      for (const rr of rows) {
+        let parsed: { resultDate?: string; clearedDate?: string } = {};
+        try {
+          parsed = JSON.parse(rr.data_json || '{}') as { resultDate?: string; clearedDate?: string };
+        } catch {
+          parsed = {};
+        }
+        const official =
+          parseExactResultDateIso(parsed.resultDate) || parseExactResultDateIso(parsed.clearedDate);
+        if (official && (!lastExam || official >= lastExam)) {
+          if (!earliestOfficial || official < earliestOfficial) earliestOfficial = official;
+        }
+        if (rr.saved_date && /^\d{4}-\d{2}-\d{2}$/.test(rr.saved_date) && (!lastExam || rr.saved_date >= lastExam)) {
+          if (!earliestSaved || rr.saved_date < earliestSaved) earliestSaved = rr.saved_date;
+        }
+      }
       entries.push({
         course: exam.course,
         batch: exam.batch,
         semester: Number(exam.semester),
-        candidateDateIso: savedDate,
+        candidateDateIso: earliestOfficial || earliestSaved,
       });
     }
   }
@@ -2280,7 +2345,20 @@ async function startServer(): Promise<void> {
           ipAddress: extractClientIp(req),
         });
       });
-      res.status(201).json({ ok: true, student: sanitized });
+      let autoLinkedFees = 0;
+      try {
+        if (getAutomationSettings().prefs.autoLinkFeesOnStudentSave) {
+          autoLinkedFees = autoLinkUnmatchedFeesToStudents({
+            triggerSource: 'student_add',
+            actorUsername: actor.username,
+            onlyRegNos: [String(sanitized.regNo || '')],
+            ipAddress: extractClientIp(req),
+          }).linkedCount;
+        }
+      } catch {
+        // non-fatal automation safeguard
+      }
+      res.status(201).json({ ok: true, student: sanitized, autoLinkedFees });
     } catch (err) {
       res.status(400).json({ ok: false, error: err instanceof Error ? err.message : 'Invalid student payload.' });
     }
@@ -2372,7 +2450,20 @@ async function startServer(): Promise<void> {
           ipAddress: extractClientIp(req),
         });
       });
-      res.json({ ok: true, student: sanitized });
+      let autoLinkedFees = 0;
+      try {
+        if (getAutomationSettings().prefs.autoLinkFeesOnStudentSave) {
+          autoLinkedFees = autoLinkUnmatchedFeesToStudents({
+            triggerSource: 'student_update',
+            actorUsername: actor.username,
+            onlyRegNos: [String(sanitized.regNo || '')],
+            ipAddress: extractClientIp(req),
+          }).linkedCount;
+        }
+      } catch {
+        // non-fatal automation safeguard
+      }
+      res.json({ ok: true, student: sanitized, autoLinkedFees });
     } catch (err) {
       res.status(400).json({ ok: false, error: err instanceof Error ? err.message : 'Invalid student update.' });
     }
@@ -2428,6 +2519,19 @@ async function startServer(): Promise<void> {
           ),
         ),
       );
+      const beforeById = new Map<string, Record<string, unknown>>();
+      const selectBeforeStmt = db.prepare('SELECT id, data_json FROM students WHERE id = ?');
+      for (const s of sanitizedList) {
+        const row = selectBeforeStmt.get(String(s.id)) as unknown as { id: string; data_json: string } | undefined;
+        if (row?.data_json) {
+          try {
+            beforeById.set(String(s.id), JSON.parse(row.data_json) as Record<string, unknown>);
+          } catch {
+            // ignore malformed snapshot
+          }
+        }
+      }
+      const batchReason = truncateStr(body.reason || 'Data correction / standardization', 240);
       runInTransaction(() => {
         for (const s of sanitizedList) {
           upsertStudentRow(s, actor.id);
@@ -2438,11 +2542,41 @@ async function startServer(): Promise<void> {
           actorRole: actor.role,
           action: 'STUDENTS_BATCH_EDITED',
           target: `${sanitizedList.length} records`,
-          details: truncateStr(body.reason || 'Data correction / standardization', 240),
+          details: batchReason,
           ipAddress: extractClientIp(req),
         });
       });
-      res.json({ ok: true, count: sanitizedList.length });
+      let automationRunId: string | null = null;
+      try {
+        const journalItems: AutomationRunItemInput[] = [];
+        for (const s of sanitizedList) {
+          const prev = beforeById.get(String(s.id));
+          if (!prev) continue;
+          journalItems.push({
+            entityType: 'student',
+            entityId: String(s.id),
+            entityLabel: `${String(s.regNo || '')} · ${String(s.fullName || '')}`,
+            actionLabel: batchReason,
+            beforeData: prev,
+            afterData: s,
+          });
+        }
+        if (journalItems.length > 0) {
+          const run = recordAutomationRun({
+            jobKey: 'batch_student_edit',
+            title: batchReason,
+            triggerSource: 'batch_edit',
+            actorUsername: actor.username,
+            summary: `Updated ${journalItems.length} student record(s): ${batchReason}`,
+            items: journalItems,
+            ipAddress: extractClientIp(req),
+          });
+          automationRunId = run?.id ?? null;
+        }
+      } catch {
+        // non-fatal journal recording
+      }
+      res.json({ ok: true, count: sanitizedList.length, automationRunId });
     } catch (err) {
       res.status(400).json({ ok: false, error: err instanceof Error ? err.message : 'Batch edit failed.' });
     }
@@ -2479,7 +2613,20 @@ async function startServer(): Promise<void> {
           ipAddress: extractClientIp(req),
         });
       });
-      res.json({ ok: true, count: sanitizedList.length });
+      let autoLinkedFees = 0;
+      try {
+        if (getAutomationSettings().prefs.autoLinkFeesOnStudentSave) {
+          autoLinkedFees = autoLinkUnmatchedFeesToStudents({
+            triggerSource: 'student_bulk_import',
+            actorUsername: actor.username,
+            onlyRegNos: sanitizedList.map((s) => String(s.regNo || '')).filter(Boolean),
+            ipAddress: extractClientIp(req),
+          }).linkedCount;
+        }
+      } catch {
+        // non-fatal automation safeguard
+      }
+      res.json({ ok: true, count: sanitizedList.length, autoLinkedFees });
     } catch (err) {
       res.status(400).json({ ok: false, error: err instanceof Error ? err.message : 'Bulk student import failed.' });
     }
@@ -2537,7 +2684,7 @@ async function startServer(): Promise<void> {
             course: String(sanitizedStudent.course || ''),
             batch: String(sanitizedStudent.batch || ''),
             semester: Number(p.semester) || 0,
-            candidateDateIso: parseExactResultDateIso(p.clearedDate),
+            candidateDateIso: parseExactResultDateIso(p.resultDate) || parseExactResultDateIso(p.clearedDate),
           })),
           actor,
           extractClientIp(req),
@@ -2607,7 +2754,7 @@ async function startServer(): Promise<void> {
               course: stuInfo.course,
               batch: stuInfo.batch,
               semester: Number(p.semester) || 0,
-              candidateDateIso: parseExactResultDateIso(p.clearedDate),
+              candidateDateIso: parseExactResultDateIso(p.resultDate) || parseExactResultDateIso(p.clearedDate),
             });
           }
         }
@@ -2669,7 +2816,7 @@ async function startServer(): Promise<void> {
             course: String(sanitizedStudent.course || ''),
             batch: String(sanitizedStudent.batch || ''),
             semester: Number(p.semester) || 0,
-            candidateDateIso: parseExactResultDateIso(p.clearedDate),
+            candidateDateIso: parseExactResultDateIso(p.resultDate) || parseExactResultDateIso(p.clearedDate),
           })),
           actor,
           extractClientIp(req),
@@ -2686,12 +2833,45 @@ async function startServer(): Promise<void> {
           ipAddress: extractClientIp(req),
         });
       });
+      let autoRevalOpened = 0;
+      try {
+        const stuCKey = courseKeyOf(String(sanitizedStudent.course || ''), String(sanitizedStudent.regNo || ''));
+        if (stuCKey === 'LLB' || stuCKey === 'BALLB') {
+          const rvEntries = sanitizedPapers
+            .map((p) => {
+              const rDate =
+                parseExactResultDateIso(p.resultDate) || parseExactResultDateIso(p.clearedDate) || '';
+              return {
+                courseKey: stuCKey,
+                semester: Number(p.semester) || 0,
+                sessionLabel: String(p.session || ''),
+                resultDate: rDate,
+              };
+            })
+            .filter((e) => e.semester >= 1 && Boolean(e.resultDate));
+          if (rvEntries.length > 0) {
+            const rvRes = ensureAutoRevaluationFromResults({
+              entries: rvEntries,
+              actorUsername: actor.username,
+            });
+            autoRevalOpened = rvRes.created + rvRes.updated;
+          }
+        }
+      } catch {
+        // non-fatal safeguard
+      }
       try {
         recomputeBatchSemesterProgress(actor.username);
       } catch {
         // non-fatal safeguard
       }
-      res.json({ ok: true, savedPapers: savedCount, protectedPapers: protectedCount, autoLinkedExams });
+      res.json({
+        ok: true,
+        savedPapers: savedCount,
+        protectedPapers: protectedCount,
+        autoLinkedExams,
+        autoRevalOpened,
+      });
     } catch (err) {
       res.status(400).json({ ok: false, error: err instanceof Error ? err.message : 'Failed to save AKNU data.' });
     }
@@ -5467,6 +5647,118 @@ async function startServer(): Promise<void> {
     }
   });
 
+  // --- Automated Management Hub, Action & Undo Journal, Shared Settings & Daily Briefing ---
+
+  app.get('/api/automation/summary', requireAuth, requirePermission('canView'), (req: AuthenticatedRequest, res: Response) => {
+    try {
+      const force = req.query.refresh === '1' || req.query.refresh === 'true';
+      const summary = buildAndSaveDailySummary(req.authUser?.username || 'staff', force);
+      res.json({ ok: true, summary });
+    } catch (err) {
+      res.status(500).json({
+        ok: false,
+        error: err instanceof Error ? err.message : 'Failed to build daily summary.',
+      });
+    }
+  });
+
+  app.get('/api/automation/runs', requireAuth, requirePermission('canView'), (req: Request, res: Response) => {
+    try {
+      const limit = Number(req.query.limit) || 30;
+      const runs = listAutomationRuns(limit);
+      res.json({ ok: true, runs });
+    } catch (err) {
+      res.status(500).json({
+        ok: false,
+        error: err instanceof Error ? err.message : 'Failed to load automation runs.',
+      });
+    }
+  });
+
+  app.get('/api/automation/runs/:id', requireAuth, requirePermission('canView'), (req: Request, res: Response) => {
+    try {
+      const run = getAutomationRunById(sanitizeId(req.params.id), true);
+      if (!run) {
+        res.status(404).json({ ok: false, error: 'Automation run not found.' });
+        return;
+      }
+      res.json({ ok: true, run });
+    } catch (err) {
+      res.status(500).json({
+        ok: false,
+        error: err instanceof Error ? err.message : 'Failed to load automation run details.',
+      });
+    }
+  });
+
+  app.post('/api/automation/run-check', requireAuth, requirePermission('canEdit'), (req: AuthenticatedRequest, res: Response) => {
+    try {
+      const result = runWholeSoftwareAutoCheck({
+        triggerSource: 'manual',
+        actorUsername: req.authUser!.username,
+        ipAddress: extractClientIp(req),
+      });
+      res.json({ ok: true, ...result });
+    } catch (err) {
+      res.status(500).json({
+        ok: false,
+        error: err instanceof Error ? err.message : 'Failed to execute automatic check.',
+      });
+    }
+  });
+
+  app.post('/api/automation/runs/:id/undo', requireAuth, requirePermission('canEdit'), (req: AuthenticatedRequest, res: Response) => {
+    try {
+      const body = (req.body || {}) as { reason?: string };
+      const out = undoAutomationRun({
+        runId: sanitizeId(req.params.id),
+        actorUsername: req.authUser!.username,
+        reason: body.reason,
+        ipAddress: extractClientIp(req),
+      });
+      res.json(out);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Failed to undo automation run.';
+      const status = msg.startsWith('NOT_FOUND:') ? 404 : msg.startsWith('CONFLICT:') ? 409 : 400;
+      res.status(status).json({
+        ok: false,
+        error: msg.replace(/^(NOT_FOUND|CONFLICT):\s*/, ''),
+      });
+    }
+  });
+
+  app.get('/api/automation/settings', requireAuth, requirePermission('canView'), (_req: Request, res: Response) => {
+    try {
+      res.json({ ok: true, settings: getAutomationSettings() });
+    } catch (err) {
+      res.status(500).json({
+        ok: false,
+        error: err instanceof Error ? err.message : 'Failed to load automation settings.',
+      });
+    }
+  });
+
+  app.put('/api/automation/settings', requireAuth, requirePermission('canEdit'), (req: AuthenticatedRequest, res: Response) => {
+    try {
+      const body = (req.body || {}) as {
+        prefs?: Record<string, unknown>;
+        scholarshipRules?: Record<string, unknown>;
+      };
+      const settings = updateAutomationSettings({
+        prefs: body.prefs as Record<string, unknown> | undefined,
+        scholarshipRules: body.scholarshipRules as Record<string, unknown> | undefined,
+        actorUsername: req.authUser!.username,
+        ipAddress: extractClientIp(req),
+      });
+      res.json({ ok: true, settings });
+    } catch (err) {
+      res.status(400).json({
+        ok: false,
+        error: err instanceof Error ? err.message : 'Failed to update automation settings.',
+      });
+    }
+  });
+
   // Explicit JSON error handler for malformed JSON payloads and /api/* errors
   app.use('/api', (err: unknown, _req: Request, res: Response, _next: NextFunction) => {
     const status =
@@ -5561,6 +5853,7 @@ async function startServer(): Promise<void> {
     if (process.env.OLLAMA_WARMUP !== '0') {
       void warmUpOllamaModel();
     }
+    startAutomationScheduler();
   });
 }
 

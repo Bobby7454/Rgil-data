@@ -189,7 +189,9 @@ const SAFE_MODEL_RE = /^[a-zA-Z0-9._:/-]{1,80}$/;
 const SAFE_KEEP_ALIVE_RE = /^(-1|0|\d+(?:ms|s|m|h))$/;
 
 function resolveBaseUrl(): string {
-  const raw = String(process.env.OLLAMA_BASE_URL || 'http://127.0.0.1:11434').trim();
+  const raw = String(
+    process.env.OLLAMA_BASE_URL || process.env.OLLAMA_URL || 'http://127.0.0.1:11434',
+  ).trim();
   try {
     const parsed = new URL(raw);
     if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
@@ -202,8 +204,8 @@ function resolveBaseUrl(): string {
 }
 
 const DEFAULT_MODEL = (() => {
-  const envModel = String(process.env.OLLAMA_MODEL || 'qwen3.5:4b').trim();
-  return SAFE_MODEL_RE.test(envModel) ? envModel : 'qwen3.5:4b';
+  const envModel = String(process.env.OLLAMA_MODEL || 'qwen3.5:9b').trim();
+  return SAFE_MODEL_RE.test(envModel) ? envModel : 'qwen3.5:9b';
 })();
 
 const PREFERRED_EMBED_MODELS = [
@@ -372,9 +374,14 @@ export function formatOllamaErrorMessage(kind: OllamaErrorKind, modelName?: stri
 
 export const RECOMMENDED_LOCAL_MODELS = [
   {
+    name: 'qwen3.5:9b',
+    sizeLabel: '~6.6 GB',
+    note: 'Default RGIL Ubuntu server model — higher accuracy for complex queries & parsing',
+  },
+  {
     name: 'qwen3.5:4b',
     sizeLabel: '~2.7 GB',
-    note: 'Default RGIL model — strong reasoning & JSON accuracy on CPU/low-VRAM',
+    note: 'Lighter fallback — faster on lower-RAM / CPU-only machines',
   },
   {
     name: 'llama3.2:3b',
@@ -417,7 +424,7 @@ export function getLocalLlmConfig(): LocalLlmConfig {
 export function setActiveLocalLlmModel(modelName: string): string {
   const cleaned = String(modelName || '').trim();
   if (!cleaned || !SAFE_MODEL_RE.test(cleaned)) {
-    throw new Error('Invalid local model name. Use standard Ollama model tags like qwen3.5:4b.');
+    throw new Error('Invalid local model name. Use standard Ollama model tags like qwen3.5:9b.');
   }
   activeModelOverride = cleaned;
   cachedStatusEntry = null;

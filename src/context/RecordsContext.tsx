@@ -20,6 +20,7 @@ import {
   formatBatchForStartYear,
   gradeFromMarks,
   gradePointForLetter,
+  normalizeResultDateIso,
   normKey,
   normProgramme,
   parseBatchSpan,
@@ -33,6 +34,9 @@ import {
 import type {
   AuditLogRecord,
   AuthUser,
+  AutomationPrefsConfig,
+  AutomationRunRecord,
+  AutomationSettingsPayload,
   BatchAdvanceCandidate,
   BatchSemesterProgressRecord,
   BulkPhotoInvalidItem,
@@ -41,6 +45,7 @@ import type {
   BulkPhotoUploadResult,
   CandidatePaymentExplanationPayload,
   CohortSummary,
+  DailySummaryReport,
   ExamAcknowledgementRecord,
   ExamFeeDeletePreview,
   ExamFeeDeleteResult,
@@ -68,8 +73,14 @@ import type {
   ReadmissionCorrectionRecord,
   ReadmissionHistoryRecord,
   ReconcilePreviewResult,
+  RevaluationAcknowledgementRecord,
+  RevaluationApplicationRecord,
+  RevaluationApplicationStatus,
+  RevaluationDashboardResponse,
+  RevaluationExamEligibilityItem,
   SavedReadmissionOrder,
   SavedReadmissionOrderEntry,
+  SharedScholarshipRulesConfig,
   StudentRecord,
   StudentStatus,
   SyncLogRecord,
@@ -676,6 +687,70 @@ interface RecordsContextValue {
     adjId: string,
     reason?: string,
   ) => Promise<void>;
+  fetchRevaluationExams: () => Promise<RevaluationExamEligibilityItem[]>;
+  detectRevaluationFromAknuResults: () => Promise<{
+    created: number;
+    updated: number;
+    notificationIds: string[];
+  }>;
+  fetchRevaluationDashboard: (
+    notificationId: string,
+    options?: { includeHidden?: boolean },
+  ) => Promise<RevaluationDashboardResponse>;
+  saveRevaluationApplication: (
+    notificationId: string,
+    input: {
+      studentId?: string;
+      rollNo?: string;
+      selectedPapers: Array<{ semester: number; paperCode: string; paperName?: string }>;
+      notes?: string;
+    },
+  ) => Promise<RevaluationApplicationRecord>;
+  deleteRevaluationApplication: (
+    notificationId: string,
+    applicationId: string,
+    reason: string,
+  ) => Promise<void>;
+  reconcileRevaluationPayments: (
+    notificationId: string,
+  ) => Promise<{ matchedCount: number; allocatedTotal: number }>;
+  attachRevaluationPayment: (
+    notificationId: string,
+    input: {
+      applicationId: string;
+      examFeeId: string;
+      amount?: number;
+      reason: string;
+    },
+  ) => Promise<{ feePaid: number; status: RevaluationApplicationStatus }>;
+  unlinkRevaluationPayment: (
+    notificationId: string,
+    input: {
+      allocationId: string;
+      reason: string;
+    },
+  ) => Promise<{ feePaid: number; status: RevaluationApplicationStatus }>;
+  issueRevaluationAcknowledgement: (
+    notificationId: string,
+    input: {
+      applicationId: string;
+      replacesAckId?: string;
+      reason?: string;
+    },
+  ) => Promise<RevaluationAcknowledgementRecord>;
+  voidRevaluationAcknowledgement: (
+    notificationId: string,
+    ackId: string,
+    input: { reason: string; reissue?: boolean },
+  ) => Promise<{
+    voided: RevaluationAcknowledgementRecord;
+    reissued: RevaluationAcknowledgementRecord | null;
+  }>;
+  hideRevaluationAcknowledgement: (
+    notificationId: string,
+    ackId: string,
+    reason?: string,
+  ) => Promise<RevaluationAcknowledgementRecord>;
   fetchLocalLlmStatus: () => Promise<{
     online: boolean;
     baseUrl: string;
@@ -754,6 +829,21 @@ interface RecordsContextValue {
   }) => Promise<Record<string, unknown>>;
   runAutonomousWebLearning: (maxTopics?: number) => Promise<Record<string, unknown>>;
   deleteLocalLlmKnowledge: (id: string) => Promise<void>;
+  fetchDailySummary: (forceRefresh?: boolean) => Promise<DailySummaryReport>;
+  fetchAutomationRuns: (limit?: number) => Promise<AutomationRunRecord[]>;
+  fetchAutomationRunDetail: (runId: string) => Promise<AutomationRunRecord>;
+  runAutomationAutoCheck: () => Promise<{
+    linkedFees: number;
+    syncedClassifications: number;
+    runsCreated: string[];
+    summary: DailySummaryReport;
+  }>;
+  undoAutomationRun: (runId: string, reason?: string) => Promise<{ run: AutomationRunRecord; restoredCount: number }>;
+  fetchAutomationSettings: () => Promise<AutomationSettingsPayload>;
+  saveAutomationSettings: (payload: {
+    prefs?: Partial<AutomationPrefsConfig>;
+    scholarshipRules?: Partial<SharedScholarshipRulesConfig>;
+  }) => Promise<AutomationSettingsPayload>;
   bulkApplyStudentPatches: (
     updates: Array<{ studentId: string; patch: Partial<StudentRecord> }>,
     reason: string,
@@ -2418,20 +2508,31 @@ export const RecordsProvider: React.FC<{ children: React.ReactNode }> = ({ child
       }
 
       const toPersist = Array.from(toPersistMap.values());
+      let autoLinkedFees = 0;
       if (toPersist.length > 0) {
-        await apiFetch('/api/students/bulk-import', {
+        const importRes = await apiFetch<{ autoLinkedFees?: number }>('/api/students/bulk-import', {
           method: 'POST',
           body: JSON.stringify({ students: toPersist }),
         });
+        autoLinkedFees = Number(importRes.autoLinkedFees) || 0;
         setStudents(Array.from(byReg.values()));
+        if (autoLinkedFees > 0) {
+          apiFetch<{ items: ExamFeeRecord[]; lastSynced?: string | null }>('/api/exam-fees')
+            .then((resp) => {
+              setExamFees(resp.items || []);
+              setExamFeesLastSynced(resp.lastSynced ?? null);
+            })
+            .catch(() => {});
+        }
       }
 
+      const feeNote = autoLinkedFees > 0 ? ` · Auto-linked ${autoLinkedFees} waiting fee receipt(s)` : '';
       if (added === 0 && updated === 0 && skipped > 0) {
         showToast(`Skipped ${skipped} row(s): missing Register Number or Full Name column/value`);
       } else if (skipped > 0) {
-        showToast(`Uploaded ${added} new, updated ${updated}, skipped ${skipped} incomplete row(s)`);
+        showToast(`Uploaded ${added} new, updated ${updated}, skipped ${skipped} incomplete row(s)${feeNote}`);
       } else {
-        showToast(`Uploaded ${added} new and updated ${updated} student records`);
+        showToast(`Uploaded ${added} new and updated ${updated} student records${feeNote}`);
       }
       return { added, updated, skipped };
     },
@@ -2552,6 +2653,11 @@ export const RecordsProvider: React.FC<{ children: React.ReactNode }> = ({ child
         const sessionLabel = truncateStr(row['session'] ?? defaultSession, 32) || defaultSession;
         const existingRes = results.find((r) => r.id === id);
 
+        const importedResultDate =
+          normalizeResultDateIso(
+            String(row['resultDate'] ?? row['releaseDate'] ?? row['Result Date'] ?? ''),
+          ) || existingRes?.resultDate || '';
+
         importedRecords.push({
           id,
           ownerId: existingRes?.ownerId || user?.id,
@@ -2575,6 +2681,7 @@ export const RecordsProvider: React.FC<{ children: React.ReactNode }> = ({ child
               ? (truncateStr(row['clearedThrough'] ?? 'Regular', 40) as PaperResultRecord['clearedThrough'])
               : 'Not cleared',
           clearedDate: status === 'Pass' ? sessionLabel : 'Not cleared',
+          ...(importedResultDate ? { resultDate: importedResultDate } : {}),
           attempts: 1,
         });
       }
@@ -2651,7 +2758,15 @@ export const RecordsProvider: React.FC<{ children: React.ReactNode }> = ({ child
           let discontinuedReason = s.discontinuedReason || '';
           let discontinuedSemester = s.discontinuedSemester || 0;
 
-          if (s.status !== 'Discontinued' && !s.statusManuallyEdited) {
+          const canRestoreFalseAbDisc =
+            s.status === 'Discontinued' &&
+            !s.statusManuallyEdited &&
+            s.transferStatus !== 'Transferred Out' &&
+            (s.discontinuedReason || '').startsWith('Discontinued — Marked AB in all papers') &&
+            !evalRes.discontinued &&
+            stats.semestersEntered > 0;
+
+          if ((s.status !== 'Discontinued' || canRestoreFalseAbDisc) && !s.statusManuallyEdited) {
             if (evalRes.discontinued) {
               nextStatus = 'Discontinued';
               discontinuedReason = evalRes.reason;
@@ -2851,6 +2966,7 @@ export const RecordsProvider: React.FC<{ children: React.ReactNode }> = ({ child
           status: finalStatus,
           clearedThrough: finalStatus === 'Pass' ? p.attemptMode : 'Not cleared',
           clearedDate: finalStatus === 'Pass' ? session : 'Not cleared',
+          ...(existingMatch?.resultDate ? { resultDate: existingMatch.resultDate } : {}),
           attempts,
           history:
             finalStatus === 'Pass'
@@ -2899,7 +3015,15 @@ export const RecordsProvider: React.FC<{ children: React.ReactNode }> = ({ child
       let discontinuedSemester = target.discontinuedSemester || 0;
       let autoDiscontinued = false;
 
-      if (target.status !== 'Discontinued' && !target.statusManuallyEdited) {
+      const canRestoreManualAbDisc =
+        target.status === 'Discontinued' &&
+        !target.statusManuallyEdited &&
+        target.transferStatus !== 'Transferred Out' &&
+        (target.discontinuedReason || '').startsWith('Discontinued — Marked AB in all papers') &&
+        !evalDiscontinuation.discontinued &&
+        mergedStudentPapers.length > 0;
+
+      if ((target.status !== 'Discontinued' || canRestoreManualAbDisc) && !target.statusManuallyEdited) {
         if (evalDiscontinuation.discontinued) {
           nextStatus = 'Discontinued';
           discontinuedReason = evalDiscontinuation.reason;
@@ -3039,13 +3163,17 @@ export const RecordsProvider: React.FC<{ children: React.ReactNode }> = ({ child
         (mx, p) => (p.semester > mx ? p.semester : mx),
         0,
       );
+      const wasAutoAllAbDiscontinued =
+        existingStudent?.status === 'Discontinued' &&
+        (existingStudent.discontinuedReason || '').startsWith('Discontinued — Marked AB in all papers');
       const canRestoreAutoFlaggedFromFreshAknu =
         existingStudent?.status === 'Discontinued' &&
         !existingStudent.statusManuallyEdited &&
         existingStudent.transferStatus !== 'Transferred Out' &&
-        (folded.added > 0 || folded.updated > 0) &&
         !evalDiscontinuation.discontinued &&
-        fetchedHighestSem >= (existingStudent.discontinuedSemester || 1);
+        ((folded.added > 0 || folded.updated > 0) &&
+          fetchedHighestSem >= (existingStudent.discontinuedSemester || 1) ||
+          (wasAutoAllAbDiscontinued && evalDiscontinuation.rule9EligibleSemesters.length > 0));
 
       if (
         (existingStudent?.status === 'Discontinued' && !canRestoreAutoFlaggedFromFreshAknu) ||
@@ -5238,6 +5366,232 @@ export const RecordsProvider: React.FC<{ children: React.ReactNode }> = ({ child
     [apiFetch, hasPermission, invalidateNotificationCandidatesCache, showToast],
   );
 
+  const fetchRevaluationExams = useCallback(async (): Promise<RevaluationExamEligibilityItem[]> => {
+    const resp = await apiFetch<{ exams: RevaluationExamEligibilityItem[] }>('/api/revaluation/exams');
+    return resp.exams || [];
+  }, [apiFetch]);
+
+  const detectRevaluationFromAknuResults = useCallback(async (): Promise<{
+    created: number;
+    updated: number;
+    notificationIds: string[];
+  }> => {
+    const resp = await apiFetch<{
+      created?: number;
+      updated?: number;
+      notificationIds?: string[];
+    }>('/api/revaluation/detect-from-results', {
+      method: 'POST',
+      body: JSON.stringify({ lookbackDays: 30 }),
+    });
+    const created = Number(resp.created) || 0;
+    const updated = Number(resp.updated) || 0;
+    const notificationIds = Array.isArray(resp.notificationIds) ? resp.notificationIds : [];
+    if (created > 0 || updated > 0) {
+      showToast(
+        `Opened Revaluation window from AKNU results (${created} new, ${updated} updated).`,
+      );
+    } else {
+      showToast('No recent uncovered AKNU result releases found within the last 30 days.');
+    }
+    return { created, updated, notificationIds };
+  }, [apiFetch, showToast]);
+
+  const fetchRevaluationDashboard = useCallback(
+    async (
+      notificationId: string,
+      options?: { includeHidden?: boolean },
+    ): Promise<RevaluationDashboardResponse> => {
+      const qs = options?.includeHidden ? '?includeHidden=1' : '';
+      const resp = await apiFetch<{ dashboard: RevaluationDashboardResponse }>(
+        `/api/revaluation/${encodeURIComponent(notificationId)}${qs}`,
+      );
+      return resp.dashboard;
+    },
+    [apiFetch],
+  );
+
+  const saveRevaluationApplication = useCallback(
+    async (
+      notificationId: string,
+      input: {
+        studentId?: string;
+        rollNo?: string;
+        selectedPapers: Array<{ semester: number; paperCode: string; paperName?: string }>;
+        notes?: string;
+      },
+    ): Promise<RevaluationApplicationRecord> => {
+      if (!hasPermission('canAdd') && !hasPermission('canEdit')) {
+        const err = new Error('Add or Edit permission is required to save revaluation applications.');
+        showToast(err.message);
+        throw err;
+      }
+      const resp = await apiFetch<{ application: RevaluationApplicationRecord }>(
+        `/api/revaluation/${encodeURIComponent(notificationId)}/applications`,
+        { method: 'POST', body: JSON.stringify(input) },
+      );
+      showToast(
+        `Saved revaluation application for ${resp.application.rollNo} (${resp.application.subjectCount} subject(s) · ₹${resp.application.feeDue.toLocaleString('en-IN')}).`,
+      );
+      return resp.application;
+    },
+    [apiFetch, hasPermission, showToast],
+  );
+
+  const deleteRevaluationApplication = useCallback(
+    async (notificationId: string, applicationId: string, reason: string): Promise<void> => {
+      if (!hasPermission('canAdd') && !hasPermission('canEdit')) {
+        const err = new Error('Add or Edit permission is required to withdraw revaluation applications.');
+        showToast(err.message);
+        throw err;
+      }
+      await apiFetch(
+        `/api/revaluation/${encodeURIComponent(notificationId)}/applications/${encodeURIComponent(applicationId)}`,
+        { method: 'DELETE', body: JSON.stringify({ reason }) },
+      );
+      showToast('Withdrew revaluation application.');
+    },
+    [apiFetch, hasPermission, showToast],
+  );
+
+  const reconcileRevaluationPayments = useCallback(
+    async (notificationId: string): Promise<{ matchedCount: number; allocatedTotal: number }> => {
+      if (!hasPermission('canAdd') && !hasPermission('canEdit')) {
+        const err = new Error('Add or Edit permission is required to reconcile revaluation payments.');
+        showToast(err.message);
+        throw err;
+      }
+      const resp = await apiFetch<{ matchedCount: number; allocatedTotal: number }>(
+        `/api/revaluation/${encodeURIComponent(notificationId)}/reconcile`,
+        { method: 'POST', body: JSON.stringify({}) },
+      );
+      showToast(
+        resp.matchedCount > 0
+          ? `Matched ${resp.matchedCount} revaluation payment(s) (₹${Number(resp.allocatedTotal || 0).toLocaleString('en-IN')}).`
+          : 'Revaluation receipts are already up to date.',
+      );
+      return { matchedCount: resp.matchedCount || 0, allocatedTotal: resp.allocatedTotal || 0 };
+    },
+    [apiFetch, hasPermission, showToast],
+  );
+
+  const attachRevaluationPayment = useCallback(
+    async (
+      notificationId: string,
+      input: {
+        applicationId: string;
+        examFeeId: string;
+        amount?: number;
+        reason: string;
+      },
+    ): Promise<{ feePaid: number; status: RevaluationApplicationStatus }> => {
+      if (!hasPermission('canAdd') && !hasPermission('canEdit')) {
+        const err = new Error('Add or Edit permission is required to attach revaluation receipts.');
+        showToast(err.message);
+        throw err;
+      }
+      const resp = await apiFetch<{ feePaid: number; status: RevaluationApplicationStatus }>(
+        `/api/revaluation/${encodeURIComponent(notificationId)}/payments/attach`,
+        { method: 'POST', body: JSON.stringify(input) },
+      );
+      showToast('Attached revaluation fee receipt.');
+      return { feePaid: resp.feePaid, status: resp.status };
+    },
+    [apiFetch, hasPermission, showToast],
+  );
+
+  const unlinkRevaluationPayment = useCallback(
+    async (
+      notificationId: string,
+      input: { allocationId: string; reason: string },
+    ): Promise<{ feePaid: number; status: RevaluationApplicationStatus }> => {
+      if (!hasPermission('canAdd') && !hasPermission('canEdit')) {
+        const err = new Error('Add or Edit permission is required to unlink revaluation receipts.');
+        showToast(err.message);
+        throw err;
+      }
+      const resp = await apiFetch<{ feePaid: number; status: RevaluationApplicationStatus }>(
+        `/api/revaluation/${encodeURIComponent(notificationId)}/payments/unlink`,
+        { method: 'POST', body: JSON.stringify(input) },
+      );
+      showToast('Unlinked revaluation payment allocation.');
+      return { feePaid: resp.feePaid, status: resp.status };
+    },
+    [apiFetch, hasPermission, showToast],
+  );
+
+  const issueRevaluationAcknowledgement = useCallback(
+    async (
+      notificationId: string,
+      input: { applicationId: string; replacesAckId?: string; reason?: string },
+    ): Promise<RevaluationAcknowledgementRecord> => {
+      if (!hasPermission('canAdd') && !hasPermission('canEdit')) {
+        const err = new Error('Add or Edit permission is required to issue revaluation acknowledgements.');
+        showToast(err.message);
+        throw err;
+      }
+      const resp = await apiFetch<{ acknowledgement: RevaluationAcknowledgementRecord }>(
+        `/api/revaluation/${encodeURIComponent(notificationId)}/acknowledgements/issue`,
+        { method: 'POST', body: JSON.stringify(input) },
+      );
+      showToast(`Issued revaluation acknowledgement ${resp.acknowledgement.acknowledgementNo}.`);
+      return resp.acknowledgement;
+    },
+    [apiFetch, hasPermission, showToast],
+  );
+
+  const voidRevaluationAcknowledgement = useCallback(
+    async (
+      notificationId: string,
+      ackId: string,
+      input: { reason: string; reissue?: boolean },
+    ): Promise<{
+      voided: RevaluationAcknowledgementRecord;
+      reissued: RevaluationAcknowledgementRecord | null;
+    }> => {
+      if (!hasPermission('canAdd') && !hasPermission('canEdit')) {
+        const err = new Error('Add or Edit permission is required to void revaluation acknowledgements.');
+        showToast(err.message);
+        throw err;
+      }
+      const resp = await apiFetch<{
+        voided: RevaluationAcknowledgementRecord;
+        reissued: RevaluationAcknowledgementRecord | null;
+      }>(
+        `/api/revaluation/${encodeURIComponent(notificationId)}/acknowledgements/${encodeURIComponent(ackId)}/void`,
+        { method: 'POST', body: JSON.stringify(input) },
+      );
+      showToast(
+        resp.reissued
+          ? `Voided ${resp.voided.acknowledgementNo} and reissued ${resp.reissued.acknowledgementNo}.`
+          : `Voided revaluation acknowledgement ${resp.voided.acknowledgementNo}.`,
+      );
+      return { voided: resp.voided, reissued: resp.reissued };
+    },
+    [apiFetch, hasPermission, showToast],
+  );
+
+  const hideRevaluationAcknowledgement = useCallback(
+    async (
+      notificationId: string,
+      ackId: string,
+      reason?: string,
+    ): Promise<RevaluationAcknowledgementRecord> => {
+      if (!hasPermission('canAdd') && !hasPermission('canEdit')) {
+        const err = new Error('Add or Edit permission is required to hide revaluation acknowledgements.');
+        showToast(err.message);
+        throw err;
+      }
+      const resp = await apiFetch<{ acknowledgement: RevaluationAcknowledgementRecord }>(
+        `/api/revaluation/${encodeURIComponent(notificationId)}/acknowledgements/${encodeURIComponent(ackId)}/hide`,
+        { method: 'POST', body: JSON.stringify({ reason }) },
+      );
+      showToast(`Hidden voided acknowledgement ${resp.acknowledgement.acknowledgementNo}.`);
+      return resp.acknowledgement;
+    },
+    [apiFetch, hasPermission, showToast],
+  );
+
   const bulkApplyStudentPatches = useCallback(
     async (
       updates: Array<{ studentId: string; patch: Partial<StudentRecord> }>,
@@ -5551,6 +5905,96 @@ export const RecordsProvider: React.FC<{ children: React.ReactNode }> = ({ child
     [apiFetch, showToast],
   );
 
+  const fetchDailySummary = useCallback(
+    async (forceRefresh = false): Promise<DailySummaryReport> => {
+      const resp = await apiFetch<{ summary: DailySummaryReport }>(
+        `/api/automation/summary${forceRefresh ? '?refresh=1' : ''}`,
+      );
+      return resp.summary;
+    },
+    [apiFetch],
+  );
+
+  const fetchAutomationRuns = useCallback(
+    async (limit = 30): Promise<AutomationRunRecord[]> => {
+      const resp = await apiFetch<{ runs: AutomationRunRecord[] }>(
+        `/api/automation/runs?limit=${encodeURIComponent(String(limit))}`,
+      );
+      return resp.runs || [];
+    },
+    [apiFetch],
+  );
+
+  const fetchAutomationRunDetail = useCallback(
+    async (runId: string): Promise<AutomationRunRecord> => {
+      const resp = await apiFetch<{ run: AutomationRunRecord }>(
+        `/api/automation/runs/${encodeURIComponent(runId)}`,
+      );
+      return resp.run;
+    },
+    [apiFetch],
+  );
+
+  const runAutomationAutoCheck = useCallback(async () => {
+    const resp = await apiFetch<{
+      linkedFees: number;
+      syncedClassifications: number;
+      runsCreated: string[];
+      summary: DailySummaryReport;
+    }>('/api/automation/run-check', {
+      method: 'POST',
+    });
+    if (resp.linkedFees > 0 || resp.syncedClassifications > 0) {
+      if (user) {
+        await loadWorkspaceData(user);
+      }
+      showToast(
+        `Auto-check completed: linked ${resp.linkedFees} receipt(s), updated ${resp.syncedClassifications} CGPA summary record(s).`,
+      );
+    } else {
+      showToast('All links and classifications are already up to date.');
+    }
+    return resp;
+  }, [apiFetch, loadWorkspaceData, showToast, user]);
+
+  const undoAutomationRun = useCallback(
+    async (runId: string, reason?: string) => {
+      const resp = await apiFetch<{ run: AutomationRunRecord; restoredCount: number }>(
+        `/api/automation/runs/${encodeURIComponent(runId)}/undo`,
+        {
+          method: 'POST',
+          body: JSON.stringify({ reason: reason || 'Undone from Automation Journal' }),
+        },
+      );
+      if (user) {
+        await loadWorkspaceData(user);
+      }
+      showToast(`Undid "${resp.run.title}" (${resp.restoredCount} item(s) restored).`);
+      return resp;
+    },
+    [apiFetch, loadWorkspaceData, showToast, user],
+  );
+
+  const fetchAutomationSettings = useCallback(async (): Promise<AutomationSettingsPayload> => {
+    const resp = await apiFetch<{ settings: AutomationSettingsPayload }>('/api/automation/settings');
+    return resp.settings;
+  }, [apiFetch]);
+
+  const saveAutomationSettings = useCallback(
+    async (payload: {
+      prefs?: Partial<AutomationPrefsConfig>;
+      scholarshipRules?: Partial<SharedScholarshipRulesConfig>;
+    }): Promise<AutomationSettingsPayload> => {
+      const resp = await apiFetch<{ settings: AutomationSettingsPayload }>('/api/automation/settings', {
+        method: 'PUT',
+        body: JSON.stringify(payload),
+      });
+      showToast('Shared automation settings saved.');
+      return resp.settings;
+    },
+    [apiFetch, showToast],
+  );
+
   const value: RecordsContextValue = {
     user,
     authReady,
@@ -5678,6 +6122,17 @@ export const RecordsProvider: React.FC<{ children: React.ReactNode }> = ({ child
     setStudentOptionalChoice,
     addStudentArrearAdjustment,
     deleteStudentArrearAdjustment,
+    fetchRevaluationExams,
+    detectRevaluationFromAknuResults,
+    fetchRevaluationDashboard,
+    saveRevaluationApplication,
+    deleteRevaluationApplication,
+    reconcileRevaluationPayments,
+    attachRevaluationPayment,
+    unlinkRevaluationPayment,
+    issueRevaluationAcknowledgement,
+    voidRevaluationAcknowledgement,
+    hideRevaluationAcknowledgement,
     fetchLocalLlmStatus,
     selectLocalLlmModel,
     askLocalLlm,
@@ -5698,6 +6153,13 @@ export const RecordsProvider: React.FC<{ children: React.ReactNode }> = ({ child
     researchExternalTopic,
     runAutonomousWebLearning,
     deleteLocalLlmKnowledge,
+    fetchDailySummary,
+    fetchAutomationRuns,
+    fetchAutomationRunDetail,
+    runAutomationAutoCheck,
+    undoAutomationRun,
+    fetchAutomationSettings,
+    saveAutomationSettings,
     bulkApplyStudentPatches,
     saveManualResults,
     aknuJob,

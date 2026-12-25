@@ -1,5 +1,6 @@
-import React, { useCallback, useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import * as XLSX from 'xlsx';
+import { AutomationBriefingPanel } from '../components/AutomationBriefingPanel';
 import { LocalLlmPanel } from '../components/LocalLlmPanel';
 import { useRecords } from '../context/RecordsContext';
 import { useRouteRestoration } from '../hooks/useRouteRestoration';
@@ -16,7 +17,7 @@ import {
   type ScholarshipRulesConfig,
 } from '../utils/offlineIntelligence';
 
-const VALID_AUTO_TABS = ['alerts', 'local-ai', 'scholarships', 'quality', 'matrix'] as const;
+const VALID_AUTO_TABS = ['briefing', 'alerts', 'local-ai', 'scholarships', 'quality', 'matrix'] as const;
 const VALID_SCHOLARSHIP_FILTERS = ['unmarked', 'eligible', 'flagged'] as const;
 
 const CASTE_PRESETS = ['SC', 'ST', 'BC-A', 'BC-B', 'BC-C', 'BC-D', 'BC-E', 'EBC', 'KAPU', 'MINORITY', 'OC'];
@@ -50,6 +51,8 @@ export const AutomationView: React.FC = () => {
     resetRouteFilters,
     bulkApplyStudentPatches,
     autoTidyRecords,
+    fetchAutomationSettings,
+    saveAutomationSettings,
     showToast,
   } = useRecords();
 
@@ -58,10 +61,26 @@ export const AutomationView: React.FC = () => {
     () => (currentRoute.routeKey === 'automation' ? currentRoute.query : {}),
     [currentRoute.routeKey, currentRoute.query],
   );
-  const tab = parseEnumParam(qObj.tab, VALID_AUTO_TABS, 'alerts');
+  const tab = parseEnumParam(qObj.tab, VALID_AUTO_TABS, 'briefing');
   const scholarshipFilter = parseEnumParam(qObj.sch, VALID_SCHOLARSHIP_FILTERS, 'unmarked');
   const [rules, setRules] = useState<ScholarshipRulesConfig>(() => loadScholarshipRules());
   const [applyingAction, setApplyingAction] = useState<string | null>(null);
+
+  useEffect(() => {
+    let cancelled = false;
+    fetchAutomationSettings()
+      .then((settings) => {
+        if (cancelled || !settings?.scholarshipRules) return;
+        setRules(settings.scholarshipRules);
+        saveScholarshipRules(settings.scholarshipRules);
+      })
+      .catch(() => {
+        // fallback to cached local rules if offline
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [fetchAutomationSettings]);
 
   const updateAutoQuery = useCallback(
     (patch: Record<string, string | number | boolean | null | undefined>) => {
@@ -113,6 +132,11 @@ export const AutomationView: React.FC = () => {
   const updateRules = (next: ScholarshipRulesConfig) => {
     setRules(next);
     saveScholarshipRules(next);
+    if (canEdit) {
+      void saveAutomationSettings({ scholarshipRules: next }).catch(() => {
+        // cached locally if request fails
+      });
+    }
   };
 
   const toggleRuleToken = (field: 'eligibleCastes' | 'eligibleQuotas', token: string) => {
@@ -208,6 +232,7 @@ export const AutomationView: React.FC = () => {
         <div className="inline-flex flex-wrap rounded-sm border border-light-outline-variant bg-light-surface-container-lowest p-0.5">
           {(
             [
+              { id: 'briefing', label: 'Daily Brief & Undo' },
               { id: 'alerts', label: `Tasks & Forecast (${actionQueue.length})` },
               { id: 'local-ai', label: 'Local AI (Ollama)' },
               { id: 'scholarships', label: `Scholarships (${scholarshipReport.eligibleCount})` },
@@ -218,7 +243,7 @@ export const AutomationView: React.FC = () => {
             <button
               key={item.id}
               type="button"
-              onClick={() => updateAutoQuery({ tab: item.id === 'alerts' ? undefined : item.id })}
+              onClick={() => updateAutoQuery({ tab: item.id === 'briefing' ? undefined : item.id })}
               className={`px-3 py-1.5 rounded-xs font-label text-label-md transition-colors cursor-pointer ${
                 tab === item.id
                   ? 'bg-light-primary text-light-on-primary'
@@ -284,6 +309,9 @@ export const AutomationView: React.FC = () => {
           </p>
         </div>
       </section>
+
+      {/* TAB 0: DAILY BRIEFING & ACTION / UNDO JOURNAL */}
+      {tab === 'briefing' && <AutomationBriefingPanel />}
 
       {/* TAB 1: ACTION QUEUE & EXAM FORECAST */}
       {tab === 'alerts' && (

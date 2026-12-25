@@ -1,8 +1,9 @@
-import React, { useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import { BarChart3, RefreshCw, Upload, UserPlus } from 'lucide-react';
 import { AddStudentModal } from '../components/AddStudentModal';
 import { DashboardLoadingSkeleton } from '../components/RecordsLoadingState';
 import { useRecords } from '../context/RecordsContext';
+import type { DailySummaryReport } from '../types/academic';
 import {
   analyzeExamTurnaround,
   detectStudentAnomalies,
@@ -35,10 +36,24 @@ export const DashboardView: React.FC = () => {
     isLoadingRecords,
     navigate,
     hasPermission,
+    fetchDailySummary,
   } = useRecords();
   const [addModalOpen, setAddModalOpen] = useState(false);
+  const [dailySummary, setDailySummary] = useState<DailySummaryReport | null>(null);
   const canAdd = hasPermission('canAdd');
   const canBulkUpload = hasPermission('canBulkUpload');
+
+  useEffect(() => {
+    let cancelled = false;
+    fetchDailySummary(false)
+      .then((sum) => {
+        if (!cancelled) setDailySummary(sum);
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+    };
+  }, [fetchDailySummary]);
 
   const cgpaBands = useMemo(() => {
     const discontinued = activeStudents.filter((s) => s.status === 'Discontinued').length;
@@ -301,6 +316,63 @@ export const DashboardView: React.FC = () => {
           </div>
         </button>
       </section>
+
+      {/* Compact Daily Office Briefing Strip */}
+      {dailySummary && (
+        <section
+          aria-label="Daily office briefing"
+          className="bg-light-surface-container-lowest border border-light-outline-variant rounded px-gutter-md py-3 flex flex-col lg:flex-row lg:items-center justify-between gap-3"
+        >
+          <div className="flex flex-wrap items-center gap-x-5 gap-y-1.5 text-xs">
+            <div>
+              <span className="font-label uppercase text-light-on-surface-variant">Today Counter: </span>
+              <span className="font-mono font-bold text-light-on-surface tabular-nums">
+                ₹{dailySummary.feeCounter.todayTotal.toLocaleString('en-IN')}
+              </span>{' '}
+              <span className="text-light-on-surface-variant">
+                ({dailySummary.feeCounter.todayCount} items)
+              </span>
+            </div>
+            <div>
+              <span className="font-label uppercase text-light-on-surface-variant">Unmatched Fees: </span>
+              <span
+                className={`font-mono font-bold tabular-nums ${
+                  dailySummary.feeCounter.unmatchedCount > 0 ? 'text-light-error' : 'text-success'
+                }`}
+              >
+                {dailySummary.feeCounter.unmatchedCount}
+              </span>
+            </div>
+            <div>
+              <span className="font-label uppercase text-light-on-surface-variant">Reval Windows: </span>
+              <span className="font-mono font-bold text-light-primary tabular-nums">
+                {dailySummary.examsAndRevaluation.activeRevaluationWindows.length} open
+              </span>
+            </div>
+            <div>
+              <span className="font-label uppercase text-light-on-surface-variant">Auto Actions: </span>
+              <span className="font-mono font-semibold text-light-on-surface tabular-nums">
+                {dailySummary.recentRuns.filter((r) => r.status === 'applied').length} logged
+              </span>
+            </div>
+            {(!dailySummary.systemHealth.sessionSecretConfigured ||
+              !dailySummary.systemHealth.examFeeApiKeyConfigured) && (
+              <span className="text-amber-800 font-semibold">
+                .env check needed
+              </span>
+            )}
+          </div>
+          <div className="flex items-center gap-2 shrink-0">
+            <button
+              type="button"
+              onClick={() => navigate('automation')}
+              className="px-3 py-1.5 rounded-xs bg-light-surface-container-low border border-light-outline-variant text-light-primary hover:border-light-primary font-label text-label-md cursor-pointer"
+            >
+              Daily Brief &amp; Undo Log
+            </button>
+          </div>
+        </section>
+      )}
 
       {/* Centerpiece: Programme-by-Batch Summary Table */}
       <section aria-label="Programme and batch summary" className="flex flex-col gap-gutter-sm">
