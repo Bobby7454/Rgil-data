@@ -11,9 +11,14 @@ import {
   confirmFeeMatchReview,
   createStudentFromFeeReview,
   DEFAULT_AUTO_LINK_NAME_THRESHOLD,
+  DEFAULT_WALKIN_CONFLICT_NAME_THRESHOLD,
+  DEFAULT_WALKIN_EXACT_NAME_THRESHOLD,
+  DEFAULT_WALKIN_TYPO_NAME_THRESHOLD,
+  listFeeCounterCorrections,
   listFeeMatchReviews,
   rejectFeeMatchReview,
   resolveIncomingRollNo,
+  saveWalkinTypoVariantAlias,
   unlinkFeeMatch,
   upsertFeeMatchReviewForReceipt,
   type RollResolutionResult,
@@ -41,6 +46,7 @@ import type {
   ExamFeeDeletePreviewStudent,
   ExamFeeDeleteResult,
   ExamFeeHead,
+  ExamFeePushItemResult,
   ExamFeeRecord,
   ExamFeeRestoreResult,
   ExamFeesSummaryBucket,
@@ -81,6 +87,7 @@ interface DbExamFeeRow {
   academic_year: string;
   fee_head: ExamFeeHead;
   fee_type: ExamFeeType;
+  entry_kind?: string;
   amount: number;
   payment_mode: string;
   payment_ref: string;
@@ -122,17 +129,33 @@ export function cleanFeeRollNo(raw: unknown): string {
     .toUpperCase();
 }
 
+function isValidIsoCalendarDate(yyyy: number, mm: number, dd: number): boolean {
+  if (yyyy < 1950 || yyyy > 2100 || mm < 1 || mm > 12 || dd < 1 || dd > 31) return false;
+  const dt = new Date(Date.UTC(yyyy, mm - 1, dd));
+  return (
+    dt.getUTCFullYear() === yyyy &&
+    dt.getUTCMonth() === mm - 1 &&
+    dt.getUTCDate() === dd
+  );
+}
+
 export function normalizeFeeDateIso(raw: unknown): string {
   const s = String(raw ?? '').trim();
   if (!s) return '';
-  if (/^\d{4}-\d{2}-\d{2}$/.test(s)) return s;
+  const ymd = /^(\d{4})-(\d{2})-(\d{2})$/.exec(s);
+  if (ymd) {
+    const y = Number(ymd[1]);
+    const m = Number(ymd[2]);
+    const d = Number(ymd[3]);
+    return isValidIsoCalendarDate(y, m, d) ? s : '';
+  }
   const dmy = /^(\d{1,2})[-/.](\d{1,2})[-/.](\d{4})$/.exec(s);
   if (dmy) {
-    const dd = dmy[1].padStart(2, '0');
-    const mm = dmy[2].padStart(2, '0');
-    const yyyy = dmy[3];
-    if (Number(mm) >= 1 && Number(mm) <= 12 && Number(dd) >= 1 && Number(dd) <= 31) {
-      return `${yyyy}-${mm}-${dd}`;
+    const ddNum = Number(dmy[1]);
+    const mmNum = Number(dmy[2]);
+    const yyyyNum = Number(dmy[3]);
+    if (isValidIsoCalendarDate(yyyyNum, mmNum, ddNum)) {
+      return `${dmy[3]}-${dmy[2].padStart(2, '0')}-${dmy[1].padStart(2, '0')}`;
     }
   }
   return '';
@@ -531,6 +554,7 @@ function mapDbExamFeeRow(
     academicYear,
     feeHead: row.fee_head,
     feeType: row.fee_type,
+    entryKind: String(row.entry_kind || '') === 'walkin' ? 'walkin' : 'regular',
     amount,
     paymentMode: row.payment_mode,
     paymentRef: row.payment_ref,
@@ -1531,8 +1555,16 @@ export function registerExamFeeRoutes({
 
     try {
       const tombstones = loadActiveTombstoneLookup();
+      const prefs = getAutomationSettings().prefs;
       const autoLinkNameThreshold =
-        getAutomationSettings().prefs.autoLinkNameThreshold ?? DEFAULT_AUTO_LINK_NAME_THRESHOLD;
+        prefs.autoLinkNameThreshold ?? DEFAULT_AUTO_LINK_NAME_THRESHOLD;
+      const walkinExactNameThreshold =
+        prefs.walkinExactNameThreshold ?? DEFAULT_WALKIN_EXACT_NAME_THRESHOLD;
+      const walkinConflictNameThreshold =
+        prefs.walkinConflictNameThreshold ?? DEFAULT_WALKIN_CONFLICT_NAME_THRESHOLD;
+      const walkinTypoNameThreshold =
+        prefs.walkinTypoNameThreshold ?? DEFAULT_WALKIN_TYPO_NAME_THRESHOLD;
+
       const nowIso = new Date().toISOString();
       let ignored = 0;
       let tombstoneIgnored = 0;
@@ -1542,6 +1574,59 @@ export function registerExamFeeRoutes({
       let pendingReviewCount = 0;
       let conflictCount = 0;
 
+      const results: ExamFeePushItemResult[] = [];
+
+      const isSyntheticReceiptId = (rid: string): boolean =>
+        !rid || rid.startsWith('wk:') || rid.startsWith('rno_');
+
+      interface ExistingFeeMatchRow {
+        id: string;
+        receipt_id: string;
+        receipt_no: string;
+        receipt_date: string;
+        academic_year: string;
+        fee_head: string;
+        fee_type: string;
+        entry_kind: string;
+        amount: number;
+        payment_mode: string;
+        payment_ref: string;
+        counter: string;
+        roll_no: string;
+        student_name: string;
+        father_name: string;
+        course: string;
+        batch: string;
+        fee_student_id: string;
+        matched_student_id: string;
+        matched: number;
+        capture: string;
+      }
+
+      const existingActiveRows = db
+        .prepare(
+          `SELECT id, receipt_id, receipt_no, receipt_date, academic_year,
+                  fee_head, fee_type, entry_kind, amount, payment_mode, payment_ref,
+                  counter, roll_no, student_name, father_name, course, batch,
+                  fee_student_id, matched_student_id, matched, capture
+           FROM exam_fees
+           WHERE deleted_at IS NULL`,
+        )
+        .all() as unknown as ExistingFeeMatchRow[];
+
+      const existingByReceiptHead = new Map<string, ExistingFeeMatchRow>();
+      const existingByNoHeadCounter = new Map<string, ExistingFeeMatchRow>();
+      for (const er of existingActiveRows) {
+        existingByReceiptHead.set(
+          `${String(er.receipt_id || '').toLowerCase()}::${String(er.fee_head || '').toLowerCase()}`,
+          er,
+        );
+        existingByNoHeadCounter.set(
+          `${String(er.receipt_no || '').trim().toLowerCase()}::${String(er.fee_head || '').trim().toLowerCase()}::${String(er.counter || '').trim().toLowerCase()}`,
+          er,
+        );
+      }
+
       interface PreparedFeeRow {
         id: string;
         receiptId: string;
@@ -1550,6 +1635,7 @@ export function registerExamFeeRoutes({
         academicYear: string;
         feeHead: ExamFeeHead;
         feeType: ExamFeeType;
+        entryKind: 'regular' | 'walkin';
         amount: number;
         paymentMode: string;
         paymentRef: string;
@@ -1564,45 +1650,129 @@ export function registerExamFeeRoutes({
         matched: number;
         capture: ExamFeeCaptureMode;
         resolution: RollResolutionResult;
+        isWalkinTypoAuto: boolean;
       }
 
       const toUpsert = new Map<string, PreparedFeeRow>();
+      const batchSeenKeys = new Set<string>();
 
       for (const rawItem of body.items) {
         if (!rawItem || typeof rawItem !== 'object' || Array.isArray(rawItem)) {
           invalid++;
+          results.push({
+            receipt_no: '',
+            fee_head: '',
+            status: 'invalid',
+            reason: 'Malformed item payload.',
+          });
           continue;
         }
+
         const item = rawItem as Record<string, unknown>;
+        const receiptNo = truncateStr(item.receipt_no, 64);
         const headRaw = truncateStr(item.fee_head, 60).replace(/\s+/g, ' ');
         const headSpec = VALID_EXAM_FEE_HEAD_MAP.get(headRaw.toLowerCase());
         if (!headSpec) {
-          ignored++;
+          invalid++;
+          results.push({
+            receipt_no: receiptNo,
+            fee_head: headRaw,
+            status: 'invalid',
+            reason: 'Untracked fee head.',
+          });
           continue;
         }
 
-        const rawReceiptId = truncateStr(item.receipt_id, 64);
-        const receiptNo = truncateStr(item.receipt_no, 64);
-        const receiptId = rawReceiptId || (receiptNo ? `rno_${receiptNo}` : '');
-        const rawRollInput = truncateStr(item.roll_no, 32).replace(/\s+/g, '');
-        if (!receiptId || !rawRollInput) {
+        if (!receiptNo) {
           invalid++;
+          results.push({
+            receipt_no: '',
+            fee_head: headSpec.head,
+            status: 'invalid',
+            reason: 'Missing receipt_no.',
+          });
           continue;
         }
+
+        const parsedAmount = Number(item.amount);
+        if (!Number.isFinite(parsedAmount) || parsedAmount <= 0) {
+          invalid++;
+          results.push({
+            receipt_no: receiptNo,
+            fee_head: headSpec.head,
+            status: 'invalid',
+            reason: 'Amount must be greater than 0.',
+          });
+          continue;
+        }
+        const amount = Number(parsedAmount.toFixed(2));
+
+        const receiptDate = normalizeFeeDateIso(item.receipt_date);
+        if (!receiptDate) {
+          invalid++;
+          results.push({
+            receipt_no: receiptNo,
+            fee_head: headSpec.head,
+            status: 'invalid',
+            reason: 'Invalid or missing receipt_date.',
+          });
+          continue;
+        }
+
+        const rawRollInput = truncateStr(item.roll_no, 32).replace(/\s+/g, '');
+        const rawAadhaarInput = truncateStr(
+          item.aadhaar_no ?? item.aadhaarNo ?? item.aadhaar,
+          32,
+        ).replace(/\s+/g, '');
+        if (!rawRollInput && !rawAadhaarInput) {
+          invalid++;
+          results.push({
+            receipt_no: receiptNo,
+            fee_head: headSpec.head,
+            status: 'invalid',
+            reason: 'Either roll_no or aadhaar_no is required.',
+          });
+          continue;
+        }
+
+        const counter = truncateStr(item.counter, 60);
+        const rawReceiptId = truncateStr(item.receipt_id, 64);
+        const syntheticReceiptId = `wk:${receiptNo.toLowerCase()}::${counter.toLowerCase()}::${headSpec.head.toLowerCase()}`.slice(
+          0,
+          160,
+        );
+        const incomingReceiptId = rawReceiptId || syntheticReceiptId;
         const paymentRef = truncateStr(item.payment_ref, 120);
 
-        const tombComposite = `${receiptId.toLowerCase()}::${headSpec.head.toLowerCase()}`;
+        const tombComposite = `${incomingReceiptId.toLowerCase()}::${headSpec.head.toLowerCase()}`;
+        const tombLegacyNo = `rno_${receiptNo.toLowerCase()}::${headSpec.head.toLowerCase()}`;
         if (
           tombstones.receiptHeadKeys.has(tombComposite) ||
+          tombstones.receiptHeadKeys.has(tombLegacyNo) ||
+          (rawReceiptId &&
+            tombstones.receiptHeadKeys.has(
+              `${rawReceiptId.toLowerCase()}::${headSpec.head.toLowerCase()}`,
+            )) ||
           (receiptNo && tombstones.receiptNos.has(receiptNo.toLowerCase())) ||
           (paymentRef && tombstones.paymentRefs.has(paymentRef.toLowerCase()))
         ) {
           ignored++;
           tombstoneIgnored++;
+          results.push({
+            receipt_no: receiptNo,
+            fee_head: headSpec.head,
+            status: 'duplicate_ignored',
+            reason: 'Deleted receipt ignored (tombstone active).',
+          });
           continue;
         }
 
-        const receiptDate = normalizeFeeDateIso(item.receipt_date);
+        const entryKindRaw = truncateStr(item.entry_kind ?? item.entryKind, 20).toLowerCase();
+        const entryKind: 'regular' | 'walkin' =
+          entryKindRaw === 'walkin' || (!rawRollInput && Boolean(rawAadhaarInput))
+            ? 'walkin'
+            : 'regular';
+
         const academicYear = normalizeAcademicYear(truncateStr(item.academic_year, 24), receiptDate);
         const feeTypeRaw = truncateStr(item.fee_type, 24).toLowerCase();
         const feeType: ExamFeeType =
@@ -1613,11 +1783,6 @@ export function registerExamFeeRoutes({
               : feeTypeRaw === 'regular'
                 ? 'Regular'
                 : headSpec.defaultType;
-
-        const parsedAmount = Number(item.amount);
-        const amount = Number.isFinite(parsedAmount) && parsedAmount >= 0
-          ? Number(parsedAmount.toFixed(2))
-          : 0;
 
         const itemCaptureRaw = truncateStr(item.capture, 20).toLowerCase();
         const capture: ExamFeeCaptureMode =
@@ -1631,18 +1796,103 @@ export function registerExamFeeRoutes({
         const fatherName = truncateStr(item.father_name, 120);
         const rawCourse = truncateStr(item.course, 80);
         const rawBatch = truncateStr(item.batch, 32);
+        const paymentMode = truncateStr(item.payment_mode, 40);
+        const feeStudentId = truncateStr(item.fee_student_id, 40);
+
+        const batchDedupKey = `${receiptNo.toLowerCase()}::${headSpec.head.toLowerCase()}::${counter.toLowerCase()}`;
+        const batchIdKey = `${incomingReceiptId.toLowerCase()}::${headSpec.head.toLowerCase()}`;
+        if (batchSeenKeys.has(batchIdKey) || batchSeenKeys.has(batchDedupKey)) {
+          ignored++;
+          results.push({
+            receipt_no: receiptNo,
+            fee_head: headSpec.head,
+            status: 'duplicate_ignored',
+            reason: 'Duplicate item inside same request batch ignored.',
+          });
+          continue;
+        }
+        batchSeenKeys.add(batchIdKey);
+        batchSeenKeys.add(batchDedupKey);
 
         const resolution = resolveIncomingRollNo({
           rollNo: rawRollInput,
+          aadhaarNo: rawAadhaarInput,
+          entryKind,
           studentName,
           fatherName,
           course: rawCourse,
           batch: rawBatch,
           autoLinkNameThreshold,
+          walkinExactNameThreshold,
+          walkinConflictNameThreshold,
+          walkinTypoNameThreshold,
         });
 
-        const compositeKey = `${receiptId}::${headSpec.head}`;
-        const rowId = `ef_${crypto.createHash('sha256').update(compositeKey).digest('hex').slice(0, 24)}`;
+        // Look up existing row by (receipt_id, fee_head) OR (receipt_no, fee_head, counter)
+        const existingRow =
+          (rawReceiptId
+            ? existingByReceiptHead.get(
+                `${rawReceiptId.toLowerCase()}::${headSpec.head.toLowerCase()}`,
+              )
+            : undefined) ||
+          existingByReceiptHead.get(
+            `${incomingReceiptId.toLowerCase()}::${headSpec.head.toLowerCase()}`,
+          ) ||
+          existingByNoHeadCounter.get(batchDedupKey);
+
+        const isUpgradingSyntheticId = Boolean(
+          existingRow &&
+            rawReceiptId &&
+            isSyntheticReceiptId(existingRow.receipt_id) &&
+            existingRow.receipt_id !== rawReceiptId,
+        );
+
+        if (existingRow && !isUpgradingSyntheticId) {
+          const sameReceiptId =
+            !rawReceiptId ||
+            existingRow.receipt_id.toLowerCase() === rawReceiptId.toLowerCase();
+          const samePayload =
+            sameReceiptId &&
+            existingRow.receipt_no === receiptNo &&
+            existingRow.receipt_date === receiptDate &&
+            existingRow.academic_year === academicYear &&
+            existingRow.fee_type === feeType &&
+            Math.abs(Number(existingRow.amount) - amount) < 0.005 &&
+            existingRow.payment_mode === paymentMode &&
+            existingRow.payment_ref === paymentRef &&
+            existingRow.counter === counter &&
+            existingRow.roll_no === resolution.storedRollNo &&
+            existingRow.student_name === studentName &&
+            existingRow.father_name === fatherName &&
+            (existingRow.entry_kind || 'regular') === entryKind &&
+            existingRow.capture === capture;
+
+          if (samePayload) {
+            ignored++;
+            results.push({
+              receipt_no: receiptNo,
+              fee_head: headSpec.head,
+              status: 'duplicate_ignored',
+              reason: 'Duplicate receipt ignored (already recorded).',
+            });
+            continue;
+          }
+        }
+
+        const effectiveReceiptId = existingRow
+          ? isUpgradingSyntheticId
+            ? rawReceiptId
+            : existingRow.receipt_id || incomingReceiptId
+          : incomingReceiptId;
+        const compositeKey = `${effectiveReceiptId}::${headSpec.head}`;
+        const rowId =
+          existingRow?.id ||
+          `ef_${crypto.createHash('sha256').update(compositeKey).digest('hex').slice(0, 24)}`;
+
+        const isWalkinTypoAuto =
+          entryKind === 'walkin' &&
+          resolution.matched &&
+          resolution.matchMethod === 'aadhaar_typo_auto';
 
         if (!resolution.matched) unmatched++;
         if (resolution.enteredKind === 'aadhaar') {
@@ -1651,28 +1901,56 @@ export function registerExamFeeRoutes({
           else if (resolution.reviewStatus === 'pending_review') pendingReviewCount++;
         }
 
-        toUpsert.set(compositeKey, {
+        let itemStatus: ExamFeePushItemResult['status'];
+        let itemReason: string;
+        if (isWalkinTypoAuto) {
+          itemStatus = 'auto_linked_corrected';
+          itemReason = 'Auto-linked with 1-digit Aadhaar typo correction.';
+        } else if (resolution.matched) {
+          itemStatus = 'linked';
+          itemReason = 'Linked to existing student record.';
+        } else if (resolution.reviewStatus === 'conflict') {
+          itemStatus = 'conflict';
+          itemReason = 'Name mismatch against Aadhaar record; flagged for conflict review.';
+        } else if (resolution.reviewStatus === 'pending_review') {
+          itemStatus = 'review';
+          itemReason = 'Queued for manual match review.';
+        } else {
+          itemStatus = 'unmatched';
+          itemReason = 'No matching student record found; stored as unmatched.';
+        }
+
+        results.push({
+          receipt_no: receiptNo,
+          fee_head: headSpec.head,
+          status: itemStatus,
+          reason: itemReason,
+        });
+
+        toUpsert.set(rowId, {
           id: rowId,
-          receiptId,
+          receiptId: effectiveReceiptId,
           receiptNo,
           receiptDate,
           academicYear,
           feeHead: headSpec.head,
           feeType,
+          entryKind,
           amount,
-          paymentMode: truncateStr(item.payment_mode, 40),
+          paymentMode,
           paymentRef,
-          counter: truncateStr(item.counter, 60),
+          counter,
           rollNo: resolution.storedRollNo,
           studentName,
           fatherName,
           course: resolution.resolvedCourse,
           batch: resolution.resolvedBatch,
-          feeStudentId: truncateStr(item.fee_student_id, 40),
+          feeStudentId,
           matchedStudentId: resolution.matchedStudentId,
           matched: resolution.matched ? 1 : 0,
           capture,
           resolution,
+          isWalkinTypoAuto,
         });
       }
 
@@ -1680,16 +1958,19 @@ export function registerExamFeeRoutes({
         const upsertStmt = db.prepare(`
           INSERT INTO exam_fees (
             id, receipt_id, receipt_no, receipt_date, academic_year,
-            fee_head, fee_type, amount, payment_mode, payment_ref,
+            fee_head, fee_type, entry_kind, amount, payment_mode, payment_ref,
             counter, roll_no, student_name, father_name, course,
             batch, fee_student_id, matched_student_id, matched, source,
             capture, received_at, synced_at, created_at, updated_at
-          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-          ON CONFLICT(receipt_id, fee_head) DO UPDATE SET
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+          ON CONFLICT(id) DO UPDATE SET
+            receipt_id = excluded.receipt_id,
             receipt_no = excluded.receipt_no,
             receipt_date = excluded.receipt_date,
             academic_year = excluded.academic_year,
+            fee_head = excluded.fee_head,
             fee_type = excluded.fee_type,
+            entry_kind = excluded.entry_kind,
             amount = excluded.amount,
             payment_mode = excluded.payment_mode,
             payment_ref = excluded.payment_ref,
@@ -1731,6 +2012,7 @@ export function registerExamFeeRoutes({
               row.academicYear,
               row.feeHead,
               row.feeType,
+              row.entryKind,
               row.amount,
               row.paymentMode,
               row.paymentRef,
@@ -1759,12 +2041,21 @@ export function registerExamFeeRoutes({
                 receiptDate: row.receiptDate,
                 feeHead: row.feeHead,
                 feeType: row.feeType,
+                entryKind: row.entryKind,
                 amount: row.amount,
                 studentName: row.studentName,
                 fatherName: row.fatherName,
                 course: row.course,
                 batch: row.batch,
                 resolution: row.resolution,
+              });
+            }
+
+            if (row.isWalkinTypoAuto && row.matchedStudentId && row.resolution.enteredDigits) {
+              saveWalkinTypoVariantAlias({
+                studentId: row.matchedStudentId,
+                enteredDigits: row.resolution.enteredDigits,
+                source: 'walkin_typo_auto',
               });
             }
           }
@@ -1775,7 +2066,7 @@ export function registerExamFeeRoutes({
             actorRole: 'integration',
             action: 'EXAM_FEES_SYNCED',
             target: `${toUpsert.size} receipt item(s)`,
-            details: `Synced ${toUpsert.size} exam fee item(s) [capture=${defaultCapture}] from ${source} (${unmatched} unmatched, ${autoLinkedAadhaar} auto-linked by Aadhaar, ${pendingReviewCount} pending review, ${conflictCount} conflict, ${ignored} ignored, ${tombstoneIgnored} tombstoned).`,
+            details: `Synced ${toUpsert.size} exam fee item(s) [capture=${defaultCapture}] from ${source} (${unmatched} unmatched, ${autoLinkedAadhaar} auto-linked by Aadhaar, ${pendingReviewCount} pending review, ${conflictCount} conflict, ${ignored} ignored, ${tombstoneIgnored} tombstoned, ${invalid} invalid).`,
             ipAddress: extractClientIp(req),
           });
         });
@@ -1830,6 +2121,7 @@ export function registerExamFeeRoutes({
         reconciledNotifications,
         capture: defaultCapture,
         lastSynced: nowIso,
+        results,
       });
     } catch (err) {
       res.status(500).json({
@@ -2231,5 +2523,19 @@ export function registerExamFeeRoutes({
 
   app.post('/api/fee-matches/reviews/:id/unlink', requireAuth, requirePermission('canEdit'), handleUnlink);
   app.post('/api/exam-fees/:id/unlink', requireAuth, requirePermission('canEdit'), handleUnlink);
+
+  app.get('/api/exam-fees/corrections-report', requireAuth, requirePermission('canView'), (_req: Request, res: Response) => {
+    try {
+      const items = listFeeCounterCorrections();
+      res.json({ ok: true, items, total: items.length });
+    } catch (err) {
+      res.status(500).json({
+        ok: false,
+        error: redactAadhaarInString(
+          err instanceof Error ? err.message : 'Failed to build fee counter correction report.',
+        ),
+      });
+    }
+  });
 }
 

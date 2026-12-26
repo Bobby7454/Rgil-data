@@ -1536,7 +1536,9 @@ export function buildCandidateListsForNotification(params: {
       );
       regular.push({
         studentId: st.id,
-        regNo: st.regNo,
+        regNo: st.regNo || '',
+        admissionNo: st.admissionNo || '',
+        regNoPending: !String(st.regNo || '').trim(),
         fullName: st.fullName,
         fatherName: st.fatherName,
         course: courseLabel,
@@ -1775,7 +1777,9 @@ export function buildCandidateListsForNotification(params: {
       const feeCalc = computeSupplementaryFeeDue(selectedPapers, notification.feeSchedule);
       arrears.push({
         studentId: st.id,
-        regNo: st.regNo,
+        regNo: st.regNo || '',
+        admissionNo: st.admissionNo || '',
+        regNoPending: !String(st.regNo || '').trim(),
         fullName: st.fullName,
         fatherName: st.fatherName,
         course: courseLabel,
@@ -1813,7 +1817,11 @@ export function buildCandidateListsForNotification(params: {
         a.course.localeCompare(b.course) ||
         b.batch.localeCompare(a.batch) ||
         (a.regularSemester || 0) - (b.regularSemester || 0) ||
-        a.regNo.localeCompare(b.regNo, undefined, { numeric: true }),
+        (a.regNo || a.admissionNo || '').localeCompare(
+          b.regNo || b.admissionNo || '',
+          undefined,
+          { numeric: true },
+        ),
     );
 
   return {
@@ -2206,10 +2214,15 @@ export function assembleCombinedCandidates(params: {
     if (hasOutOfWindowMatch) {
       needsAttentionReasons.push('Out-of-Window Match (Reconcile needed)');
     }
+    if (ack?.needsRegNoReissue) {
+      needsAttentionReasons.push('Acknowledgement needs Reg No reissue');
+    }
 
     const item: CombinedExamCandidate = {
       studentId,
-      regNo: base.regNo,
+      regNo: base.regNo || '',
+      admissionNo: base.admissionNo || '',
+      regNoPending: !String(base.regNo || '').trim(),
       fullName: base.fullName,
       fatherName: base.fatherName,
       course: base.course,
@@ -2251,7 +2264,11 @@ export function assembleCombinedCandidates(params: {
     (a, b) =>
       a.course.localeCompare(b.course) ||
       b.batch.localeCompare(a.batch) ||
-      a.regNo.localeCompare(b.regNo, undefined, { numeric: true }),
+      (a.regNo || a.admissionNo || '').localeCompare(
+        b.regNo || b.admissionNo || '',
+        undefined,
+        { numeric: true },
+      ),
   );
 
   // Enrich legacy Regular & Supplementary tab lists with cross-references & combined status

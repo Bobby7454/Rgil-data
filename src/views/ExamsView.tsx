@@ -19,12 +19,17 @@ import {
   isBatchValidForCourse,
   totalSemestersForCourse,
 } from '../data/aknuCatalog';
-import { exportRevaluationCsv, exportRevaluationExcel } from '../utils/spreadsheet';
+import {
+  exportNotificationDdReportExcel,
+  exportRevaluationCsv,
+  exportRevaluationExcel,
+} from '../utils/spreadsheet';
 import type {
   ExamAcknowledgementRecord,
   ExamNotificationCandidatesResponse,
   ExamPaperSlot,
   ExamScheduleRecord,
+  NotificationDdReport,
   ParsedTimetableCandidate,
   PaymentCleanupReport,
   RevaluationAcknowledgementRecord,
@@ -145,7 +150,9 @@ export const ExamsView: React.FC<{ initialSection?: ExamHubSection }> = ({
     reconcileNotificationPayments,
     issueExamAcknowledgement,
     voidExamAcknowledgement,
+    reissueAckWithRegNo,
     hideDraftAcknowledgement,
+    fetchNotificationDdReport,
     fetchRevaluationExams,
     detectRevaluationFromAknuResults,
     fetchRevaluationDashboard,
@@ -272,6 +279,16 @@ export const ExamsView: React.FC<{ initialSection?: ExamHubSection }> = ({
   const [hideDraftReason, setHideDraftReason] = useState('');
   const [hideDraftError, setHideDraftError] = useState('');
   const [hidingDraft, setHidingDraft] = useState(false);
+  const [reissueRegNoModal, setReissueRegNoModal] = useState<{
+    ack: ExamAcknowledgementRecord;
+    reason: string;
+  } | null>(null);
+  const [reissuingWithRegNo, setReissuingWithRegNo] = useState(false);
+
+  // University DD Report state
+  const [ddReport, setDdReport] = useState<NotificationDdReport | null>(null);
+  const [loadingDdReport, setLoadingDdReport] = useState(false);
+  const [ddReportError, setDdReportError] = useState('');
 
   useEffect(() => {
     setAckSearchInput((prev) => (prev.trim() === ackSearch ? prev : ackSearch));
@@ -337,6 +354,31 @@ export const ExamsView: React.FC<{ initialSection?: ExamHubSection }> = ({
       void loadAcknowledgementsForSelected();
     }
   }, [hubSection, loadAcknowledgementsForSelected, selectedNotificationId]);
+
+  const loadDdReportForSelected = useCallback(async () => {
+    if (!selectedNotificationId) {
+      setDdReport(null);
+      return;
+    }
+    setLoadingDdReport(true);
+    setDdReportError('');
+    try {
+      const report = await fetchNotificationDdReport(selectedNotificationId);
+      setDdReport(report);
+    } catch (err) {
+      setDdReportError(
+        err instanceof Error ? err.message : 'Unable to load University DD report.',
+      );
+    } finally {
+      setLoadingDdReport(false);
+    }
+  }, [fetchNotificationDdReport, selectedNotificationId]);
+
+  useEffect(() => {
+    if (hubSection === 'reports' && selectedNotificationId) {
+      void loadDdReportForSelected();
+    }
+  }, [hubSection, loadDdReportForSelected, selectedNotificationId]);
 
   useEffect(() => {
     if (hubSection !== 'acknowledgements' || !selectedNotificationId) return;
@@ -1998,6 +2040,18 @@ export const ExamsView: React.FC<{ initialSection?: ExamHubSection }> = ({
                               {ack.status}
                               {ack.isPartial ? ' (Partial)' : ''}
                             </span>
+                            {ack.needsRegNoReissue && ack.status === 'Issued' && (
+                              <span
+                                className="px-1.5 py-0.5 rounded-xs bg-amber-100 text-amber-950 border border-amber-400 font-label text-[11px]"
+                                title={
+                                  ack.currentStudentRegNo
+                                    ? `Mapped Register No: ${ack.currentStudentRegNo}`
+                                    : undefined
+                                }
+                              >
+                                Reg No Reissue Recommended
+                              </span>
+                            )}
                             {ack.hiddenAt && (
                               <span className="px-1.5 py-0.5 rounded-xs bg-slate-100 text-slate-700 border border-slate-300 font-label text-[11px]">
                                 Hidden
@@ -2027,6 +2081,20 @@ export const ExamsView: React.FC<{ initialSection?: ExamHubSection }> = ({
                             >
                               View / Print
                             </button>
+                            {canEdit && ack.needsRegNoReissue && ack.status === 'Issued' && (
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  setReissueRegNoModal({
+                                    ack,
+                                    reason: `Register number issued (${ack.currentStudentRegNo || 'mapped'})`,
+                                  })
+                                }
+                                className="px-2 py-1 rounded-xs border border-amber-500 bg-amber-50 text-amber-950 hover:bg-amber-100 font-label text-label-sm cursor-pointer"
+                              >
+                                Reissue Ack (With Reg No)
+                              </button>
+                            )}
                             {canEdit &&
                               !ack.hiddenAt &&
                               (ack.status === 'Voided' || ack.isPartial) && (
@@ -2071,7 +2139,103 @@ export const ExamsView: React.FC<{ initialSection?: ExamHubSection }> = ({
                 commitAckQuery({ ackId: nextAck.id });
               }
             }}
+            onReissueWithRegNo={async (ackId, reason) => {
+              if (!selectedNotificationId) return;
+              const resp = await reissueAckWithRegNo(selectedNotificationId, ackId, reason);
+              setAckPayload(resp);
+              if (resp.reissued) {
+                commitAckQuery({ ackId: resp.reissued.id });
+              }
+            }}
           />
+
+          {reissueRegNoModal && (
+            <div
+              role="dialog"
+              aria-modal="true"
+              aria-label="Reissue acknowledgement with register number"
+              className="fixed inset-0 z-50 bg-black/50 flex items-center justify-center p-4"
+              onClick={(e) => {
+                if (e.target === e.currentTarget && !reissuingWithRegNo) {
+                  setReissueRegNoModal(null);
+                }
+              }}
+            >
+              <form
+                onSubmit={async (e) => {
+                  e.preventDefault();
+                  const clean = reissueRegNoModal.reason.trim();
+                  if (!clean || !selectedNotificationId) return;
+                  setReissuingWithRegNo(true);
+                  try {
+                    const resp = await reissueAckWithRegNo(
+                      selectedNotificationId,
+                      reissueRegNoModal.ack.id,
+                      clean,
+                    );
+                    setAckPayload(resp);
+                    setReissueRegNoModal(null);
+                    if (resp.reissued) {
+                      commitAckQuery({ ackId: resp.reissued.id });
+                    }
+                  } finally {
+                    setReissuingWithRegNo(false);
+                  }
+                }}
+                className="w-full max-w-md rounded-sm bg-white border-2 border-[#002147] p-5 flex flex-col gap-3"
+              >
+                <div className="font-title text-title-md text-[#002147]">
+                  Reissue Acknowledgement With Register No
+                </div>
+                <p className="font-body text-body-sm text-light-on-surface-variant">
+                  This will void{' '}
+                  <strong className="font-mono text-[#002147]">
+                    {reissueRegNoModal.ack.acknowledgementNo}
+                  </strong>{' '}
+                  (issued while Register No was pending) and create a replacement acknowledgement
+                  bearing{' '}
+                  <strong className="font-mono text-[#002147]">
+                    {reissueRegNoModal.ack.currentStudentRegNo || 'the mapped Register No'}
+                  </strong>
+                  .
+                </p>
+                <label className="flex flex-col gap-1">
+                  <span className="font-label text-label-sm text-light-on-surface">
+                    Mandatory Reissue Reason *
+                  </span>
+                  <input
+                    type="text"
+                    required
+                    value={reissueRegNoModal.reason}
+                    onChange={(e) =>
+                      setReissueRegNoModal((prev) =>
+                        prev ? { ...prev, reason: e.target.value } : null,
+                      )
+                    }
+                    placeholder="e.g. Register number allotted by AKNU"
+                    className="px-3 py-2 rounded-sm border border-light-outline-variant bg-white font-body text-body-md"
+                  />
+                </label>
+                <div className="flex justify-end gap-2 pt-2">
+                  <button
+                    type="button"
+                    disabled={reissuingWithRegNo}
+                    onClick={() => setReissueRegNoModal(null)}
+                    className="px-3.5 py-1.5 rounded-sm border border-light-outline-variant font-label text-label-sm cursor-pointer"
+                  >
+                    Cancel
+                  </button>
+                  <button
+                    type="submit"
+                    disabled={reissuingWithRegNo || !reissueRegNoModal.reason.trim()}
+                    className="px-3.5 py-1.5 rounded-sm bg-[#002147] text-white font-label text-label-sm cursor-pointer disabled:opacity-50"
+                  >
+                    {reissuingWithRegNo ? 'Reissuing…' : 'Confirm Reissue'}
+                  </button>
+                </div>
+              </form>
+            </div>
+          )}
 
           {hideDraftTarget && (
             <div
@@ -3436,18 +3600,329 @@ export const ExamsView: React.FC<{ initialSection?: ExamHubSection }> = ({
       )}
 
       {hubSection === 'reports' && (
-        <div className="p-6 rounded-sm bg-light-surface-container-lowest border border-light-outline-variant flex flex-col gap-2">
-          <div className="flex items-center gap-2 text-light-primary">
-            <span className="material-symbols-outlined text-[22px]" aria-hidden="true">
-              summarize
-            </span>
-            <h2 className="font-title text-title-md">
-              Notification Reports &amp; Unpaid Candidate Exports
-            </h2>
+        <div className="flex flex-col gap-4">
+          <div className="p-4 rounded-sm bg-light-surface-container-lowest border border-light-outline-variant flex flex-wrap items-center justify-between gap-3">
+            <div className="flex flex-wrap items-center gap-2">
+              <label className="font-label text-label-md text-light-on-surface-variant">
+                Notification:
+              </label>
+              <select
+                value={selectedNotificationId}
+                onChange={(e) => handleSelectNotification(e.target.value)}
+                className="min-w-[260px] px-3 py-1.5 rounded-sm border border-light-outline-variant bg-white font-body text-body-md"
+              >
+                {examNotifications.length === 0 ? (
+                  <option value="">No notifications</option>
+                ) : (
+                  examNotifications.map((n) => (
+                    <option key={n.id} value={n.id}>
+                      [{n.status.toUpperCase()}] {stripBbaFromText(n.title)}
+                    </option>
+                  ))
+                )}
+              </select>
+              <button
+                type="button"
+                disabled={loadingDdReport || !selectedNotificationId}
+                onClick={() => void loadDdReportForSelected()}
+                className="px-3 py-1.5 rounded-sm border border-light-outline-variant bg-light-surface-container-low font-label text-label-sm text-light-primary cursor-pointer disabled:opacity-50"
+              >
+                {loadingDdReport ? 'Refreshing…' : 'Refresh DD Report'}
+              </button>
+            </div>
+
+            {ddReport && (
+              <button
+                type="button"
+                onClick={() => exportNotificationDdReportExcel(ddReport)}
+                className="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-sm bg-light-primary text-light-on-primary hover:bg-light-primary-container font-label text-label-md cursor-pointer"
+              >
+                <span className="material-symbols-outlined text-[18px]" aria-hidden="true">
+                  download
+                </span>
+                Download DD Excel
+              </button>
+            )}
           </div>
-          <p className="font-body text-body-md text-light-on-surface-variant">
-            Scheduled for Stage C: per-notification Excel workbooks grouped by batch, unpaid candidate reports, and Fee Counter live eligibility API.
-          </p>
+
+          {ddReportError && (
+            <div className="p-4 rounded-sm bg-red-50 border border-red-300 text-red-900 font-body text-body-sm">
+              {ddReportError}
+            </div>
+          )}
+
+          {loadingDdReport && !ddReport ? (
+            <div className="p-8 rounded-sm bg-light-surface-container-lowest border border-light-outline-variant text-center font-body text-body-md text-light-on-surface-variant">
+              Calculating University DD summary and missing register number list…
+            </div>
+          ) : !ddReport ? (
+            <div className="p-8 rounded-sm bg-light-surface-container-lowest border border-light-outline-variant text-center font-body text-body-md text-light-on-surface-variant">
+              Select an exam notification to view its University DD report.
+            </div>
+          ) : (
+            <>
+              <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-3">
+                <div className="p-4 rounded-sm bg-light-surface-container-lowest border border-light-outline-variant">
+                  <div className="font-label text-label-sm uppercase text-light-on-surface-variant">
+                    Eligible Candidates
+                  </div>
+                  <div className="font-headline text-headline-md text-light-on-surface tabular-nums mt-1">
+                    {ddReport.summary.totalCandidates}
+                  </div>
+                  <div className="font-body text-body-sm text-light-on-surface-variant tabular-nums">
+                    {ddReport.summary.paidOrAckCandidates} paid / ack
+                  </div>
+                </div>
+
+                <div className="p-4 rounded-sm bg-light-surface-container-lowest border border-light-outline-variant">
+                  <div className="font-label text-label-sm uppercase text-light-on-surface-variant">
+                    Missing Register No
+                  </div>
+                  <div
+                    className={`font-headline text-headline-md tabular-nums mt-1 ${
+                      ddReport.summary.missingRegNoCandidates > 0
+                        ? 'text-amber-800'
+                        : 'text-emerald-700'
+                    }`}
+                  >
+                    {ddReport.summary.missingRegNoCandidates}
+                  </div>
+                  <div className="font-body text-body-sm text-light-on-surface-variant">
+                    Awaiting university allotment
+                  </div>
+                </div>
+
+                <div className="p-4 rounded-sm bg-light-surface-container-lowest border border-light-outline-variant">
+                  <div className="font-label text-label-sm uppercase text-light-on-surface-variant">
+                    Regular DD Total
+                  </div>
+                  <div className="font-headline text-headline-md text-light-primary tabular-nums mt-1">
+                    ₹{ddReport.summary.regularPaidTotal.toLocaleString('en-IN')}
+                  </div>
+                  <div className="font-body text-body-sm text-light-on-surface-variant tabular-nums">
+                    Due ₹{ddReport.summary.regularExpectedTotal.toLocaleString('en-IN')} (
+                    {ddReport.summary.regularCandidateCount})
+                  </div>
+                </div>
+
+                <div className="p-4 rounded-sm bg-light-surface-container-lowest border border-light-outline-variant">
+                  <div className="font-label text-label-sm uppercase text-light-on-surface-variant">
+                    Supplementary DD Total
+                  </div>
+                  <div className="font-headline text-headline-md text-light-primary tabular-nums mt-1">
+                    ₹{ddReport.summary.supplementaryPaidTotal.toLocaleString('en-IN')}
+                  </div>
+                  <div className="font-body text-body-sm text-light-on-surface-variant tabular-nums">
+                    Due ₹{ddReport.summary.supplementaryExpectedTotal.toLocaleString('en-IN')} (
+                    {ddReport.summary.supplementaryCandidateCount})
+                  </div>
+                </div>
+
+                <div className="p-4 rounded-sm bg-light-surface-container-lowest border border-light-outline-variant">
+                  <div className="font-label text-label-sm uppercase text-light-on-surface-variant">
+                    Grand Collected / Due
+                  </div>
+                  <div className="font-headline text-headline-md text-emerald-800 tabular-nums mt-1">
+                    ₹{ddReport.summary.grandPaidTotal.toLocaleString('en-IN')}
+                  </div>
+                  <div className="font-body text-body-sm text-light-on-surface-variant tabular-nums">
+                    Expected ₹{ddReport.summary.grandExpectedTotal.toLocaleString('en-IN')}
+                  </div>
+                </div>
+              </div>
+
+              <section className="rounded-sm bg-light-surface-container-lowest border border-light-outline-variant overflow-hidden">
+                <div className="px-4 py-3 border-b border-light-outline-variant">
+                  <h3 className="font-title text-title-sm text-light-on-surface">
+                    Programme &amp; Batch DD Breakdown (
+                    {ddReport.breakdownByProgrammeBatch.length})
+                  </h3>
+                  <p className="font-body text-body-sm text-light-on-surface-variant">
+                    {stripBbaFromText(ddReport.notification.title)}
+                    {ddReport.notification.reference ? ` · ${ddReport.notification.reference}` : ''}
+                  </p>
+                </div>
+                <div className="overflow-x-auto">
+                  <table className="w-full text-left border-collapse">
+                    <thead className="bg-light-surface-container-low border-b border-light-outline-variant font-label text-label-sm text-light-on-surface-variant uppercase">
+                      <tr>
+                        <th className="px-3 py-2">Programme</th>
+                        <th className="px-3 py-2">Batch</th>
+                        <th className="px-3 py-2">Kind</th>
+                        <th className="px-3 py-2">Semester</th>
+                        <th className="px-3 py-2 text-right">Candidates</th>
+                        <th className="px-3 py-2 text-right">Paid / Ack</th>
+                        <th className="px-3 py-2 text-right">Missing Reg No</th>
+                        <th className="px-3 py-2 text-right">Expected Fee</th>
+                        <th className="px-3 py-2 text-right">Collected Fee</th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-light-outline-variant font-body text-body-sm">
+                      {ddReport.breakdownByProgrammeBatch.length === 0 ? (
+                        <tr>
+                          <td
+                            colSpan={9}
+                            className="px-4 py-6 text-center text-light-on-surface-variant"
+                          >
+                            No candidate cohorts found for this notification.
+                          </td>
+                        </tr>
+                      ) : (
+                        ddReport.breakdownByProgrammeBatch.map((row, idx) => (
+                          <tr
+                            key={`${row.programme}-${row.batch}-${row.kind}-${row.semesterLabel}-${idx}`}
+                            className="hover:bg-light-surface-container-low/40"
+                          >
+                            <td className="px-3 py-2 font-medium">{row.programme}</td>
+                            <td className="px-3 py-2 font-mono">{row.batch}</td>
+                            <td className="px-3 py-2">
+                              <span
+                                className={`px-2 py-0.5 rounded-xs text-[11px] font-label ${
+                                  row.kind === 'Regular'
+                                    ? 'bg-light-primary text-light-on-primary'
+                                    : 'bg-light-tertiary-container text-light-on-tertiary-container'
+                                }`}
+                              >
+                                {row.kind}
+                              </span>
+                            </td>
+                            <td className="px-3 py-2">{row.semesterLabel}</td>
+                            <td className="px-3 py-2 text-right tabular-nums">
+                              {row.candidateCount}
+                            </td>
+                            <td className="px-3 py-2 text-right tabular-nums">{row.paidCount}</td>
+                            <td className="px-3 py-2 text-right tabular-nums">
+                              {row.missingRegNoCount > 0 ? (
+                                <span className="font-semibold text-amber-800">
+                                  {row.missingRegNoCount}
+                                </span>
+                              ) : (
+                                0
+                              )}
+                            </td>
+                            <td className="px-3 py-2 text-right font-mono tabular-nums">
+                              ₹{row.expectedTotal.toLocaleString('en-IN')}
+                            </td>
+                            <td className="px-3 py-2 text-right font-mono font-semibold tabular-nums">
+                              ₹{row.paidTotal.toLocaleString('en-IN')}
+                            </td>
+                          </tr>
+                        ))
+                      )}
+                    </tbody>
+                  </table>
+                </div>
+              </section>
+
+              <section className="rounded-sm bg-light-surface-container-lowest border border-light-outline-variant overflow-hidden">
+                <div className="px-4 py-3 border-b border-light-outline-variant flex flex-wrap items-center justify-between gap-2">
+                  <div>
+                    <h3 className="font-title text-title-sm text-light-on-surface">
+                      Candidates Missing Register Number ({ddReport.missingRegNoStudents.length})
+                    </h3>
+                    <p className="font-body text-body-sm text-light-on-surface-variant">
+                      First-year or pending-allotment candidates included in DD calculations (Aadhaar shown masked).
+                    </p>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => navigate('upload', { query: { tab: 'reg-no-mapping' } })}
+                    className="font-label text-label-sm text-light-primary hover:underline cursor-pointer"
+                  >
+                    Map Register Numbers →
+                  </button>
+                </div>
+                {ddReport.missingRegNoStudents.length === 0 ? (
+                  <div className="p-6 text-center font-body text-body-sm text-emerald-800">
+                    All eligible candidates in this notification already have university register numbers mapped.
+                  </div>
+                ) : (
+                  <div className="overflow-x-auto">
+                    <table className="w-full text-left border-collapse">
+                      <thead className="bg-light-surface-container-low border-b border-light-outline-variant font-label text-label-sm text-light-on-surface-variant uppercase">
+                        <tr>
+                          <th className="px-3 py-2">Register No</th>
+                          <th className="px-3 py-2">Admission No</th>
+                          <th className="px-3 py-2">Student Name</th>
+                          <th className="px-3 py-2">Course &amp; Batch</th>
+                          <th className="px-3 py-2">Aadhaar (Masked)</th>
+                          <th className="px-3 py-2">Appearance</th>
+                          <th className="px-3 py-2 text-right">Due</th>
+                          <th className="px-3 py-2 text-right">Paid</th>
+                          <th className="px-3 py-2">Status / Ack</th>
+                        </tr>
+                      </thead>
+                      <tbody className="divide-y divide-light-outline-variant font-body text-body-sm">
+                        {ddReport.missingRegNoStudents.map((stu) => (
+                          <tr
+                            key={stu.studentId}
+                            className="hover:bg-light-surface-container-low/40"
+                          >
+                            <td className="px-3 py-2">
+                              <span className="px-2 py-0.5 rounded-xs bg-amber-100 text-amber-950 border border-amber-300 font-label text-[11px]">
+                                Register No pending
+                              </span>
+                            </td>
+                            <td className="px-3 py-2 font-mono text-xs">
+                              {stu.admissionNo || '—'}
+                            </td>
+                            <td className="px-3 py-2">
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  navigate('student-details', { studentId: stu.studentId })
+                                }
+                                className="font-label text-label-md text-light-primary hover:underline text-left cursor-pointer"
+                              >
+                                {stu.fullName}
+                              </button>
+                              {stu.fatherName && (
+                                <div className="text-[11px] text-light-on-surface-variant">
+                                  S/o D/o {stu.fatherName}
+                                </div>
+                              )}
+                            </td>
+                            <td className="px-3 py-2 text-xs">
+                              <div>{stu.course}</div>
+                              <div className="text-light-on-surface-variant font-mono">
+                                {stu.batch}
+                              </div>
+                            </td>
+                            <td className="px-3 py-2 font-mono text-xs">
+                              {stu.aadhaarMasked || '—'}
+                            </td>
+                            <td className="px-3 py-2 text-xs">{stu.kindSummary}</td>
+                            <td className="px-3 py-2 text-right font-mono tabular-nums">
+                              ₹{stu.feeDue.toLocaleString('en-IN')}
+                            </td>
+                            <td className="px-3 py-2 text-right font-mono font-semibold tabular-nums">
+                              ₹{stu.feePaid.toLocaleString('en-IN')}
+                            </td>
+                            <td className="px-3 py-2 text-xs">
+                              <span
+                                className={`px-2 py-0.5 rounded-xs border font-label text-[11px] ${
+                                  stu.overallStatus === 'Acknowledged' || stu.overallStatus === 'Paid'
+                                    ? 'bg-emerald-50 text-emerald-800 border-emerald-300'
+                                    : 'bg-amber-50 text-amber-900 border-amber-300'
+                                }`}
+                              >
+                                {stu.overallStatus}
+                              </span>
+                              {stu.acknowledgementNo && (
+                                <div className="font-mono text-[11px] text-light-primary mt-0.5">
+                                  {stu.acknowledgementNo}
+                                </div>
+                              )}
+                            </td>
+                          </tr>
+                        ))}
+                      </tbody>
+                    </table>
+                  </div>
+                )}
+              </section>
+            </>
+          )}
         </div>
       )}
 

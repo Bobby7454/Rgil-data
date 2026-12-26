@@ -5,7 +5,15 @@ import {
   STUDENT_FORM_ORDER,
   STUDENT_HEADER_RULES,
 } from '../data/aknuCatalog';
-import type { ExamFeeRecord, PaperResultRecord, RevaluationApplicationRecord, StudentRecord } from '../types/academic';
+import type {
+  ExamFeeRecord,
+  FeeCounterCorrectionItem,
+  NotificationDdReport,
+  PaperResultRecord,
+  RegNoMappingPreviewRow,
+  RevaluationApplicationRecord,
+  StudentRecord,
+} from '../types/academic';
 import { isMaskedAadhaarFormatClient, maskAadhaarValue } from './aadhaar';
 
 function formatCellText(v: unknown): string {
@@ -729,4 +737,138 @@ export function exportRevaluationCsv(
   document.body.removeChild(link);
   setTimeout(() => URL.revokeObjectURL(url), 1000);
 }
+
+export function downloadRegNoMappingTemplate(): void {
+  const sampleRows = [
+    {
+      admission_no: 'RGIL/2026/LLB/001',
+      aadhaar: '123412341234',
+      name: 'LAKSHMI NARAYANA',
+      father_name: 'VENKATA RAO',
+      dob: '2004-05-15',
+      register_no: '269029700001',
+    },
+  ];
+  const ws = XLSX.utils.json_to_sheet(sampleRows, {
+    header: ['admission_no', 'aadhaar', 'name', 'father_name', 'dob', 'register_no'],
+  });
+  const wb = XLSX.utils.book_new();
+  XLSX.utils.book_append_sheet(wb, ws, 'RegisterNoMapping');
+  XLSX.writeFile(wb, 'rgil-reg-no-mapping-template.xlsx');
+}
+
+export function exportRegNoMappingFailuresExcel(
+  rows: RegNoMappingPreviewRow[],
+  fileName = 'rgil-reg-no-mapping-issues.xlsx',
+): void {
+  const out = rows
+    .filter((r) => r.status !== 'matched')
+    .map((r) => ({
+      'Row #': r.rowNumber,
+      Status: r.status.replace(/_/g, ' '),
+      'Admission No': r.admissionNo || '',
+      'Aadhaar (Masked)': r.aadhaarMasked || '',
+      Name: r.fullName || '',
+      'Father Name': r.fatherName || '',
+      DOB: r.dob || '',
+      'Register No (File)': r.registerNo || '',
+      'Existing Reg No (DB)': r.existingRegNo || '',
+      'Matched Student': r.matchedStudentName || '',
+      Course: r.course || '',
+      Batch: r.batch || '',
+      Reason: r.reason || '',
+    }));
+  const wb = XLSX.utils.book_new();
+  XLSX.utils.book_append_sheet(wb, XLSX.utils.json_to_sheet(out), 'Unmatched & Issues');
+  XLSX.writeFile(wb, fileName);
+}
+
+export function exportFeeCounterCorrectionsExcel(
+  items: FeeCounterCorrectionItem[],
+  fileName = 'rgil-fee-counter-corrections.xlsx',
+): void {
+  const rows = items.map((c) => ({
+    'Receipt No': c.receiptNo,
+    'Receipt Date': c.receiptDate,
+    Counter: c.counter,
+    'Fee Head': c.feeHead,
+    'Fee Type': c.feeType,
+    Amount: c.amount,
+    'Entry Kind': c.entryKind === 'walkin' ? 'Walk-in' : 'Regular',
+    'Student Register No': c.studentRegNo || 'Pending',
+    'Admission No': c.studentAdmissionNo || '',
+    'Student Name (DB)': c.recordName,
+    'Entered Name (Counter)': c.enteredName,
+    'Name Match %': c.nameScore !== null ? Math.round(c.nameScore * 100) : '',
+    'Aadhaar (DB Masked)': c.recordAadhaarMasked || '',
+    'Aadhaar (Counter Masked)': c.enteredAadhaarMasked || '',
+    'Aadhaar Digit Diff': c.aadhaarDistance ?? '',
+    'Match Method': c.matchMethod,
+    'Correction Type': c.correctionType.replace(/_/g, ' '),
+    'Resolved By': c.resolvedBy,
+    'Resolved At': c.resolvedAt,
+  }));
+  const wb = XLSX.utils.book_new();
+  XLSX.utils.book_append_sheet(wb, XLSX.utils.json_to_sheet(rows), 'Fee Counter Corrections');
+  XLSX.writeFile(wb, fileName);
+}
+
+export function exportNotificationDdReportExcel(
+  report: NotificationDdReport,
+  fileName?: string,
+): void {
+  const wb = XLSX.utils.book_new();
+  const summaryRows = [
+    { Metric: 'Notification Title', Value: report.notification.title },
+    { Metric: 'Reference No', Value: report.notification.reference || '—' },
+    { Metric: 'Session', Value: report.notification.sessionLabel || '—' },
+    { Metric: 'Total Eligible Candidates', Value: report.summary.totalCandidates },
+    { Metric: 'Paid / Acknowledged Candidates', Value: report.summary.paidOrAckCandidates },
+    { Metric: 'Candidates Missing Register Number', Value: report.summary.missingRegNoCandidates },
+    { Metric: 'Regular Candidates', Value: report.summary.regularCandidateCount },
+    { Metric: 'Regular Expected Total (Rs)', Value: report.summary.regularExpectedTotal },
+    { Metric: 'Regular Collected Total (Rs)', Value: report.summary.regularPaidTotal },
+    { Metric: 'Supplementary Candidates', Value: report.summary.supplementaryCandidateCount },
+    { Metric: 'Supplementary Expected Total (Rs)', Value: report.summary.supplementaryExpectedTotal },
+    { Metric: 'Supplementary Collected Total (Rs)', Value: report.summary.supplementaryPaidTotal },
+    { Metric: 'Grand Expected DD Total (Rs)', Value: report.summary.grandExpectedTotal },
+    { Metric: 'Grand Collected Total (Rs)', Value: report.summary.grandPaidTotal },
+  ];
+  XLSX.utils.book_append_sheet(wb, XLSX.utils.json_to_sheet(summaryRows), 'DD Summary');
+
+  const breakdownRows = report.breakdownByProgrammeBatch.map((b) => ({
+    Programme: b.programme,
+    Batch: b.batch,
+    Kind: b.kind,
+    Semester: b.semesterLabel,
+    Candidates: b.candidateCount,
+    'Paid / Ack': b.paidCount,
+    'Missing Reg No': b.missingRegNoCount,
+    'Expected Fee (Rs)': b.expectedTotal,
+    'Collected Fee (Rs)': b.paidTotal,
+  }));
+  XLSX.utils.book_append_sheet(wb, XLSX.utils.json_to_sheet(breakdownRows), 'Programme Breakdown');
+
+  const missingRows = report.missingRegNoStudents.map((m) => ({
+    'Register No': 'Pending',
+    'Admission No': m.admissionNo || '—',
+    'Student Name': m.fullName,
+    'Father Name': m.fatherName || '',
+    Course: m.course,
+    Batch: m.batch,
+    'Aadhaar (Masked)': m.aadhaarMasked || '',
+    Appearance: m.kindSummary,
+    'Fee Due (Rs)': m.feeDue,
+    'Fee Paid (Rs)': m.feePaid,
+    Status: m.overallStatus,
+    'Acknowledgement No': m.acknowledgementNo || '',
+  }));
+  XLSX.utils.book_append_sheet(wb, XLSX.utils.json_to_sheet(missingRows), 'Missing Register No');
+
+  const safeSlug = (report.notification.sessionLabel || report.notification.id || 'dd-report')
+    .replace(/[^a-zA-Z0-9_-]+/g, '_')
+    .toLowerCase();
+  XLSX.writeFile(wb, fileName || `rgil-dd-report-${safeSlug}.xlsx`);
+}
+
 

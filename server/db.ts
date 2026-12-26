@@ -1846,6 +1846,60 @@ db.exec(`
   }
 }
 
+// Idempotent Stage 2 Migration: walk-in entry_kind, receipt_no+fee_head+counter index, and reg_no_mapping_batches
+{
+  const efCols = db.prepare('PRAGMA table_info(exam_fees)').all() as unknown as Array<{ name: string }>;
+  const efColSet = new Set(efCols.map((c) => c.name));
+  const fmrCols = db.prepare('PRAGMA table_info(fee_match_reviews)').all() as unknown as Array<{ name: string }>;
+  const fmrColSet = new Set(fmrCols.map((c) => c.name));
+  const hasRegNoMappingBatches = Boolean(
+    db.prepare("SELECT name FROM sqlite_master WHERE type='table' AND name='reg_no_mapping_batches'").get(),
+  );
+
+  const needsStage2Backup =
+    !efColSet.has('entry_kind') ||
+    !fmrColSet.has('entry_kind') ||
+    !hasRegNoMappingBatches;
+
+  if (DB_EXISTED_BEFORE_OPEN && needsStage2Backup) {
+    try {
+      const backupDir = path.join(path.dirname(DB_FILE), 'backups');
+      fs.mkdirSync(backupDir, { recursive: true });
+      const stamp = new Date().toISOString().replace(/[:.]/g, '-');
+      const backupPath = path.join(backupDir, `rgil-pre-stage2-aadhaar-${stamp}.sqlite`).replace(/'/g, "''");
+      db.exec(`VACUUM INTO '${backupPath}'`);
+    } catch (err) {
+      console.warn('Pre-Stage-2 DB backup skipped:', err instanceof Error ? err.message : err);
+    }
+  }
+
+  if (!efColSet.has('entry_kind')) {
+    db.exec("ALTER TABLE exam_fees ADD COLUMN entry_kind TEXT NOT NULL DEFAULT 'regular';");
+  }
+  if (!fmrColSet.has('entry_kind')) {
+    db.exec("ALTER TABLE fee_match_reviews ADD COLUMN entry_kind TEXT NOT NULL DEFAULT 'regular';");
+  }
+
+  db.exec(`
+    CREATE INDEX IF NOT EXISTS idx_exam_fees_receipt_head_counter ON exam_fees(receipt_no, fee_head, counter);
+    CREATE INDEX IF NOT EXISTS idx_exam_fees_entry_kind ON exam_fees(entry_kind);
+
+    CREATE TABLE IF NOT EXISTS reg_no_mapping_batches (
+      id TEXT PRIMARY KEY,
+      file_name TEXT NOT NULL DEFAULT '',
+      matched_count INTEGER NOT NULL DEFAULT 0,
+      items_json TEXT NOT NULL DEFAULT '[]',
+      created_by TEXT NOT NULL DEFAULT '',
+      created_at TEXT NOT NULL,
+      undone_at TEXT DEFAULT NULL,
+      undone_by TEXT NOT NULL DEFAULT '',
+      undo_reason TEXT NOT NULL DEFAULT ''
+    );
+
+    CREATE INDEX IF NOT EXISTS idx_reg_no_mapping_batches_created ON reg_no_mapping_batches(created_at DESC);
+  `);
+}
+
 // Idempotent paper_catalog seed (preserves existing staff configuration such as counts_for_fee)
 {
   const seedStmt = db.prepare(`

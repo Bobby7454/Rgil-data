@@ -60,12 +60,15 @@ import type {
   ExamPaperSlot,
   ExamScheduleRecord,
   FeeAllocationTargetOption,
+  FeeCounterCorrectionItem,
   FeeMatchReviewRecord,
   FirstYearUploadBatchRecord,
   FirstYearUploadPreviewResult,
   IssueType,
   LastChanceRule,
   NavPage,
+  NeedsAttentionFeedPayload,
+  NotificationDdReport,
   NotificationDeletePreview,
   NotificationPdfParseResult,
   PaperCatalogRecord,
@@ -76,6 +79,8 @@ import type {
   ReadmissionCorrectionRecord,
   ReadmissionHistoryRecord,
   ReconcilePreviewResult,
+  RegNoMappingBatchRecord,
+  RegNoMappingPreviewResult,
   RevaluationAcknowledgementRecord,
   RevaluationApplicationRecord,
   RevaluationApplicationStatus,
@@ -387,6 +392,24 @@ interface RecordsContextValue {
     batchId: string,
     reason?: string,
   ) => Promise<{ batchId: string; removedStudentsCount: number; unlinkedFeesCount: number }>;
+  previewRegNoMapping: (rows: Record<string, unknown>[]) => Promise<RegNoMappingPreviewResult>;
+  applyRegNoMapping: (input: {
+    rows: Record<string, unknown>[];
+    fileName?: string;
+  }) => Promise<{
+    batchId: string;
+    matchedCount: number;
+    autoLinkedFeesCount: number;
+    reconciledNotificationsCount: number;
+    preview: RegNoMappingPreviewResult;
+  }>;
+  fetchRegNoMappingBatches: () => Promise<RegNoMappingBatchRecord[]>;
+  undoRegNoMappingBatch: (
+    batchId: string,
+    reason?: string,
+  ) => Promise<{ batchId: string; revertedStudentsCount: number }>;
+  fetchFeeCounterCorrections: () => Promise<FeeCounterCorrectionItem[]>;
+  fetchNeedsAttentionFeed: () => Promise<NeedsAttentionFeedPayload>;
   setStudentDiscontinuation: (
     studentId: string,
     input: {
@@ -674,6 +697,17 @@ interface RecordsContextValue {
       reissued: ExamAcknowledgementRecord | null;
     } & ExamNotificationCandidatesResponse
   >;
+  reissueAckWithRegNo: (
+    notificationId: string,
+    ackId: string,
+    reason: string,
+  ) => Promise<
+    {
+      voided: ExamAcknowledgementRecord;
+      reissued: ExamAcknowledgementRecord;
+    } & ExamNotificationCandidatesResponse
+  >;
+  fetchNotificationDdReport: (notificationId: string) => Promise<NotificationDdReport>;
   hideDraftAcknowledgement: (
     notificationId: string,
     ackId: string,
@@ -4950,6 +4984,41 @@ export const RecordsProvider: React.FC<{ children: React.ReactNode }> = ({ child
     [apiFetch, hasPermission, setCachedNotificationCandidates, showToast],
   );
 
+  const reissueAckWithRegNo = useCallback(
+    async (notificationId: string, ackId: string, reason: string) => {
+      if (!hasPermission('canEdit')) {
+        const err = new Error('Edit permission is required to reissue acknowledgements.');
+        showToast(err.message);
+        throw err;
+      }
+      const resp = await apiFetch<
+        {
+          voided: ExamAcknowledgementRecord;
+          reissued: ExamAcknowledgementRecord;
+        } & ExamNotificationCandidatesResponse
+      >(
+        `/api/exam-notifications/${encodeURIComponent(notificationId)}/acknowledgements/${encodeURIComponent(ackId)}/reissue-with-regno`,
+        { method: 'POST', body: JSON.stringify({ reason }) },
+      );
+      setCachedNotificationCandidates(notificationId, resp, false);
+      showToast(
+        `Voided ${resp.voided.acknowledgementNo} and reissued ${resp.reissued.acknowledgementNo} with mapped Register No.`,
+      );
+      return resp;
+    },
+    [apiFetch, hasPermission, setCachedNotificationCandidates, showToast],
+  );
+
+  const fetchNotificationDdReport = useCallback(
+    async (notificationId: string): Promise<NotificationDdReport> => {
+      const resp = await apiFetch<{ report: NotificationDdReport }>(
+        `/api/exam-notifications/${encodeURIComponent(notificationId)}/dd-report`,
+      );
+      return resp.report;
+    },
+    [apiFetch],
+  );
+
   const hideDraftAcknowledgement = useCallback(
     async (
       notificationId: string,
@@ -6329,6 +6398,86 @@ export const RecordsProvider: React.FC<{ children: React.ReactNode }> = ({ child
     [apiFetch, loadWorkspaceData, showToast, user],
   );
 
+  const previewRegNoMapping = useCallback(
+    async (rows: Record<string, unknown>[]) => {
+      const resp = await apiFetch<{ preview: RegNoMappingPreviewResult }>(
+        '/api/students/reg-no-mapping/preview',
+        {
+          method: 'POST',
+          body: JSON.stringify({ rows }),
+        },
+      );
+      return resp.preview;
+    },
+    [apiFetch],
+  );
+
+  const applyRegNoMapping = useCallback(
+    async (input: { rows: Record<string, unknown>[]; fileName?: string }) => {
+      const resp = await apiFetch<{
+        batchId: string;
+        matchedCount: number;
+        autoLinkedFeesCount: number;
+        reconciledNotificationsCount: number;
+        preview: RegNoMappingPreviewResult;
+      }>('/api/students/reg-no-mapping/apply', {
+        method: 'POST',
+        body: JSON.stringify(input),
+      });
+      if (user) {
+        await loadWorkspaceData(user);
+      }
+      invalidateNotificationCandidatesCache();
+      showToast(
+        `Mapped ${resp.matchedCount} Register Number(s)${resp.autoLinkedFeesCount > 0 ? ` · Auto-linked ${resp.autoLinkedFeesCount} fee receipt(s)` : ''}.`,
+      );
+      return resp;
+    },
+    [apiFetch, invalidateNotificationCandidatesCache, loadWorkspaceData, showToast, user],
+  );
+
+  const fetchRegNoMappingBatches = useCallback(async () => {
+    const resp = await apiFetch<{ batches: RegNoMappingBatchRecord[] }>(
+      '/api/students/reg-no-mapping/batches',
+    );
+    return resp.batches || [];
+  }, [apiFetch]);
+
+  const undoRegNoMappingBatch = useCallback(
+    async (batchId: string, reason?: string) => {
+      const resp = await apiFetch<{
+        batchId: string;
+        revertedStudentsCount: number;
+      }>(`/api/students/reg-no-mapping/undo/${encodeURIComponent(batchId)}`, {
+        method: 'POST',
+        body: JSON.stringify({ reason: reason || 'Undone by staff' }),
+      });
+      if (user) {
+        await loadWorkspaceData(user);
+      }
+      invalidateNotificationCandidatesCache();
+      showToast(
+        `Undid mapping batch: cleared Register Number on ${resp.revertedStudentsCount} student(s).`,
+      );
+      return resp;
+    },
+    [apiFetch, invalidateNotificationCandidatesCache, loadWorkspaceData, showToast, user],
+  );
+
+  const fetchFeeCounterCorrections = useCallback(async () => {
+    const resp = await apiFetch<{ items: FeeCounterCorrectionItem[] }>(
+      '/api/exam-fees/corrections-report',
+    );
+    return resp.items || [];
+  }, [apiFetch]);
+
+  const fetchNeedsAttentionFeed = useCallback(async () => {
+    const resp = await apiFetch<{ feed: NeedsAttentionFeedPayload }>(
+      '/api/automation/needs-attention',
+    );
+    return resp.feed;
+  }, [apiFetch]);
+
   const value: RecordsContextValue = {
     user,
     authReady,
@@ -6395,6 +6544,12 @@ export const RecordsProvider: React.FC<{ children: React.ReactNode }> = ({ child
     importFirstYearStudents,
     fetchFirstYearBatches,
     undoFirstYearBatch,
+    previewRegNoMapping,
+    applyRegNoMapping,
+    fetchRegNoMappingBatches,
+    undoRegNoMappingBatch,
+    fetchFeeCounterCorrections,
+    fetchNeedsAttentionFeed,
     setStudentDiscontinuation,
     reEvaluateStudentStatus,
     deleteStudent,
@@ -6447,6 +6602,8 @@ export const RecordsProvider: React.FC<{ children: React.ReactNode }> = ({ child
     unlinkExamFeeAllocation,
     issueExamAcknowledgement,
     voidExamAcknowledgement,
+    reissueAckWithRegNo,
+    fetchNotificationDdReport,
     hideDraftAcknowledgement,
     previewNotificationDelete,
     softDeleteExamNotification,

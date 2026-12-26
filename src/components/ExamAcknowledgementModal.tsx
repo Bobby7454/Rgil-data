@@ -35,6 +35,7 @@ interface ExamAcknowledgementModalProps {
   canVoid: boolean;
   onClose: () => void;
   onVoid: (ackId: string, options: { reason: string; reissue: boolean }) => Promise<void>;
+  onReissueWithRegNo?: (ackId: string, reason: string) => Promise<void>;
 }
 
 function formatInr(amount: number | null | undefined): string {
@@ -54,6 +55,7 @@ export const ExamAcknowledgementModal: React.FC<ExamAcknowledgementModalProps> =
   canVoid,
   onClose,
   onVoid,
+  onReissueWithRegNo,
 }) => {
   const [showVoidForm, setShowVoidForm] = useState(false);
   const [voidReason, setVoidReason] = useState('');
@@ -248,6 +250,36 @@ export const ExamAcknowledgementModal: React.FC<ExamAcknowledgementModalProps> =
             </button>
           </div>
         </div>
+
+        {acknowledgement?.needsRegNoReissue &&
+          acknowledgement.status === 'Issued' &&
+          canVoid &&
+          onReissueWithRegNo && (
+            <div className="px-4 py-2.5 bg-amber-50 border-b border-amber-300 flex flex-wrap items-center justify-between gap-2 print:hidden shrink-0">
+              <div className="font-body text-body-sm text-amber-950">
+                Student now has Register No{' '}
+                <strong className="font-mono">{acknowledgement.currentStudentRegNo}</strong> mapped. Reissue to print with the official Register Number (voids this pending receipt).
+              </div>
+              <button
+                type="button"
+                disabled={submittingVoid}
+                onClick={async () => {
+                  setSubmittingVoid(true);
+                  try {
+                    await onReissueWithRegNo(
+                      acknowledgement.id,
+                      'University Register Number allotted — updating acknowledgement',
+                    );
+                  } finally {
+                    setSubmittingVoid(false);
+                  }
+                }}
+                className="px-3 py-1.5 rounded-xs bg-amber-900 text-white font-label text-label-sm cursor-pointer disabled:opacity-60"
+              >
+                {submittingVoid ? 'Reissuing...' : 'Reissue Ack (With Reg No)'}
+              </button>
+            </div>
+          )}
 
         {/* Void / Reissue Form Panel (hidden during printing) */}
         {showVoidForm && canVoid && activeAck.status === 'Issued' && (

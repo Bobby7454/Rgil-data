@@ -148,6 +148,7 @@ export const ExamCandidatesPanel: React.FC<ExamCandidatesPanelProps> = ({
     undoReconcileBatch,
     issueExamAcknowledgement,
     voidExamAcknowledgement,
+    reissueAckWithRegNo,
     currentRoute,
     historyState,
     navigationNonce,
@@ -321,6 +322,14 @@ export const ExamCandidatesPanel: React.FC<ExamCandidatesPanelProps> = ({
   const [issuingAckStuId, setIssuingAckStuId] = useState<string | null>(null);
   const [partialAckModal, setPartialAckModal] = useState<CombinedExamCandidate | null>(null);
   const [partialAckReason, setPartialAckReason] = useState('');
+  const [reissueRegNoModal, setReissueRegNoModal] = useState<{
+    candidate: CombinedExamCandidate;
+    ack: ExamAcknowledgementRecord;
+  } | null>(null);
+  const [reissueRegNoReason, setReissueRegNoReason] = useState(
+    'University Register Number allotted — updating acknowledgement',
+  );
+  const [reissuingWithRegNo, setReissuingWithRegNo] = useState(false);
 
   // Mandatory reason prompt when unticking a supplementary paper
   const [untickModal, setUntickModal] = useState<{
@@ -575,7 +584,7 @@ export const ExamCandidatesPanel: React.FC<ExamCandidatesPanelProps> = ({
       if (programmeFilter !== 'ALL' && cProg !== programmeFilter) return false;
       if (batchFilter !== 'ALL' && c.batch !== batchFilter) return false;
       if (q) {
-        const hay = `${c.regNo} ${c.fullName} ${c.fatherName} ${c.batch} ${c.pendingBadge || ''} ${c.papers
+        const hay = `${c.regNo} ${c.admissionNo || ''} ${c.fullName} ${c.fatherName} ${c.batch} ${c.pendingBadge || ''} ${c.papers
           .map((p) => `${p.paperCode} ${p.paperName}`)
           .join(' ')}`.toLowerCase();
         if (!hay.includes(q)) return false;
@@ -1107,6 +1116,23 @@ export const ExamCandidatesPanel: React.FC<ExamCandidatesPanelProps> = ({
     setIssuedAckOverride(nextAck);
     if (nextAck && nextAck.id !== activeAckId) {
       updateCandidateQuery({ ackId: nextAck.id });
+    }
+  };
+
+  const handleConfirmReissueWithRegNo = async (ackId: string, reason: string) => {
+    if (!activeNotifId) return;
+    setReissuingWithRegNo(true);
+    try {
+      const resp = await reissueAckWithRegNo(activeNotifId, ackId, reason);
+      setPayload(resp);
+      setReissueRegNoModal(null);
+      setIssuedAckOverride(resp.reissued);
+      updateCandidateQuery(
+        { ackId: resp.reissued.id },
+        { push: true, highlightId: resp.reissued.studentId, openGroups: Array.from(openKeys) },
+      );
+    } finally {
+      setReissuingWithRegNo(false);
     }
   };
 
@@ -1959,13 +1985,18 @@ export const ExamCandidatesPanel: React.FC<ExamCandidatesPanelProps> = ({
                                                         </span>
                                                       )}
                                                     </div>
-                                                    <div className="font-mono text-label-sm text-light-on-surface-variant">
+                                                    <div className="font-mono text-label-sm text-light-on-surface-variant flex flex-wrap items-center gap-1.5">
                                                       {c.regNo ? (
-                                                        c.regNo
+                                                        <span>{c.regNo}</span>
                                                       ) : (
-                                                        <span className="inline-flex items-center px-1.5 py-0.5 rounded-xs bg-warning-container text-on-warning-container font-label text-[11px]">
-                                                          Register No pending
-                                                        </span>
+                                                        <>
+                                                          {c.admissionNo && (
+                                                            <span>{c.admissionNo}</span>
+                                                          )}
+                                                          <span className="inline-flex items-center px-1.5 py-0.5 rounded-xs bg-warning-container text-on-warning-container font-label text-[11px]">
+                                                            Register No pending
+                                                          </span>
+                                                        </>
                                                       )}
                                                     </div>
                                                     <div className="text-label-sm text-light-on-surface-variant">
@@ -2356,26 +2387,47 @@ export const ExamCandidatesPanel: React.FC<ExamCandidatesPanelProps> = ({
                                                     <div className="flex flex-col items-end gap-1">
                                                       <div className="flex items-center gap-1">
                                                         {comb?.acknowledgement ? (
-                                                          <button
-                                                            type="button"
-                                                            onClick={(e) => {
-                                                              e.stopPropagation();
-                                                              updateCandidateQuery(
-                                                                { ackId: comb.acknowledgement!.id },
-                                                                {
-                                                                  push: true,
-                                                                  highlightId: c.studentId,
-                                                                  openGroups: Array.from(openKeys),
-                                                                },
-                                                              );
-                                                            }}
-                                                            className="px-2 py-1 rounded-xs bg-light-primary text-light-on-primary font-label text-label-sm cursor-pointer"
-                                                          >
-                                                            Ack{' '}
-                                                            {comb.acknowledgement.isPartial
-                                                              ? '(Partial)'
-                                                              : ''}
-                                                          </button>
+                                                          <>
+                                                            <button
+                                                              type="button"
+                                                              onClick={(e) => {
+                                                                e.stopPropagation();
+                                                                updateCandidateQuery(
+                                                                  { ackId: comb.acknowledgement!.id },
+                                                                  {
+                                                                    push: true,
+                                                                    highlightId: c.studentId,
+                                                                    openGroups: Array.from(openKeys),
+                                                                  },
+                                                                );
+                                                              }}
+                                                              className="px-2 py-1 rounded-xs bg-light-primary text-light-on-primary font-label text-label-sm cursor-pointer"
+                                                            >
+                                                              Ack{' '}
+                                                              {comb.acknowledgement.isPartial
+                                                                ? '(Partial)'
+                                                                : ''}
+                                                            </button>
+                                                            {canAddOrEdit && comb.acknowledgement.needsRegNoReissue && (
+                                                              <button
+                                                                type="button"
+                                                                onClick={(e) => {
+                                                                  e.stopPropagation();
+                                                                  setReissueRegNoReason(
+                                                                    'University Register Number allotted — updating acknowledgement',
+                                                                  );
+                                                                  setReissueRegNoModal({
+                                                                    candidate: comb,
+                                                                    ack: comb.acknowledgement!,
+                                                                  });
+                                                                }}
+                                                                title={`Student now has Register No ${comb.acknowledgement.currentStudentRegNo || comb.regNo}`}
+                                                                className="px-2 py-1 rounded-xs bg-amber-100 text-amber-950 border border-amber-400 font-label text-[11px] cursor-pointer"
+                                                              >
+                                                                Reissue Ack (With Reg No)
+                                                              </button>
+                                                            )}
+                                                          </>
                                                         ) : (
                                                           canAddOrEdit &&
                                                           comb &&
@@ -3262,7 +3314,70 @@ export const ExamCandidatesPanel: React.FC<ExamCandidatesPanelProps> = ({
         canVoid={canEdit}
         onClose={() => goBack('exams/candidates')}
         onVoid={handleVoidOrReissueAck}
+        onReissueWithRegNo={handleConfirmReissueWithRegNo}
       />
+
+      {reissueRegNoModal && (
+        <div
+          role="dialog"
+          aria-modal="true"
+          aria-label="Reissue Acknowledgement With Register Number"
+          className="fixed inset-0 z-50 bg-black/50 flex items-center justify-center p-4"
+        >
+          <form
+            onSubmit={(e) => {
+              e.preventDefault();
+              if (!reissueRegNoReason.trim()) {
+                showToast('Enter a mandatory reason to reissue the acknowledgement.');
+                return;
+              }
+              void handleConfirmReissueWithRegNo(
+                reissueRegNoModal.ack.id,
+                reissueRegNoReason.trim(),
+              );
+            }}
+            className="w-full max-w-md rounded-sm bg-light-surface-container-lowest border border-light-outline-variant p-5 flex flex-col gap-3"
+          >
+            <h3 className="font-title text-title-md text-light-primary">
+              Reissue Acknowledgement With Register Number
+            </h3>
+            <p className="font-body text-body-sm text-light-on-surface-variant">
+              <strong>{reissueRegNoModal.candidate.fullName}</strong> now has mapped Register Number{' '}
+              <span className="font-mono font-semibold text-light-primary">
+                {reissueRegNoModal.ack.currentStudentRegNo || reissueRegNoModal.candidate.regNo}
+              </span>
+              . Confirming will void pending acknowledgement{' '}
+              <span className="font-mono">{reissueRegNoModal.ack.acknowledgementNo}</span> and issue a new replacement acknowledgement with the mapped Register Number.
+            </p>
+            <label className="flex flex-col gap-1">
+              <span className="font-label text-label-md">Reason *</span>
+              <input
+                type="text"
+                required
+                value={reissueRegNoReason}
+                onChange={(e) => setReissueRegNoReason(e.target.value)}
+                className="px-3 py-2 rounded-sm border border-light-outline-variant bg-white font-body text-body-sm"
+              />
+            </label>
+            <div className="flex justify-end gap-2 pt-2">
+              <button
+                type="button"
+                onClick={() => setReissueRegNoModal(null)}
+                className="px-3.5 py-1.5 rounded-sm border border-light-outline-variant font-label text-label-md cursor-pointer"
+              >
+                Cancel
+              </button>
+              <button
+                type="submit"
+                disabled={reissuingWithRegNo || !reissueRegNoReason.trim()}
+                className="px-3.5 py-1.5 rounded-sm bg-light-primary text-light-on-primary font-label text-label-md cursor-pointer disabled:opacity-60"
+              >
+                {reissuingWithRegNo ? 'Reissuing...' : 'Void & Reissue With Reg No'}
+              </button>
+            </div>
+          </form>
+        </div>
+      )}
 
       {/* Payment Cleanup Report Modal */}
       {cleanupReportOpen && cleanupReport && (

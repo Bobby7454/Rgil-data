@@ -3,7 +3,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import express, { type Express, type NextFunction, type Request, type RequestHandler, type Response } from 'express';
 import { DB_PATH_RESOLVED, db, runInTransaction, writeAuditLog } from './db.ts';
-import { redactAadhaarInString } from './aadhaarCrypto.ts';
+import { isMaskedAadhaarFormat, maskAadhaar, redactAadhaarInString } from './aadhaarCrypto.ts';
 import { parseNotificationPdfBuffer } from './examNotificationParser.ts';
 import {
   courseKeyOf,
@@ -40,6 +40,7 @@ import type {
   ExamRegistrationStatus,
   FeeAllocationTargetOption,
   LastChanceRule,
+  NotificationDdReport,
   NotificationDeletePreview,
   NotificationProgrammeKey,
   PaperCatalogRecord,
@@ -611,9 +612,21 @@ function loadAllStudentsAndResults(): {
   readmissionHistory: ReadmissionChainInput[];
 } {
   const stuRows = db
-    .prepare('SELECT data_json FROM students WHERE deleted = 0 ORDER BY reg_no ASC')
-    .all() as unknown as Array<{ data_json: string }>;
-  const students = stuRows.map((r) => JSON.parse(r.data_json) as StudentRecord);
+    .prepare('SELECT id, reg_no, admission_no, data_json FROM students WHERE deleted = 0 ORDER BY reg_no ASC')
+    .all() as unknown as Array<{
+    id: string;
+    reg_no: string;
+    admission_no: string;
+    data_json: string;
+  }>;
+  const students = stuRows.map((r) => {
+    const parsed = JSON.parse(r.data_json) as StudentRecord;
+    return {
+      ...parsed,
+      regNo: parsed.regNo || String(r.reg_no || ''),
+      admissionNo: parsed.admissionNo || String(r.admission_no || ''),
+    };
+  });
 
   const resRows = db
     .prepare('SELECT data_json FROM results')
@@ -1322,6 +1335,11 @@ export function serializeAcknowledgementRow(row: Record<string, unknown>): ExamA
   };
 }
 
+function isAckRollPending(rollNo: unknown): boolean {
+  const trimmed = String(rollNo || '').trim();
+  return !trimmed || /^Register No/i.test(trimmed) || isMaskedAadhaarFormat(trimmed);
+}
+
 function loadAcknowledgementsForNotification(notificationId: string): {
   all: ExamAcknowledgementRecord[];
   visible: ExamAcknowledgementRecord[];
@@ -1332,6 +1350,28 @@ function loadAcknowledgementsForNotification(notificationId: string): {
     .prepare('SELECT * FROM exam_acknowledgements WHERE notification_id = ? ORDER BY issued_at DESC, rowid DESC')
     .all(notificationId) as unknown as Array<Record<string, unknown>>;
   const all = rows.map(serializeAcknowledgementRow);
+
+  const studentIds = Array.from(new Set(all.map((a) => a.studentId).filter(Boolean)));
+  const currentRegByStudent = new Map<string, string>();
+  if (studentIds.length > 0) {
+    const placeholders = studentIds.map(() => '?').join(', ');
+    const stuRows = db
+      .prepare(`SELECT id, reg_no FROM students WHERE deleted = 0 AND id IN (${placeholders})`)
+      .all(...studentIds) as unknown as Array<{ id: string; reg_no: string }>;
+    for (const s of stuRows) {
+      const clean = String(s.reg_no || '').trim();
+      if (clean) currentRegByStudent.set(String(s.id), clean);
+    }
+  }
+
+  for (const ack of all) {
+    const mappedRegNo = currentRegByStudent.get(ack.studentId) || '';
+    if (ack.status === 'Issued' && mappedRegNo && isAckRollPending(ack.rollNo)) {
+      ack.needsRegNoReissue = true;
+      ack.currentStudentRegNo = mappedRegNo;
+    }
+  }
+
   const visible = all.filter((a) => !a.hiddenAt);
   const activeByStudent = new Map<string, ExamAcknowledgementRecord>();
   const latestVoidedByStudent = new Map<string, ExamAcknowledgementRecord>();
@@ -4963,6 +5003,9 @@ function patchNotificationCandidatesPayloadStudents(params: {
     if (hasOutOfWindowMatch) {
       needsAttentionReasons.push('Out-of-Window Match (Reconcile needed)');
     }
+    if (ack?.needsRegNoReissue) {
+      needsAttentionReasons.push('Acknowledgement needs Reg No reissue');
+    }
 
     const nextCombinedItem: CombinedExamCandidate = {
       ...item,
@@ -6135,6 +6178,256 @@ export function voidNotificationAcknowledgement(params: {
   }
 
   return { voided, reissued };
+}
+
+export function reissueAcknowledgementWithRegNo(params: {
+  notificationId: string;
+  ackId: string;
+  reason: string;
+  actor: { id: string | null; username: string; role: string };
+  ipAddress?: string | null;
+}): {
+  voided: ExamAcknowledgementRecord;
+  reissued: ExamAcknowledgementRecord;
+} {
+  const cleanReason = safeTruncate(params.reason, 250);
+  if (!cleanReason) {
+    throw new Error(
+      'BAD_REQUEST: A mandatory reason is required to reissue an acknowledgement with Register Number.',
+    );
+  }
+  const row = db
+    .prepare('SELECT * FROM exam_acknowledgements WHERE id = ? AND notification_id = ?')
+    .get(params.ackId, params.notificationId) as unknown as Record<string, unknown> | undefined;
+  if (!row) {
+    throw new Error('NOT_FOUND: Acknowledgement record not found.');
+  }
+  const before = serializeAcknowledgementRow(row);
+  if (before.status !== 'Issued') {
+    throw new Error('BAD_REQUEST: Only an active Issued acknowledgement can be reissued with Register Number.');
+  }
+  const stuRow = db
+    .prepare('SELECT reg_no FROM students WHERE id = ? AND deleted = 0')
+    .get(before.studentId) as unknown as { reg_no: string } | undefined;
+  const mappedRegNo = String(stuRow?.reg_no || '').trim();
+  if (!mappedRegNo) {
+    throw new Error(
+      'BAD_REQUEST: Student still does not have a university Register Number mapped.',
+    );
+  }
+  const result = voidNotificationAcknowledgement({
+    notificationId: params.notificationId,
+    ackId: params.ackId,
+    reason: cleanReason,
+    reissue: true,
+    actor: params.actor,
+    ipAddress: params.ipAddress,
+  });
+  if (!result.reissued) {
+    throw new Error('BAD_REQUEST: Failed to reissue acknowledgement with mapped Register Number.');
+  }
+  return { voided: result.voided, reissued: result.reissued };
+}
+
+export function buildNotificationDdReport(notificationId: string): NotificationDdReport {
+  const notif = getExamNotificationById(notificationId);
+  if (!notif) {
+    throw new Error('NOT_FOUND: Exam notification not found.');
+  }
+  const payload = buildNotificationCandidatesPayload(notif, { skipAutoSync: true });
+
+  const stuRows = db
+    .prepare('SELECT id, reg_no, admission_no, aadhaar_last4 FROM students WHERE deleted = 0')
+    .all() as unknown as Array<{
+    id: string;
+    reg_no: string;
+    admission_no: string;
+    aadhaar_last4: string;
+  }>;
+  const stuMeta = new Map<
+    string,
+    { regNo: string; admissionNo: string; aadhaarLast4: string }
+  >();
+  for (const s of stuRows) {
+    stuMeta.set(String(s.id), {
+      regNo: String(s.reg_no || '').trim(),
+      admissionNo: String(s.admission_no || '').trim(),
+      aadhaarLast4: String(s.aadhaar_last4 || '').trim(),
+    });
+  }
+
+  const groupMap = new Map<
+    string,
+    {
+      programme: string;
+      batch: string;
+      kind: 'Regular' | 'Supplementary';
+      semesterLabel: string;
+      candidateIds: Set<string>;
+      paidIds: Set<string>;
+      missingRegIds: Set<string>;
+      expectedTotal: number;
+      paidTotal: number;
+    }
+  >();
+
+  let regularExpectedTotal = 0;
+  let regularPaidTotal = 0;
+  let supplementaryExpectedTotal = 0;
+  let supplementaryPaidTotal = 0;
+  let regularCandidateCount = 0;
+  let supplementaryCandidateCount = 0;
+
+  const missingRegNoStudents: NotificationDdReport['missingRegNoStudents'] = [];
+  const combinedList = payload.combined || [];
+
+  for (const cand of combinedList) {
+    const meta = stuMeta.get(cand.studentId);
+    const effectiveRegNo = (meta?.regNo || cand.regNo || '').trim();
+    const isMissingRegNo = !effectiveRegNo;
+
+    if (cand.hasRegular) {
+      regularCandidateCount += 1;
+      for (const rc of cand.regularComponents) {
+        const expected = Number(rc.feeDue) || 0;
+        const paid = Number(rc.feePaid) || 0;
+        regularExpectedTotal += expected;
+        regularPaidTotal += paid;
+
+        const semLabel = `Sem ${rc.semester}`;
+        const key = `${cand.course}|${cand.batch}|Regular|${semLabel}`;
+        const grp = groupMap.get(key) || {
+          programme: cand.course,
+          batch: cand.batch,
+          kind: 'Regular' as const,
+          semesterLabel: semLabel,
+          candidateIds: new Set<string>(),
+          paidIds: new Set<string>(),
+          missingRegIds: new Set<string>(),
+          expectedTotal: 0,
+          paidTotal: 0,
+        };
+        grp.candidateIds.add(cand.studentId);
+        if (isComponentPaidStatus(rc.registrationStatus)) {
+          grp.paidIds.add(cand.studentId);
+        }
+        if (isMissingRegNo) grp.missingRegIds.add(cand.studentId);
+        grp.expectedTotal += expected;
+        grp.paidTotal += paid;
+        groupMap.set(key, grp);
+      }
+    }
+
+    if (cand.hasSupplementary) {
+      supplementaryCandidateCount += 1;
+      for (const sc of cand.supplementaryComponents) {
+        const expected = Number(sc.feeDue) || 0;
+        const paid = Number(sc.feePaid) || 0;
+        supplementaryExpectedTotal += expected;
+        supplementaryPaidTotal += paid;
+
+        const semLabel = `Sem ${sc.semester}`;
+        const key = `${cand.course}|${cand.batch}|Supplementary|${semLabel}`;
+        const grp = groupMap.get(key) || {
+          programme: cand.course,
+          batch: cand.batch,
+          kind: 'Supplementary' as const,
+          semesterLabel: semLabel,
+          candidateIds: new Set<string>(),
+          paidIds: new Set<string>(),
+          missingRegIds: new Set<string>(),
+          expectedTotal: 0,
+          paidTotal: 0,
+        };
+        grp.candidateIds.add(cand.studentId);
+        if (isComponentPaidStatus(sc.registrationStatus)) {
+          grp.paidIds.add(cand.studentId);
+        }
+        if (isMissingRegNo) grp.missingRegIds.add(cand.studentId);
+        grp.expectedTotal += expected;
+        grp.paidTotal += paid;
+        groupMap.set(key, grp);
+      }
+    }
+
+    if (isMissingRegNo) {
+      const parts: string[] = [];
+      if (cand.regularComponents.length > 0) {
+        parts.push(
+          `Regular (${cand.regularComponents.map((r) => `Sem ${r.semester}`).join(', ')})`,
+        );
+      }
+      if (cand.supplementaryComponents.length > 0) {
+        parts.push(
+          `Supplementary (${cand.supplementaryComponents.map((s) => `Sem ${s.semester}`).join(', ')})`,
+        );
+      }
+      missingRegNoStudents.push({
+        studentId: cand.studentId,
+        admissionNo: meta?.admissionNo || cand.admissionNo || '',
+        fullName: cand.fullName,
+        fatherName: cand.fatherName,
+        course: cand.course,
+        batch: cand.batch,
+        aadhaarMasked: meta?.aadhaarLast4 ? maskAadhaar(meta.aadhaarLast4) : '',
+        kindSummary: parts.join(' + ') || 'Candidate',
+        feeDue: Number(cand.feeDue.toFixed(2)),
+        feePaid: Number(cand.feePaid.toFixed(2)),
+        overallStatus: cand.overallStatus,
+        acknowledgementNo: cand.acknowledgementNo || '',
+      });
+    }
+  }
+
+  const breakdownByProgrammeBatch = Array.from(groupMap.values())
+    .map((g) => ({
+      programme: g.programme,
+      batch: g.batch,
+      kind: g.kind,
+      semesterLabel: g.semesterLabel,
+      candidateCount: g.candidateIds.size,
+      paidCount: g.paidIds.size,
+      missingRegNoCount: g.missingRegIds.size,
+      expectedTotal: Number(g.expectedTotal.toFixed(2)),
+      paidTotal: Number(g.paidTotal.toFixed(2)),
+    }))
+    .sort(
+      (a, b) =>
+        a.programme.localeCompare(b.programme) ||
+        b.batch.localeCompare(a.batch) ||
+        a.kind.localeCompare(b.kind) ||
+        a.semesterLabel.localeCompare(b.semesterLabel, undefined, { numeric: true }),
+    );
+
+  const paidOrAckCandidates = combinedList.filter(
+    (c) => c.overallStatus === 'Paid' || c.overallStatus === 'Acknowledged',
+  ).length;
+
+  return {
+    notification: {
+      id: notif.id,
+      title: notif.title,
+      reference: notif.reference,
+      sessionLabel: notif.sessionLabel,
+      status: notif.status,
+      examStartDate: notif.examStartDate,
+    },
+    summary: {
+      totalCandidates: combinedList.length,
+      paidOrAckCandidates,
+      missingRegNoCandidates: missingRegNoStudents.length,
+      regularCandidateCount,
+      regularExpectedTotal: Number(regularExpectedTotal.toFixed(2)),
+      regularPaidTotal: Number(regularPaidTotal.toFixed(2)),
+      supplementaryCandidateCount,
+      supplementaryExpectedTotal: Number(supplementaryExpectedTotal.toFixed(2)),
+      supplementaryPaidTotal: Number(supplementaryPaidTotal.toFixed(2)),
+      grandExpectedTotal: Number((regularExpectedTotal + supplementaryExpectedTotal).toFixed(2)),
+      grandPaidTotal: Number((regularPaidTotal + supplementaryPaidTotal).toFixed(2)),
+    },
+    breakdownByProgrammeBatch,
+    missingRegNoStudents,
+  };
 }
 
 export function hideDraftOrPartialAcknowledgement(params: {
@@ -8863,6 +9156,51 @@ export function registerExamNotificationRoutes({
         res.json({ ok: true, ...result, ...payload });
       } catch (err) {
         const msg = err instanceof Error ? err.message : 'Unable to void acknowledgement.';
+        const status = msg.startsWith('NOT_FOUND:') ? 404 : 400;
+        res.status(status).json({ ok: false, error: msg.replace(/^(NOT_FOUND|CONFLICT|BAD_REQUEST):\s*/, '') });
+      }
+    },
+  );
+
+  app.post(
+    '/api/exam-notifications/:id/acknowledgements/:ackId/reissue-with-regno',
+    requireAuth,
+    requirePermission('canEdit'),
+    (req: Request, res: Response) => {
+      const actor = (req as NotificationAuthRequest).authUser!;
+      const notificationId = safeTruncate(req.params.id, 100);
+      const ackId = safeTruncate(req.params.ackId, 100);
+      const body = (req.body || {}) as Record<string, unknown>;
+      try {
+        const result = reissueAcknowledgementWithRegNo({
+          notificationId,
+          ackId,
+          reason: typeof body.reason === 'string' ? body.reason : '',
+          actor,
+          ipAddress: extractClientIp(req),
+        });
+        const notif = getExamNotificationById(notificationId)!;
+        const payload = buildNotificationCandidatesPayload(notif, { skipAutoSync: true });
+        res.json({ ok: true, ...result, ...payload });
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : 'Unable to reissue acknowledgement.';
+        const status = msg.startsWith('NOT_FOUND:') ? 404 : 400;
+        res.status(status).json({ ok: false, error: msg.replace(/^(NOT_FOUND|CONFLICT|BAD_REQUEST):\s*/, '') });
+      }
+    },
+  );
+
+  app.get(
+    '/api/exam-notifications/:id/dd-report',
+    requireAuth,
+    requirePermission('canView'),
+    (req: Request, res: Response) => {
+      const notificationId = safeTruncate(req.params.id, 100);
+      try {
+        const report = buildNotificationDdReport(notificationId);
+        res.json({ ok: true, report });
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : 'Failed to build DD report.';
         const status = msg.startsWith('NOT_FOUND:') ? 404 : 400;
         res.status(status).json({ ok: false, error: msg.replace(/^(NOT_FOUND|CONFLICT|BAD_REQUEST):\s*/, '') });
       }

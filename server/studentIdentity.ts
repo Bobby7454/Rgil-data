@@ -18,25 +18,40 @@ import {
 import {
   recalculateNotificationRegistrationsFromAllocations,
   recalculateRevaluationApplicationFromAllocations,
+  reconcileAllOpenNotificationsForExamFees,
   reconcileOpenNotificationsForFeePush,
   reconcileRevaluationPaymentsForPush,
   refreshExamFeeClassifications,
 } from './examNotifications.ts';
-import { courseKeyOf, normProgramme, totalSemestersForCourse } from '../src/data/aknuCatalog.ts';
+import {
+  courseKeyOf,
+  decodeRegNo,
+  normProgramme,
+  totalSemestersForCourse,
+} from '../src/data/aknuCatalog.ts';
 import { normalizeBatchLabel } from '../src/utils/examFeeNormalization.ts';
 import type {
+  FeeCounterCorrectionItem,
   FeeMatchCandidateSuggestion,
   FeeMatchReviewRecord,
   FeeMatchReviewStatus,
   FirstYearUploadBatchRecord,
   FirstYearUploadPreviewResult,
   FirstYearUploadPreviewRow,
+  NeedsAttentionFeedPayload,
+  RegNoMappingBatchRecord,
+  RegNoMappingPreviewResult,
+  RegNoMappingPreviewRow,
+  RegNoMappingStatus,
   StudentIdentifierSummary,
 } from '../src/types/academic.ts';
 
 export const DEFAULT_AUTO_LINK_NAME_THRESHOLD = 0.85;
 export const CONFLICT_NAME_THRESHOLD = 0.6;
 export const NAME_ONLY_MIN_SCORE = 0.6;
+export const DEFAULT_WALKIN_EXACT_NAME_THRESHOLD = 0.7;
+export const DEFAULT_WALKIN_CONFLICT_NAME_THRESHOLD = 0.5;
+export const DEFAULT_WALKIN_TYPO_NAME_THRESHOLD = 0.9;
 
 function truncateStr(val: unknown, max: number): string {
   return String(val ?? '').trim().slice(0, max);
@@ -222,13 +237,15 @@ export function evaluateCourseBatchMatch(params: {
   stuCourse: unknown;
   stuBatch: unknown;
   stuRegNo?: string;
-}): boolean {
+}): boolean | null {
   const stuCourseNorm = normProgramme(String(params.stuCourse || ''), params.stuRegNo);
   const stuCourseKey = courseKeyOf(stuCourseNorm, params.stuRegNo);
   const stuBatchNorm = normalizeBatchLabel(String(params.stuBatch || ''), stuCourseNorm, params.stuRegNo);
 
   const rawFeeCourse = String(params.feeCourse || '').trim();
   const rawFeeBatch = String(params.feeBatch || '').trim();
+  // Skip course/batch signal when neither field is provided (e.g. walk-in receipts)
+  if (!rawFeeCourse && !rawFeeBatch) return null;
   if (!rawFeeCourse || !rawFeeBatch) return false;
 
   const feeCourseNorm = normProgramme(rawFeeCourse);
@@ -798,24 +815,55 @@ function buildSuggestion(params: {
 
 export function resolveIncomingRollNo(params: {
   rollNo: string;
+  aadhaarNo?: string;
+  entryKind?: 'regular' | 'walkin';
   studentName: string;
   fatherName: string;
   course: string;
   batch: string;
   autoLinkNameThreshold?: number;
+  walkinExactNameThreshold?: number;
+  walkinConflictNameThreshold?: number;
+  walkinTypoNameThreshold?: number;
   activeStudentsById?: Map<string, ActiveCandidateMeta>;
 }): RollResolutionResult {
-  const threshold = Math.max(
-    0.5,
-    Math.min(0.99, Number(params.autoLinkNameThreshold) || DEFAULT_AUTO_LINK_NAME_THRESHOLD),
-  );
-  const cleanRaw = cleanRollMatch(params.rollNo);
-  const digits = extractDigits(cleanRaw);
+  const cleanRoll = cleanRollMatch(params.rollNo);
+  const cleanAadhaar = cleanRollMatch(params.aadhaarNo);
+  const isWalkin = params.entryKind === 'walkin' || (!cleanRoll && Boolean(cleanAadhaar));
+
+  const exactThreshold = isWalkin
+    ? Math.max(
+        0.4,
+        Math.min(
+          0.99,
+          Number(params.walkinExactNameThreshold) || DEFAULT_WALKIN_EXACT_NAME_THRESHOLD,
+        ),
+      )
+    : Math.max(
+        0.4,
+        Math.min(0.99, Number(params.autoLinkNameThreshold) || DEFAULT_AUTO_LINK_NAME_THRESHOLD),
+      );
+  const conflictThreshold = isWalkin
+    ? Math.max(
+        0.2,
+        Math.min(
+          exactThreshold,
+          Number(params.walkinConflictNameThreshold) || DEFAULT_WALKIN_CONFLICT_NAME_THRESHOLD,
+        ),
+      )
+    : CONFLICT_NAME_THRESHOLD;
+  const typoThreshold = isWalkin
+    ? Math.max(
+        0.5,
+        Math.min(0.99, Number(params.walkinTypoNameThreshold) || DEFAULT_WALKIN_TYPO_NAME_THRESHOLD),
+      )
+    : exactThreshold;
+
   const stuById = params.activeStudentsById || loadActiveStudentMetaMap();
 
-  // 1. Exact register_no check via identifiers table first, then fallback to students.reg_no
-  if (cleanRaw) {
-    const regHash = computeIdentifierLookupHash('register_no', cleanRaw);
+  // 1. Exact register_no check when roll_no is supplied (identifiers table first, then students.reg_no)
+  if (cleanRoll) {
+    const regHash = computeIdentifierLookupHash('register_no', cleanRoll);
     const idMatch = db
       .prepare(
         `SELECT i.student_id
@@ -829,7 +877,7 @@ export function resolveIncomingRollNo(params: {
     let regMatchedStu: ActiveCandidateMeta | undefined = idMatch ? stuById.get(idMatch.student_id) : undefined;
     if (!regMatchedStu) {
       for (const s of stuById.values()) {
-        if (s.regNo && cleanRollMatch(s.regNo) === cleanRaw) {
+        if (s.regNo && cleanRollMatch(s.regNo) === cleanRoll) {
           regMatchedStu = s;
           break;
         }
@@ -845,9 +893,9 @@ export function resolveIncomingRollNo(params: {
       );
       return {
         enteredKind: 'register_no',
-        storedRollNo: cleanRaw,
-        enteredDigits: digits,
-        enteredMasked: cleanRaw,
+        storedRollNo: cleanRoll,
+        enteredDigits: extractDigits(cleanRoll),
+        enteredMasked: cleanRoll,
         enteredValueEnc: '',
         enteredValueHmac: '',
         verhoeffValid: null,
@@ -874,15 +922,24 @@ export function resolveIncomingRollNo(params: {
     }
   }
 
-  // 2. Classify whether this unknown value is an Aadhaar number (or Aadhaar typo) vs register_no
-  const isMaskedAlready = isMaskedAadhaarFormat(params.rollNo);
+  // 2. Determine effective identifier value & whether it represents Aadhaar vs register_no
+  const effectiveRaw = cleanAadhaar || cleanRoll;
+  const effectiveInputStr = cleanAadhaar ? String(params.aadhaarNo ?? '') : String(params.rollNo ?? '');
+  const digits = extractDigits(effectiveRaw);
+  const isMaskedAlready = isMaskedAadhaarFormat(effectiveInputStr);
   const isAknuPattern = digits.length >= 8 && digits.length <= 14 && looksLikeAknuRegisterNo(digits);
   const isVerhoeff = digits.length === 12 ? isValidVerhoeffAadhaar(digits) : false;
 
   let enteredKind: 'register_no' | 'aadhaar' | 'unknown' = 'unknown';
   let typoCandidates: string[] = [];
 
-  if (isMaskedAlready) {
+  if (cleanAadhaar) {
+    // Dedicated aadhaar_no field (e.g. walk-in form) is ALWAYS treated as Aadhaar
+    enteredKind = 'aadhaar';
+    if (digits.length >= 11 && digits.length <= 13 && !isVerhoeff) {
+      typoCandidates = generateSingleDigitAadhaarTypos(digits);
+    }
+  } else if (isMaskedAlready) {
     enteredKind = 'aadhaar';
   } else if (digits.length === 12) {
     if (isVerhoeff) {
@@ -907,15 +964,15 @@ export function resolveIncomingRollNo(params: {
   }
 
   if (enteredKind !== 'aadhaar') {
-    const resolvedCourse = params.course || looksLikeAknuRegisterNo(cleanRaw)
-      ? normProgramme(params.course, cleanRaw)
+    const resolvedCourse = params.course || looksLikeAknuRegisterNo(effectiveRaw)
+      ? normProgramme(params.course, effectiveRaw)
       : '';
-    const resolvedBatch = normalizeBatchLabel(params.batch, resolvedCourse, cleanRaw);
+    const resolvedBatch = normalizeBatchLabel(params.batch, resolvedCourse, effectiveRaw);
     return {
       enteredKind,
-      storedRollNo: cleanRaw,
+      storedRollNo: effectiveRaw,
       enteredDigits: digits,
-      enteredMasked: cleanRaw,
+      enteredMasked: effectiveRaw,
       enteredValueEnc: '',
       enteredValueHmac: '',
       verhoeffValid: null,
@@ -937,7 +994,7 @@ export function resolveIncomingRollNo(params: {
 
   // From here onward, enteredKind === 'aadhaar' -> NEVER store plaintext Aadhaar in exam_fees.roll_no!
   const maskedRoll =
-    maskAadhaar(digits || params.rollNo) ||
+    maskAadhaar(digits || effectiveInputStr) ||
     (digits.length >= 4 ? `XXXX XXXX ${digits.slice(-4)}` : 'XXXX XXXX 0000');
   const keyReady = isAadhaarKeyConfigured();
   const verhoeffValid: boolean | null =
@@ -948,7 +1005,7 @@ export function resolveIncomingRollNo(params: {
     keyReady && digits.length === 12 ? computeIdentifierLookupHash('aadhaar', digits) : '';
 
   const feeCourseNorm = params.course ? normProgramme(params.course) : '';
-  const feeBatchNorm = normalizeBatchLabel(params.batch, feeCourseNorm);
+  const feeBatchNorm = params.batch ? normalizeBatchLabel(params.batch, feeCourseNorm) : '';
 
   // 3. Exact HMAC match against identifiers ('aadhaar' and 'aadhaar_variant')
   if (keyReady && digits.length === 12) {
@@ -998,9 +1055,10 @@ export function resolveIncomingRollNo(params: {
       if (suggestions.length === 1) {
         const top = suggestions[0];
         const matchedType = matchedIds.get(top.studentId) || 'aadhaar';
+        const courseBatchOk = top.courseBatchMatch !== false;
 
-        if (top.nameScore < CONFLICT_NAME_THRESHOLD) {
-          const conflictReason = `Exact Aadhaar matched "${top.fullName}" (${top.admissionNo || top.regNo || top.studentId}), but receipt name "${params.studentName || '—'}" strongly differs (name score ${Math.round(top.nameScore * 100)}%).`;
+        if (top.nameScore < conflictThreshold) {
+          const conflictReason = `Exact Aadhaar matched "${top.fullName}" (${top.admissionNo || top.regNo || top.studentId}), but receipt name strongly differs (name score ${Math.round(top.nameScore * 100)}%).`;
           return {
             enteredKind: 'aadhaar',
             storedRollNo: maskedRoll,
@@ -1025,7 +1083,7 @@ export function resolveIncomingRollNo(params: {
           };
         }
 
-        if (top.nameScore >= threshold && top.courseBatchMatch) {
+        if (top.nameScore >= exactThreshold && courseBatchOk) {
           return {
             enteredKind: 'aadhaar',
             storedRollNo: maskedRoll,
@@ -1045,13 +1103,13 @@ export function resolveIncomingRollNo(params: {
             aadhaarDistance: 0,
             nameScore: top.nameScore,
             fatherScore: top.fatherScore,
-            courseBatchMatch: true,
+            courseBatchMatch: top.courseBatchMatch,
             conflictReason: '',
             candidates: suggestions,
           };
         }
 
-        // Intermediate name score (0.60..0.85) or course/batch mismatch -> Review
+        // Intermediate name score or course/batch mismatch -> Review
         return {
           enteredKind: 'aadhaar',
           storedRollNo: maskedRoll,
@@ -1071,9 +1129,10 @@ export function resolveIncomingRollNo(params: {
           nameScore: top.nameScore,
           fatherScore: top.fatherScore,
           courseBatchMatch: top.courseBatchMatch,
-          conflictReason: !top.courseBatchMatch
-            ? 'Exact Aadhaar match, but course/batch differs or is incomplete.'
-            : `Name similarity ${Math.round(top.nameScore * 100)}% is below auto-link threshold (${Math.round(threshold * 100)}%).`,
+          conflictReason:
+            top.courseBatchMatch === false
+              ? 'Exact Aadhaar match, but course/batch differs or is incomplete.'
+              : `Name similarity ${Math.round(top.nameScore * 100)}% is below auto-link threshold (${Math.round(exactThreshold * 100)}%).`,
           candidates: suggestions,
         };
       }
@@ -1152,7 +1211,8 @@ export function resolveIncomingRollNo(params: {
 
         if (suggestions.length === 1) {
           const top = suggestions[0];
-          if (top.nameScore >= threshold && top.courseBatchMatch) {
+          const courseBatchOk = top.courseBatchMatch !== false;
+          if (top.nameScore >= typoThreshold && courseBatchOk) {
             return {
               enteredKind: 'aadhaar',
               storedRollNo: maskedRoll,
@@ -1171,7 +1231,7 @@ export function resolveIncomingRollNo(params: {
               aadhaarDistance: 1,
               nameScore: top.nameScore,
               fatherScore: top.fatherScore,
-              courseBatchMatch: true,
+              courseBatchMatch: top.courseBatchMatch,
               conflictReason: '',
               candidates: suggestions,
             };
@@ -1202,14 +1262,14 @@ export function resolveIncomingRollNo(params: {
           conflictReason:
             suggestions.length > 1
               ? `${suggestions.length} students matched 1-digit Aadhaar typo; manual review required.`
-              : `1-digit Aadhaar typo matched "${top?.fullName}", but name/course/batch confirmation is required (${Math.round((top?.nameScore || 0) * 100)}%).`,
+              : `1-digit Aadhaar typo matched "${top?.fullName}", but confirmation is required (${Math.round((top?.nameScore || 0) * 100)}%).`,
           candidates: suggestions.slice(0, 5),
         };
       }
     }
   }
 
-  // 5. Name + Course + Batch suggestions ONLY (NEVER auto-link)
+  // 5. Name + Cohort suggestions ONLY (NEVER auto-link)
   const nameSuggestions: FeeMatchCandidateSuggestion[] = [];
   if (normalizePersonName(params.studentName)) {
     const feeCourseKey = feeCourseNorm ? courseKeyOf(feeCourseNorm) : '';
@@ -1223,14 +1283,19 @@ export function resolveIncomingRollNo(params: {
         feeCourse: params.course,
         feeBatch: params.batch,
         aadhaarDistance: null,
-        matchReason: 'Name & cohort suggestion (Aadhaar did not match — manual review required)',
+        matchReason: isWalkin
+          ? 'Name suggestion (Aadhaar did not match — manual review required)'
+          : 'Name & cohort suggestion (Aadhaar did not match — manual review required)',
       });
       if (suggestion.nameScore >= NAME_ONLY_MIN_SCORE) {
         nameSuggestions.push(suggestion);
       }
     }
+    const cbRank = (v: boolean | null) => (v === true ? 0 : v === null ? 1 : 2);
     nameSuggestions.sort((a, b) => {
-      if (a.courseBatchMatch !== b.courseBatchMatch) return a.courseBatchMatch ? -1 : 1;
+      const ra = cbRank(a.courseBatchMatch);
+      const rb = cbRank(b.courseBatchMatch);
+      if (ra !== rb) return ra - rb;
       return b.nameScore - a.nameScore;
     });
   }
@@ -1257,12 +1322,49 @@ export function resolveIncomingRollNo(params: {
     courseBatchMatch: topSuggestions[0]?.courseBatchMatch ?? null,
     conflictReason:
       verhoeffValid === false
-        ? 'Entered 12-digit Aadhaar failed UIDAI Verhoeff checksum and did not match any 1-digit typo.'
+        ? 'Entered Aadhaar failed UIDAI Verhoeff checksum and did not match any 1-digit typo.'
         : topSuggestions.length > 0
-          ? 'No Aadhaar match found; candidate suggestions based on name and course/batch.'
+          ? 'No Aadhaar match found; candidate suggestions based on name similarity.'
           : 'No matching student found for this Aadhaar number.',
     candidates: topSuggestions,
   };
+}
+
+export function saveWalkinTypoVariantAlias(params: {
+  studentId: string;
+  enteredDigits: string;
+  source?: string;
+}): boolean {
+  const digits = extractDigits(params.enteredDigits);
+  if (!params.studentId || digits.length < 11 || !isAadhaarKeyConfigured()) {
+    return false;
+  }
+  const stu = db
+    .prepare('SELECT id, aadhaar_hmac FROM students WHERE id = ? AND deleted = 0 LIMIT 1')
+    .get(params.studentId) as unknown as { id: string; aadhaar_hmac: string } | undefined;
+  if (!stu) return false;
+  const primaryHash = computeIdentifierLookupHash('aadhaar', digits);
+  if (stu.aadhaar_hmac && stu.aadhaar_hmac === primaryHash) {
+    return false;
+  }
+  const variantHash = computeIdentifierLookupHash('aadhaar_variant', digits);
+  const nowIso = new Date().toISOString();
+  db.prepare(`
+    INSERT INTO identifiers (
+      id, student_id, type, lookup_hash, value_enc, last4, source, created_at, is_primary
+    ) VALUES (?, ?, 'aadhaar_variant', ?, ?, ?, ?, ?, 0)
+    ON CONFLICT(type, lookup_hash) DO UPDATE SET
+      student_id = excluded.student_id
+  `).run(
+    `id_${crypto.randomUUID()}`,
+    stu.id,
+    variantHash,
+    encryptAadhaar(digits),
+    digits.slice(-4),
+    truncateStr(params.source || 'walkin_typo_auto', 40) || 'walkin_typo_auto',
+    nowIso,
+  );
+  return true;
 }
 
 /* ─────────────────── Review Queue Persistence & Actions ─────────────────── */
@@ -1274,6 +1376,7 @@ export function upsertFeeMatchReviewForReceipt(params: {
   receiptDate: string;
   feeHead: string;
   feeType: string;
+  entryKind?: 'regular' | 'walkin';
   amount: number;
   studentName: string;
   fatherName: string;
@@ -1293,26 +1396,35 @@ export function upsertFeeMatchReviewForReceipt(params: {
 
   const nowIso = new Date().toISOString();
   const id = existing?.id || `fmr_${crypto.randomUUID()}`;
+  const entryKind = params.entryKind === 'walkin' ? 'walkin' : 'regular';
 
   // Respect manual confirmation/rejection unless receipt was unmatched before
   if (existing && (existing.status === 'confirmed' || existing.status === 'rejected')) {
+    if (params.receiptId) {
+      db.prepare('UPDATE fee_match_reviews SET receipt_id = ?, updated_at = ? WHERE id = ?').run(
+        params.receiptId,
+        nowIso,
+        existing.id,
+      );
+    }
     return;
   }
 
   db.prepare(`
     INSERT INTO fee_match_reviews (
-      id, exam_fee_id, receipt_id, receipt_no, receipt_date, fee_head, fee_type, amount,
+      id, exam_fee_id, receipt_id, receipt_no, receipt_date, fee_head, fee_type, entry_kind, amount,
       entered_kind, entered_masked, entered_value_enc, entered_value_hmac, verhoeff_valid,
       student_name, father_name, course, batch, status, matched_student_id, match_method,
       aadhaar_distance, name_score, father_score, course_batch_match, conflict_reason,
       candidates_json, resolved_by, resolved_at, resolution_note, created_at, updated_at
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '', '', '', ?, ?)
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '', '', '', ?, ?)
     ON CONFLICT(exam_fee_id) DO UPDATE SET
       receipt_id = excluded.receipt_id,
       receipt_no = excluded.receipt_no,
       receipt_date = excluded.receipt_date,
       fee_head = excluded.fee_head,
       fee_type = excluded.fee_type,
+      entry_kind = excluded.entry_kind,
       amount = excluded.amount,
       entered_kind = excluded.entered_kind,
       entered_masked = excluded.entered_masked,
@@ -1341,6 +1453,7 @@ export function upsertFeeMatchReviewForReceipt(params: {
     params.receiptDate,
     params.feeHead,
     params.feeType,
+    entryKind,
     params.amount,
     resolution.enteredKind,
     resolution.enteredMasked,
@@ -1382,6 +1495,7 @@ function mapReviewRow(
     receiptDate: String(r.receipt_date || ''),
     feeHead: String(r.fee_head || ''),
     feeType: String(r.fee_type || ''),
+    entryKind: String(r.entry_kind || '') === 'walkin' ? 'walkin' : 'regular',
     amount: Number(r.amount) || 0,
     enteredKind: (String(r.entered_kind || 'unknown') as FeeMatchReviewRecord['enteredKind']),
     enteredMasked: redactAadhaarInString(r.entered_masked || ''),
@@ -1592,7 +1706,7 @@ export function confirmFeeMatchReview(params: {
       stu.id,
       nameScore,
       fatherScore,
-      courseBatchMatch ? 1 : 0,
+      courseBatchMatch === null ? null : courseBatchMatch ? 1 : 0,
       params.actor.username,
       nowIso,
       cleanNote,
@@ -2017,10 +2131,14 @@ export function reconcileWaitingAadhaarFeeReviews(params: {
   actorUsername: string;
   ipAddress?: string | null;
   autoLinkNameThreshold?: number;
+  walkinExactNameThreshold?: number;
+  walkinConflictNameThreshold?: number;
+  walkinTypoNameThreshold?: number;
 }): { linkedCount: number; updatedCount: number } {
   const openReviews = db
     .prepare(
-      `SELECT fmr.*, ef.fee_type AS ef_fee_type, ef.matched AS ef_matched
+      `SELECT fmr.*, ef.fee_type AS ef_fee_type, ef.matched AS ef_matched,
+              ef.entry_kind AS ef_entry_kind, ef.roll_no AS ef_roll_no
        FROM fee_match_reviews fmr
        INNER JOIN exam_fees ef ON ef.id = fmr.exam_fee_id
        WHERE ef.deleted_at IS NULL
@@ -2028,9 +2146,30 @@ export function reconcileWaitingAadhaarFeeReviews(params: {
          AND fmr.entered_kind = 'aadhaar'
          AND fmr.status IN ('pending_review', 'unmatched', 'conflict')`,
     )
-    .all() as unknown as Array<Record<string, unknown> & { ef_fee_type: string }>;
+    .all() as unknown as Array<
+    Record<string, unknown> & {
+      ef_fee_type: string;
+      ef_entry_kind?: string;
+      ef_roll_no?: string;
+    }
+  >;
 
-  if (openReviews.length === 0) return { linkedCount: 0, updatedCount: 0 };
+  // Also check waiting unmatched walk-in or Aadhaar rows in exam_fees that lack a review row
+  const missingReviewRows = db
+    .prepare(
+      `SELECT ef.*
+       FROM exam_fees ef
+       LEFT JOIN fee_match_reviews fmr ON fmr.exam_fee_id = ef.id
+       WHERE ef.deleted_at IS NULL
+         AND ef.matched = 0
+         AND fmr.id IS NULL
+         AND (ef.entry_kind = 'walkin' OR ef.roll_no LIKE 'XXXX%')`,
+    )
+    .all() as unknown as Array<Record<string, unknown>>;
+
+  if (openReviews.length === 0 && missingReviewRows.length === 0) {
+    return { linkedCount: 0, updatedCount: 0 };
+  }
 
   const stuById = loadActiveStudentMetaMap();
   const keyReady = isAadhaarKeyConfigured();
@@ -2052,14 +2191,21 @@ export function reconcileWaitingAadhaarFeeReviews(params: {
         rawDigits = '';
       }
     }
+    const entryKind: 'regular' | 'walkin' =
+      String(r.ef_entry_kind || r.entry_kind || '') === 'walkin' ? 'walkin' : 'regular';
     const rollInput = rawDigits || String(r.entered_masked || '');
     const res = resolveIncomingRollNo({
-      rollNo: rollInput,
+      rollNo: entryKind === 'walkin' ? '' : rollInput,
+      aadhaarNo: entryKind === 'walkin' ? rollInput : undefined,
+      entryKind,
       studentName: String(r.student_name || ''),
       fatherName: String(r.father_name || ''),
       course: String(r.course || ''),
       batch: String(r.batch || ''),
       autoLinkNameThreshold: params.autoLinkNameThreshold,
+      walkinExactNameThreshold: params.walkinExactNameThreshold,
+      walkinConflictNameThreshold: params.walkinConflictNameThreshold,
+      walkinTypoNameThreshold: params.walkinTypoNameThreshold,
       activeStudentsById: stuById,
     });
 
@@ -2103,6 +2249,14 @@ export function reconcileWaitingAadhaarFeeReviews(params: {
           nowIso,
           String(r.id),
         );
+
+        if (entryKind === 'walkin' && res.matchMethod === 'aadhaar_typo_auto' && rawDigits) {
+          saveWalkinTypoVariantAlias({
+            studentId: res.matchedStudentId,
+            enteredDigits: rawDigits,
+            source: 'walkin_typo_auto',
+          });
+        }
       });
 
       linkedCount++;
@@ -2145,13 +2299,48 @@ export function reconcileWaitingAadhaarFeeReviews(params: {
     }
   }
 
+  for (const ef of missingReviewRows) {
+    const entryKind: 'regular' | 'walkin' =
+      String(ef.entry_kind || '') === 'walkin' ? 'walkin' : 'regular';
+    const res = resolveIncomingRollNo({
+      rollNo: entryKind === 'walkin' ? '' : String(ef.roll_no || ''),
+      aadhaarNo: entryKind === 'walkin' ? String(ef.roll_no || '') : undefined,
+      entryKind,
+      studentName: String(ef.student_name || ''),
+      fatherName: String(ef.father_name || ''),
+      course: String(ef.course || ''),
+      batch: String(ef.batch || ''),
+      autoLinkNameThreshold: params.autoLinkNameThreshold,
+      walkinExactNameThreshold: params.walkinExactNameThreshold,
+      walkinConflictNameThreshold: params.walkinConflictNameThreshold,
+      walkinTypoNameThreshold: params.walkinTypoNameThreshold,
+      activeStudentsById: stuById,
+    });
+    upsertFeeMatchReviewForReceipt({
+      examFeeId: String(ef.id),
+      receiptId: String(ef.receipt_id || ''),
+      receiptNo: String(ef.receipt_no || ''),
+      receiptDate: String(ef.receipt_date || ''),
+      feeHead: String(ef.fee_head || ''),
+      feeType: String(ef.fee_type || ''),
+      entryKind,
+      amount: Number(ef.amount) || 0,
+      studentName: String(ef.student_name || ''),
+      fatherName: String(ef.father_name || ''),
+      course: String(ef.course || ''),
+      batch: String(ef.batch || ''),
+      resolution: res,
+    });
+    updatedCount++;
+  }
+
   if (linkedCount > 0) {
     writeAuditLog({
       actorUsername: params.actorUsername || 'system',
       actorRole: 'system',
       action: 'WAITING_AADHAAR_FEES_AUTO_LINKED',
       target: `${linkedCount} receipt(s)`,
-      details: `Automatically matched ${linkedCount} waiting Aadhaar fee receipt(s) after student upload/save.`,
+      details: `Automatically matched ${linkedCount} waiting Aadhaar/walk-in fee receipt(s) after student upload/save.`,
       ipAddress: params.ipAddress ?? null,
     });
   }
@@ -2401,6 +2590,9 @@ export function importFirstYearStudents(params: {
   actor: { id: string | null; username: string; role: string };
   ipAddress?: string | null;
   autoLinkNameThreshold?: number;
+  walkinExactNameThreshold?: number;
+  walkinConflictNameThreshold?: number;
+  walkinTypoNameThreshold?: number;
 }): {
   batchId: string;
   importedCount: number;
@@ -2545,6 +2737,9 @@ export function importFirstYearStudents(params: {
       actorUsername: params.actor.username,
       ipAddress: params.ipAddress,
       autoLinkNameThreshold: params.autoLinkNameThreshold,
+      walkinExactNameThreshold: params.walkinExactNameThreshold,
+      walkinConflictNameThreshold: params.walkinConflictNameThreshold,
+      walkinTypoNameThreshold: params.walkinTypoNameThreshold,
     });
     autoLinkedFeesCount = res.linkedCount;
   } catch {
@@ -2686,3 +2881,1002 @@ export function undoFirstYearUploadBatch(params: {
     unlinkedFeesCount,
   };
 }
+
+/* ─────────────────── Bulk Register Number Mapping (Stage 2) ─────────────────── */
+
+export interface RegNoMappingRawInputRow {
+  rowNumber?: number;
+  admission_no?: unknown;
+  admissionNo?: unknown;
+  aadhaar?: unknown;
+  aadhaarNo?: unknown;
+  aadhaar_no?: unknown;
+  name?: unknown;
+  fullName?: unknown;
+  student_name?: unknown;
+  father_name?: unknown;
+  fatherName?: unknown;
+  dob?: unknown;
+  register_no?: unknown;
+  registerNo?: unknown;
+  regNo?: unknown;
+  reg_no?: unknown;
+}
+
+export type RegNoMappingRawRow = RegNoMappingRawInputRow;
+
+interface MappingStudentCandidate {
+  id: string;
+  regNo: string;
+  admissionNo: string;
+  fullName: string;
+  fatherName: string;
+  dob: string;
+  course: string;
+  batch: string;
+  aadhaarLast4: string;
+}
+
+interface RegNoMappingBatchItemPayload {
+  studentId: string;
+  prevRegNo: string;
+  newRegNo: string;
+  admissionNo: string;
+  fullName: string;
+  course: string;
+  batch: string;
+}
+
+interface RegNoMappingUnresolvedItemPayload {
+  rowNumber: number;
+  admissionNo: string;
+  aadhaarMasked: string;
+  fullName: string;
+  registerNo: string;
+  status: RegNoMappingStatus;
+  reason: string;
+}
+
+function parseMappingBatchJson(rawJson: string): {
+  applied: RegNoMappingBatchItemPayload[];
+  unresolved: RegNoMappingUnresolvedItemPayload[];
+} {
+  const parsed = safeJsonParse<unknown>(rawJson, []);
+  if (Array.isArray(parsed)) {
+    return { applied: parsed as RegNoMappingBatchItemPayload[], unresolved: [] };
+  }
+  if (parsed && typeof parsed === 'object') {
+    const obj = parsed as Record<string, unknown>;
+    return {
+      applied: Array.isArray(obj.applied) ? (obj.applied as RegNoMappingBatchItemPayload[]) : [],
+      unresolved: Array.isArray(obj.unresolved)
+        ? (obj.unresolved as RegNoMappingUnresolvedItemPayload[])
+        : [],
+    };
+  }
+  return { applied: [], unresolved: [] };
+}
+
+export function previewRegNoMappings(rawRows: RegNoMappingRawInputRow[]): RegNoMappingPreviewResult {
+  const keyReady = isAadhaarKeyConfigured();
+  const activeStudents = db
+    .prepare(
+      `SELECT id, reg_no, admission_no, aadhaar_last4, aadhaar_hmac, course, batch, data_json
+       FROM students
+       WHERE deleted = 0`,
+    )
+    .all() as unknown as Array<{
+    id: string;
+    reg_no: string | null;
+    admission_no: string;
+    aadhaar_last4: string;
+    aadhaar_hmac: string;
+    course: string;
+    batch: string;
+    data_json: string;
+  }>;
+
+  const byId = new Map<string, MappingStudentCandidate>();
+  const byAdmissionNo = new Map<string, MappingStudentCandidate[]>();
+  const byAadhaarHmac = new Map<string, MappingStudentCandidate[]>();
+  const byNameFatherDob = new Map<string, MappingStudentCandidate[]>();
+  const existingRegOwners = new Map<string, string>();
+
+  const pushMap = (map: Map<string, MappingStudentCandidate[]>, key: string, cand: MappingStudentCandidate) => {
+    if (!key) return;
+    const list = map.get(key) || [];
+    if (!list.some((x) => x.id === cand.id)) {
+      list.push(cand);
+      map.set(key, list);
+    }
+  };
+
+  for (const s of activeStudents) {
+    const parsed = safeJsonParse<Record<string, unknown>>(s.data_json, {});
+    const regNo = cleanRollMatch(s.reg_no || parsed.regNo || '');
+    const admissionNo = truncateStr(s.admission_no || parsed.admissionNo || '', 40);
+    const fullName = truncateStr(parsed.fullName || '', 120);
+    const fatherName = truncateStr(parsed.fatherName || '', 120);
+    const dob = truncateStr(parsed.dob || '', 32);
+    const course = normProgramme(String(s.course || parsed.course || ''), regNo || undefined);
+    const batch = normalizeBatchLabel(
+      String(s.batch || parsed.batch || ''),
+      course,
+      regNo || undefined,
+    );
+    const cand: MappingStudentCandidate = {
+      id: s.id,
+      regNo,
+      admissionNo,
+      fullName,
+      fatherName,
+      dob,
+      course,
+      batch,
+      aadhaarLast4: String(s.aadhaar_last4 || '').trim(),
+    };
+    byId.set(s.id, cand);
+
+    if (regNo) {
+      existingRegOwners.set(regNo, s.id);
+    }
+    const admKey = normalizeIdentifierValue('admission_no', admissionNo);
+    if (admKey) pushMap(byAdmissionNo, admKey, cand);
+    if (s.aadhaar_hmac) pushMap(byAadhaarHmac, s.aadhaar_hmac, cand);
+
+    const nfdKey = `${normalizePersonName(fullName)}|${normalizePersonName(fatherName)}|${normalizeDobCmp(dob)}`;
+    if (normalizePersonName(fullName) && normalizePersonName(fatherName) && normalizeDobCmp(dob)) {
+      pushMap(byNameFatherDob, nfdKey, cand);
+    }
+  }
+
+  // Also include identifiers table (admission_no, register_no, aadhaar, aadhaar_variant)
+  const idRows = db
+    .prepare(
+      `SELECT i.student_id, i.type, i.lookup_hash
+       FROM identifiers i
+       INNER JOIN students s ON s.id = i.student_id
+       WHERE s.deleted = 0 AND i.type IN ('aadhaar', 'aadhaar_variant', 'register_no')`,
+    )
+    .all() as unknown as Array<{ student_id: string; type: string; lookup_hash: string }>;
+
+  for (const ir of idRows) {
+    const cand = byId.get(ir.student_id);
+    if (!cand) continue;
+    if (ir.type === 'aadhaar' || ir.type === 'aadhaar_variant') {
+      pushMap(byAadhaarHmac, ir.lookup_hash, cand);
+    }
+  }
+
+  const normalizedInputs = rawRows.map((raw, idx) => {
+    const rowNumber = Number(raw.rowNumber) || idx + 1;
+    const admissionNo = truncateStr(raw.admission_no ?? raw.admissionNo, 40);
+    const rawAadhaar = extractDigits(raw.aadhaar ?? raw.aadhaarNo ?? raw.aadhaar_no ?? '');
+    const fullName = truncateStr(raw.name ?? raw.fullName ?? raw.student_name, 120);
+    const fatherName = truncateStr(raw.father_name ?? raw.fatherName, 120);
+    const dob = truncateStr(raw.dob, 32);
+    const registerNo = cleanRollMatch(
+      raw.register_no ?? raw.registerNo ?? raw.regNo ?? raw.reg_no,
+    );
+    return { rowNumber, admissionNo, rawAadhaar, fullName, fatherName, dob, registerNo };
+  });
+
+  // Count intra-sheet occurrences of valid-looking register numbers to flag duplicates
+  const sheetRegCounts = new Map<string, number>();
+  for (const item of normalizedInputs) {
+    if (item.registerNo) {
+      sheetRegCounts.set(item.registerNo, (sheetRegCounts.get(item.registerNo) || 0) + 1);
+    }
+  }
+
+  const rows: RegNoMappingPreviewRow[] = [];
+  const counts: Record<RegNoMappingStatus, number> = {
+    matched: 0,
+    already_has_reg_no: 0,
+    ambiguous: 0,
+    not_found: 0,
+    duplicate_reg_no: 0,
+    invalid_format: 0,
+  };
+
+  for (const item of normalizedInputs) {
+    const aadhaarMasked = item.rawAadhaar ? maskAadhaar(item.rawAadhaar) : '';
+    const regFormatValid =
+      Boolean(item.registerNo) &&
+      looksLikeAknuRegisterNo(item.registerNo) &&
+      decodeRegNo(item.registerNo).valid;
+
+    // Locate candidate student(s): admission_no -> aadhaar -> name + father_name + dob
+    let lookupMethod: 'admission_no' | 'aadhaar' | 'name_father_dob' | undefined = undefined;
+    let matchedCandidates: MappingStudentCandidate[] = [];
+
+    if (item.admissionNo) {
+      const admKey = normalizeIdentifierValue('admission_no', item.admissionNo);
+      const hits = byAdmissionNo.get(admKey) || [];
+      if (hits.length > 0) {
+        matchedCandidates = hits;
+        lookupMethod = 'admission_no';
+      }
+    }
+
+    if (matchedCandidates.length === 0 && item.rawAadhaar && item.rawAadhaar.length === 12 && isValidVerhoeffAadhaar(item.rawAadhaar) && keyReady) {
+      const h1 = computeIdentifierLookupHash('aadhaar', item.rawAadhaar);
+      const h2 = computeIdentifierLookupHash('aadhaar_variant', item.rawAadhaar);
+      const merged = new Map<string, MappingStudentCandidate>();
+      for (const c of byAadhaarHmac.get(h1) || []) merged.set(c.id, c);
+      for (const c of byAadhaarHmac.get(h2) || []) merged.set(c.id, c);
+      if (merged.size > 0) {
+        matchedCandidates = Array.from(merged.values());
+        lookupMethod = 'aadhaar';
+      }
+    }
+
+    if (
+      matchedCandidates.length === 0 &&
+      normalizePersonName(item.fullName) &&
+      normalizePersonName(item.fatherName) &&
+      normalizeDobCmp(item.dob)
+    ) {
+      const nfdKey = `${normalizePersonName(item.fullName)}|${normalizePersonName(item.fatherName)}|${normalizeDobCmp(item.dob)}`;
+      const hits = byNameFatherDob.get(nfdKey) || [];
+      if (hits.length > 0) {
+        matchedCandidates = hits;
+        lookupMethod = 'name_father_dob';
+      }
+    }
+
+    let status: RegNoMappingStatus;
+    let reason = '';
+    const primaryTarget = matchedCandidates.length === 1 ? matchedCandidates[0] : undefined;
+
+    if (!regFormatValid) {
+      status = 'invalid_format';
+      reason = item.registerNo
+        ? `Register number "${item.registerNo}" is not a valid AKNU register number.`
+        : 'Missing register_no.';
+    } else if (
+      item.rawAadhaar &&
+      !item.admissionNo &&
+      !(normalizePersonName(item.fullName) && normalizePersonName(item.fatherName) && normalizeDobCmp(item.dob)) &&
+      (item.rawAadhaar.length !== 12 || !isValidVerhoeffAadhaar(item.rawAadhaar))
+    ) {
+      status = 'invalid_format';
+      reason = 'Lookup Aadhaar failed 12-digit UIDAI Verhoeff checksum.';
+    } else if ((sheetRegCounts.get(item.registerNo) || 0) > 1) {
+      status = 'duplicate_reg_no';
+      reason = `Register number "${item.registerNo}" appears multiple times in the uploaded sheet.`;
+    } else if (
+      existingRegOwners.has(item.registerNo) &&
+      (!primaryTarget || existingRegOwners.get(item.registerNo) !== primaryTarget.id)
+    ) {
+      status = 'duplicate_reg_no';
+      reason = `Register number "${item.registerNo}" is already assigned to another active student.`;
+    } else if (matchedCandidates.length > 1) {
+      status = 'ambiguous';
+      reason = `Lookup matched ${matchedCandidates.length} active students; refine using admission_no or Aadhaar.`;
+    } else if (matchedCandidates.length === 0) {
+      status = 'not_found';
+      reason = 'No matching active student found by admission_no, Aadhaar, or Name + Father Name + DOB.';
+    } else if (primaryTarget!.regNo) {
+      status = 'already_has_reg_no';
+      reason = `Student already has register number "${primaryTarget!.regNo}".`;
+    } else {
+      status = 'matched';
+      reason = `Matched via ${lookupMethod === 'admission_no' ? 'Admission No' : lookupMethod === 'aadhaar' ? 'Aadhaar' : 'Name + Father + DOB'}.`;
+    }
+
+    counts[status]++;
+    rows.push({
+      rowNumber: item.rowNumber,
+      status,
+      reason,
+      admissionNo: item.admissionNo || primaryTarget?.admissionNo || '',
+      aadhaarMasked,
+      fullName: item.fullName || primaryTarget?.fullName || '',
+      fatherName: item.fatherName || primaryTarget?.fatherName || '',
+      dob: item.dob || primaryTarget?.dob || '',
+      registerNo: item.registerNo,
+      matchedStudentId: primaryTarget?.id || '',
+      matchedStudentName: primaryTarget?.fullName || '',
+      existingRegNo: primaryTarget?.regNo || '',
+      course: primaryTarget?.course || '',
+      batch: primaryTarget?.batch || '',
+      candidateCount: matchedCandidates.length,
+    });
+  }
+
+  return {
+    totalRows: rows.length,
+    matchedCount: counts.matched,
+    alreadyHasRegNoCount: counts.already_has_reg_no,
+    ambiguousCount: counts.ambiguous,
+    notFoundCount: counts.not_found,
+    duplicateRegNoCount: counts.duplicate_reg_no,
+    invalidFormatCount: counts.invalid_format,
+    rows,
+  };
+}
+
+export function applyRegNoMappings(params: {
+  rows: RegNoMappingRawInputRow[];
+  fileName?: string;
+  actor: { id: string | null; username: string; role: string };
+  ipAddress?: string | null;
+  autoLinkNameThreshold?: number;
+  walkinExactNameThreshold?: number;
+  walkinConflictNameThreshold?: number;
+  walkinTypoNameThreshold?: number;
+}): {
+  batchId: string;
+  matchedCount: number;
+  appliedCount: number;
+  skippedCount: number;
+  autoLinkedFeesCount: number;
+  reconciledNotificationsCount: number;
+  reconciledNotifications: number;
+  preview: RegNoMappingPreviewResult;
+} {
+  const preview = previewRegNoMappings(params.rows);
+  if (preview.totalRows === 0) {
+    throw new Error('BAD_REQUEST: No mapping rows provided.');
+  }
+
+  const matchedRows = preview.rows.filter((r) => r.status === 'matched' && r.matchedStudentId);
+  if (matchedRows.length === 0) {
+    throw new Error(
+      'BAD_REQUEST: No matched rows ready to map. Check duplicate, invalid, or already-mapped rows.',
+    );
+  }
+
+  const batchId = `regmap_${crypto.randomUUID()}`;
+  const nowIso = new Date().toISOString();
+  const cleanFileName = truncateStr(params.fileName || 'reg-no-mapping.xlsx', 140);
+
+  const appliedItems: RegNoMappingBatchItemPayload[] = [];
+  const unresolvedItems: RegNoMappingUnresolvedItemPayload[] = preview.rows
+    .filter((r) => r.status !== 'matched')
+    .map((r) => ({
+      rowNumber: r.rowNumber,
+      admissionNo: r.admissionNo,
+      aadhaarMasked: r.aadhaarMasked,
+      fullName: r.fullName,
+      registerNo: r.registerNo,
+      status: r.status,
+      reason: r.reason,
+    }));
+
+  runInTransaction(() => {
+    for (const row of matchedRows) {
+      const stu = db
+        .prepare(
+          `SELECT id, reg_no, admission_no, course, batch, data_json
+           FROM students
+           WHERE id = ? AND deleted = 0
+           LIMIT 1`,
+        )
+        .get(row.matchedStudentId!) as unknown as
+        | {
+            id: string;
+            reg_no: string | null;
+            admission_no: string;
+            course: string;
+            batch: string;
+            data_json: string;
+          }
+        | undefined;
+
+      if (!stu) {
+        throw new Error(`CONFLICT: Student ${row.matchedStudentId} is no longer active.`);
+      }
+      if (stu.reg_no && String(stu.reg_no).trim()) {
+        throw new Error(
+          `CONFLICT: Student "${row.matchedStudentName || stu.id}" already has register number "${stu.reg_no}".`,
+        );
+      }
+
+      const parsed = safeJsonParse<Record<string, unknown>>(stu.data_json, {});
+      const decoded = decodeRegNo(row.registerNo);
+      const nextCourse = stu.course || decoded.courseDisplay || '';
+      const nextBatch = stu.batch || decoded.batchLabel || '';
+
+      parsed.regNo = row.registerNo;
+      parsed.regNoPending = false;
+      if (nextCourse) parsed.course = nextCourse;
+      if (nextBatch) parsed.batch = nextBatch;
+
+      syncStudentIdentifiers({
+        studentId: stu.id,
+        regNo: row.registerNo,
+        admissionNo: stu.admission_no || String(parsed.admissionNo || ''),
+        source: `reg_no_mapping:${batchId}`,
+      });
+
+      db.prepare(
+        `UPDATE students
+         SET reg_no = ?, course = ?, batch = ?, data_json = ?, updated_at = ?
+         WHERE id = ?`,
+      ).run(row.registerNo, nextCourse, nextBatch, JSON.stringify(parsed), nowIso, stu.id);
+
+      db.prepare(
+        `UPDATE exam_registrations
+         SET roll_no = ?, updated_at = ?
+         WHERE student_id = ? AND (roll_no IS NULL OR roll_no = '' OR roll_no LIKE 'XXXX%')`,
+      ).run(row.registerNo, nowIso, stu.id);
+
+      appliedItems.push({
+        studentId: stu.id,
+        prevRegNo: '',
+        newRegNo: row.registerNo,
+        admissionNo: stu.admission_no || '',
+        fullName: String(parsed.fullName || row.matchedStudentName || ''),
+        course: nextCourse,
+        batch: nextBatch,
+      });
+    }
+
+    db.prepare(`
+      INSERT INTO reg_no_mapping_batches (
+        id, file_name, matched_count, items_json, created_by, created_at
+      ) VALUES (?, ?, ?, ?, ?, ?)
+    `).run(
+      batchId,
+      cleanFileName,
+      appliedItems.length,
+      JSON.stringify({ applied: appliedItems, unresolved: unresolvedItems }),
+      params.actor.username,
+      nowIso,
+    );
+
+    writeAuditLog({
+      actorId: params.actor.id,
+      actorUsername: params.actor.username,
+      actorRole: params.actor.role,
+      action: 'REG_NO_BULK_MAPPED',
+      target: batchId,
+      details: `Mapped university register numbers for ${appliedItems.length} student(s) from ${cleanFileName} (${unresolvedItems.length} unresolved/skipped).`,
+      ipAddress: params.ipAddress ?? null,
+    });
+  });
+
+  let autoLinkedFeesCount = 0;
+  let reconciledNotifications = 0;
+
+  try {
+    // Re-link any waiting exam_fees whose roll_no already carries one of these new regNos
+    const newRegSet = new Set(appliedItems.map((i) => cleanRollMatch(i.newRegNo)));
+    const waitingRollFees = db
+      .prepare(
+        `SELECT id, roll_no, fee_type
+         FROM exam_fees
+         WHERE deleted_at IS NULL AND matched = 0 AND roll_no != '' AND roll_no NOT LIKE 'XXXX%'`,
+      )
+      .all() as unknown as Array<{ id: string; roll_no: string; fee_type: string }>;
+
+    const matchedExamIds: string[] = [];
+    const matchedExamStus: string[] = [];
+    const matchedRevalIds: string[] = [];
+    const matchedRevalStus: string[] = [];
+
+    for (const wf of waitingRollFees) {
+      const rKey = cleanRollMatch(wf.roll_no);
+      if (!newRegSet.has(rKey)) continue;
+      const appItem = appliedItems.find((i) => cleanRollMatch(i.newRegNo) === rKey);
+      if (!appItem) continue;
+      db.prepare(
+        `UPDATE exam_fees
+         SET matched_student_id = ?, matched = 1, course = ?, batch = ?, updated_at = ?
+         WHERE id = ? AND deleted_at IS NULL AND matched = 0`,
+      ).run(appItem.studentId, appItem.course, appItem.batch, nowIso, wf.id);
+      autoLinkedFeesCount++;
+      if (wf.fee_type === 'Revaluation') {
+        matchedRevalIds.push(wf.id);
+        matchedRevalStus.push(appItem.studentId);
+      } else {
+        matchedExamIds.push(wf.id);
+        matchedExamStus.push(appItem.studentId);
+      }
+    }
+
+    if (matchedExamIds.length > 0) {
+      reconciledNotifications += reconcileOpenNotificationsForFeePush({
+        feeIds: matchedExamIds,
+        matchedStudentIds: matchedExamStus,
+        actorUsername: params.actor.username,
+      });
+    }
+    if (matchedRevalIds.length > 0) {
+      reconciledNotifications += reconcileRevaluationPaymentsForPush({
+        feeIds: matchedRevalIds,
+        matchedStudentIds: matchedRevalStus,
+        actorUsername: params.actor.username,
+      });
+    }
+
+    const resWait = reconcileWaitingAadhaarFeeReviews({
+      studentIds: appliedItems.map((i) => i.studentId),
+      actorUsername: params.actor.username,
+      ipAddress: params.ipAddress,
+      autoLinkNameThreshold: params.autoLinkNameThreshold,
+      walkinExactNameThreshold: params.walkinExactNameThreshold,
+      walkinConflictNameThreshold: params.walkinConflictNameThreshold,
+      walkinTypoNameThreshold: params.walkinTypoNameThreshold,
+    });
+    autoLinkedFeesCount += resWait.linkedCount;
+
+    reconciledNotifications = Math.max(
+      reconciledNotifications,
+      reconcileAllOpenNotificationsForExamFees(params.actor.username),
+    );
+  } catch {
+    // non-fatal
+  }
+
+  return {
+    batchId,
+    matchedCount: appliedItems.length,
+    appliedCount: appliedItems.length,
+    skippedCount: unresolvedItems.length,
+    autoLinkedFeesCount,
+    reconciledNotificationsCount: reconciledNotifications,
+    reconciledNotifications,
+    preview,
+  };
+}
+
+export function listRegNoMappingBatches(): RegNoMappingBatchRecord[] {
+  const rows = db
+    .prepare(
+      `SELECT id, file_name, matched_count, items_json, created_by, created_at,
+              undone_at, undone_by, undo_reason
+       FROM reg_no_mapping_batches
+       ORDER BY created_at DESC
+       LIMIT 30`,
+    )
+    .all() as unknown as Array<Record<string, unknown>>;
+
+  return rows.map((r) => {
+    const parsed = parseMappingBatchJson(String(r.items_json || '[]'));
+    return {
+      id: String(r.id),
+      fileName: String(r.file_name || ''),
+      matchedCount: Number(r.matched_count) || parsed.applied.length,
+      createdBy: String(r.created_by || ''),
+      createdAt: String(r.created_at || ''),
+      undoneAt: r.undone_at ? String(r.undone_at) : null,
+      undoneBy: String(r.undone_by || ''),
+      undoReason: String(r.undo_reason || ''),
+    };
+  });
+}
+
+export function undoRegNoMappingBatch(params: {
+  batchId: string;
+  reason?: string;
+  actor: { id: string | null; username: string; role: string };
+  ipAddress?: string | null;
+}): { ok: true; batchId: string; revertedStudentsCount: number; revertedCount: number } {
+  const row = db
+    .prepare('SELECT * FROM reg_no_mapping_batches WHERE id = ?')
+    .get(params.batchId) as unknown as Record<string, unknown> | undefined;
+  if (!row) {
+    throw new Error('NOT_FOUND: Register-number mapping batch not found.');
+  }
+  if (row.undone_at) {
+    throw new Error('CONFLICT: This register-number mapping batch has already been undone.');
+  }
+
+  const parsed = parseMappingBatchJson(String(row.items_json || '[]'));
+  const cleanReason = truncateStr(params.reason || 'Register-number mapping batch undone', 240);
+  const nowIso = new Date().toISOString();
+
+  // Safety check: block undo if any mapped student already has an active Issued acknowledgement carrying the mapped regNo
+  for (const item of parsed.applied) {
+    const ack = db
+      .prepare(
+        `SELECT acknowledgement_no FROM exam_acknowledgements
+         WHERE student_id = ? AND status = 'Issued' AND roll_no = ?
+         LIMIT 1`,
+      )
+      .get(item.studentId, item.newRegNo) as unknown as { acknowledgement_no: string } | undefined;
+    if (ack) {
+      throw new Error(
+        `CONFLICT: Cannot undo batch because acknowledgement ${ack.acknowledgement_no} already uses mapped register number ${item.newRegNo}. Void that acknowledgement first.`,
+      );
+    }
+  }
+
+  runInTransaction(() => {
+    for (const item of parsed.applied) {
+      const stu = db
+        .prepare('SELECT admission_no, data_json FROM students WHERE id = ?')
+        .get(item.studentId) as unknown as { admission_no: string; data_json: string } | undefined;
+      if (!stu) continue;
+
+      const data = safeJsonParse<Record<string, unknown>>(stu.data_json, {});
+      data.regNo = item.prevRegNo || '';
+      data.regNoPending = !item.prevRegNo;
+
+      syncStudentIdentifiers({
+        studentId: item.studentId,
+        regNo: item.prevRegNo || '',
+        admissionNo: stu.admission_no || item.admissionNo,
+        source: 'reg_no_mapping_undo',
+      });
+
+      db.prepare(
+        `UPDATE students
+         SET reg_no = ?, data_json = ?, updated_at = ?
+         WHERE id = ?`,
+      ).run(item.prevRegNo ? item.prevRegNo : null, JSON.stringify(data), nowIso, item.studentId);
+
+      db.prepare(
+        `UPDATE exam_registrations
+         SET roll_no = ?, updated_at = ?
+         WHERE student_id = ? AND roll_no = ?`,
+      ).run(item.prevRegNo || '', nowIso, item.studentId, item.newRegNo);
+    }
+
+    db.prepare(
+      `UPDATE reg_no_mapping_batches
+       SET undone_at = ?, undone_by = ?, undo_reason = ?
+       WHERE id = ?`,
+    ).run(nowIso, params.actor.username, cleanReason, params.batchId);
+
+    writeAuditLog({
+      actorId: params.actor.id,
+      actorUsername: params.actor.username,
+      actorRole: params.actor.role,
+      action: 'REG_NO_MAPPING_UNDONE',
+      target: params.batchId,
+      details: `Undid register-number mapping batch ${params.batchId}: reverted ${parsed.applied.length} student(s) back to pending.`,
+      reason: cleanReason,
+      ipAddress: params.ipAddress ?? null,
+    });
+  });
+
+  try {
+    reconcileAllOpenNotificationsForExamFees(params.actor.username);
+  } catch {
+    // non-fatal
+  }
+
+  return {
+    ok: true,
+    batchId: params.batchId,
+    revertedStudentsCount: parsed.applied.length,
+    revertedCount: parsed.applied.length,
+  };
+}
+
+/* ─────────────────── Fee Counter Correction Report (Stage 2) ─────────────────── */
+
+export function listFeeCounterCorrections(): FeeCounterCorrectionItem[] {
+  const rows = db
+    .prepare(
+      `SELECT ef.id AS exam_fee_id, ef.receipt_id, ef.receipt_no, ef.receipt_date,
+              ef.fee_head, ef.fee_type, ef.entry_kind, ef.amount, ef.counter,
+              ef.roll_no AS ef_roll_no, ef.student_name AS entered_name,
+              s.id AS student_id, s.reg_no AS stu_reg_no, s.admission_no AS stu_adm_no,
+              s.aadhaar_last4 AS stu_aadhaar_last4, s.aadhaar_hmac AS stu_aadhaar_hmac,
+              s.data_json AS stu_data_json,
+              fmr.id AS review_id, fmr.entered_kind, fmr.entered_masked, fmr.entered_value_hmac,
+              fmr.match_method, fmr.aadhaar_distance, fmr.name_score,
+              fmr.resolved_by, fmr.resolved_at, fmr.updated_at AS review_updated_at
+       FROM exam_fees ef
+       INNER JOIN students s ON s.id = ef.matched_student_id AND s.deleted = 0
+       LEFT JOIN fee_match_reviews fmr ON fmr.exam_fee_id = ef.id
+       WHERE ef.deleted_at IS NULL AND ef.matched = 1 AND ef.matched_student_id != ''
+       ORDER BY ef.receipt_date DESC, ef.updated_at DESC`,
+    )
+    .all() as unknown as Array<Record<string, unknown>>;
+
+  const items: FeeCounterCorrectionItem[] = [];
+  for (const r of rows) {
+    const stuData = safeJsonParse<Record<string, unknown>>(String(r.stu_data_json || '{}'), {});
+    const stuFullName = String(stuData.fullName || '').trim();
+    const enteredName = String(r.entered_name || '').trim();
+
+    const method = String(r.match_method || '');
+    const dist = r.aadhaar_distance !== null && r.aadhaar_distance !== undefined ? Number(r.aadhaar_distance) : null;
+    const enteredHmac = String(r.entered_value_hmac || '');
+    const stuHmac = String(r.stu_aadhaar_hmac || '');
+    const enteredKind = String(r.entered_kind || '');
+
+    const aadhaarDiffered =
+      enteredKind === 'aadhaar' &&
+      (method === 'aadhaar_typo_auto' ||
+        method === 'aadhaar_variant_exact' ||
+        (dist !== null && dist >= 1) ||
+        (Boolean(enteredHmac) && Boolean(stuHmac) && enteredHmac !== stuHmac) ||
+        (Boolean(enteredHmac) && !stuHmac));
+
+    const nameDiffered =
+      Boolean(enteredName) &&
+      Boolean(stuFullName) &&
+      normalizePersonName(enteredName) !== normalizePersonName(stuFullName);
+
+    if (!aadhaarDiffered && !nameDiffered) continue;
+
+    const correctionType: FeeCounterCorrectionItem['correctionType'] =
+      aadhaarDiffered && nameDiffered
+        ? 'both_differ'
+        : aadhaarDiffered
+          ? 'aadhaar_differs'
+          : 'name_differs';
+
+    const enteredAadhaarMasked = redactAadhaarInString(
+      String(r.entered_masked || (enteredKind === 'aadhaar' ? r.ef_roll_no : '') || ''),
+    );
+    const stuLast4 = String(r.stu_aadhaar_last4 || '').trim();
+    const recordAadhaarMasked = stuLast4 ? `XXXX XXXX ${stuLast4}` : '';
+
+    items.push({
+      examFeeId: String(r.exam_fee_id),
+      reviewId: String(r.review_id || `ef_${String(r.exam_fee_id)}`),
+      receiptNo: String(r.receipt_no || ''),
+      receiptDate: String(r.receipt_date || ''),
+      counter: String(r.counter || ''),
+      feeHead: String(r.fee_head || ''),
+      feeType: String(r.fee_type || ''),
+      amount: Number(r.amount) || 0,
+      entryKind: String(r.entry_kind || '') === 'walkin' ? 'walkin' : 'regular',
+      studentId: String(r.student_id),
+      studentRegNo: String(r.stu_reg_no || ''),
+      studentAdmissionNo: String(r.stu_adm_no || ''),
+      recordName: stuFullName,
+      enteredName,
+      nameScore:
+        r.name_score !== null && r.name_score !== undefined
+          ? Number(r.name_score)
+          : scoreNamePair(enteredName, stuFullName),
+      recordAadhaarMasked,
+      enteredAadhaarMasked,
+      aadhaarDistance: dist,
+      matchMethod: method || 'register_no_exact',
+      correctionType,
+      resolvedBy: String(r.resolved_by || 'auto'),
+      resolvedAt: String(r.resolved_at || r.review_updated_at || ''),
+    });
+  }
+
+  return items;
+}
+
+/* ─────────────────── Needs Attention Feed (Stage 2) ─────────────────── */
+
+export function getIdentityNeedsAttentionSummary(opts?: {
+  pendingRegNoMaxDays?: number;
+  unmatchedWalkinMaxDays?: number;
+}): NeedsAttentionFeedPayload {
+  const pendingRegNoMaxDays = Math.max(
+    0,
+    Math.min(365, Math.round(Number(opts?.pendingRegNoMaxDays ?? 30) || 0)),
+  );
+  const unmatchedWalkinMaxDays = Math.max(
+    0,
+    Math.min(365, Math.round(Number(opts?.unmatchedWalkinMaxDays ?? 3) || 0)),
+  );
+  const nowMs = Date.now();
+
+  // 1. Pending reg_no students older than N days
+  const pendingStuRows = db
+    .prepare(
+      `SELECT id, admission_no, aadhaar_last4, course, batch, status, created_at, data_json
+       FROM students
+       WHERE deleted = 0
+         AND (reg_no IS NULL OR TRIM(reg_no) = '')
+         AND status != 'Discontinued'
+       ORDER BY created_at ASC`,
+    )
+    .all() as unknown as Array<{
+    id: string;
+    admission_no: string;
+    aadhaar_last4: string;
+    course: string;
+    batch: string;
+    status: string;
+    created_at: string;
+    data_json: string;
+  }>;
+
+  const pendingRegNoOverdue: NeedsAttentionFeedPayload['pendingRegNoOverdue'] = [];
+  for (const s of pendingStuRows) {
+    const parsed = safeJsonParse<Record<string, unknown>>(s.data_json, {});
+    const createdMs = Date.parse(String(s.created_at || ''));
+    const ageDaysExact = Number.isFinite(createdMs) ? (nowMs - createdMs) / 86400000 : 0;
+    if (ageDaysExact > pendingRegNoMaxDays) {
+      pendingRegNoOverdue.push({
+        studentId: s.id,
+        admissionNo: String(s.admission_no || parsed.admissionNo || ''),
+        fullName: String(parsed.fullName || ''),
+        course: normProgramme(String(s.course || parsed.course || '')),
+        batch: normalizeBatchLabel(String(s.batch || parsed.batch || ''), s.course),
+        createdAt: String(s.created_at || ''),
+        daysPending: Math.floor(ageDaysExact),
+      });
+    }
+  }
+
+  // 2. Duplicate register_no among active students
+  const dupRegRows = db
+    .prepare(
+      `SELECT id, reg_no, admission_no, course, batch, data_json
+       FROM students
+       WHERE deleted = 0 AND reg_no IS NOT NULL AND TRIM(reg_no) != ''`,
+    )
+    .all() as unknown as Array<{
+    id: string;
+    reg_no: string;
+    admission_no: string;
+    course: string;
+    batch: string;
+    data_json: string;
+  }>;
+  const regGroups = new Map<
+    string,
+    Array<{
+      studentId: string;
+      admissionNo: string;
+      fullName: string;
+      course: string;
+      batch: string;
+    }>
+  >();
+  for (const r of dupRegRows) {
+    const normReg = cleanRollMatch(r.reg_no);
+    if (!normReg) continue;
+    const parsed = safeJsonParse<Record<string, unknown>>(r.data_json, {});
+    const list = regGroups.get(normReg) || [];
+    list.push({
+      studentId: r.id,
+      admissionNo: String(r.admission_no || parsed.admissionNo || ''),
+      fullName: String(parsed.fullName || ''),
+      course: normProgramme(String(r.course || ''), r.reg_no),
+      batch: normalizeBatchLabel(String(r.batch || ''), r.course, r.reg_no),
+    });
+    regGroups.set(normReg, list);
+  }
+  const duplicateRegNos: NeedsAttentionFeedPayload['duplicateRegNos'] = [];
+  for (const [regNo, stus] of regGroups.entries()) {
+    if (stus.length > 1) {
+      duplicateRegNos.push({ regNo, students: stus });
+    }
+  }
+
+  // 3. Unresolved reg-no mapping conflicts (non-undone batches with unresolved rows)
+  const batchRows = db
+    .prepare(
+      `SELECT id, file_name, items_json, created_at
+       FROM reg_no_mapping_batches
+       WHERE undone_at IS NULL
+       ORDER BY created_at DESC
+       LIMIT 20`,
+    )
+    .all() as unknown as Array<{ id: string; file_name: string; items_json: string; created_at: string }>;
+  const mappingConflicts: NeedsAttentionFeedPayload['mappingConflicts'] = [];
+  for (const b of batchRows) {
+    const parsed = parseMappingBatchJson(String(b.items_json || '[]'));
+    if (parsed.unresolved.length > 0) {
+      mappingConflicts.push({
+        batchId: b.id,
+        fileName: b.file_name,
+        createdAt: b.created_at,
+        unresolvedCount: parsed.unresolved.length,
+      });
+    }
+  }
+
+  // 4. Aadhaar conflicts (fee_match_reviews.status = 'conflict')
+  const conflictRows = db
+    .prepare(
+      `SELECT fmr.id AS review_id, fmr.exam_fee_id, fmr.receipt_no, fmr.receipt_date,
+              fmr.amount, fmr.entered_masked, fmr.student_name, fmr.conflict_reason
+       FROM fee_match_reviews fmr
+       INNER JOIN exam_fees ef ON ef.id = fmr.exam_fee_id
+       WHERE ef.deleted_at IS NULL AND fmr.status = 'conflict'
+       ORDER BY fmr.updated_at DESC`,
+    )
+    .all() as unknown as Array<Record<string, unknown>>;
+  const aadhaarConflicts: NeedsAttentionFeedPayload['aadhaarConflicts'] = conflictRows.map((r) => ({
+    reviewId: String(r.review_id),
+    examFeeId: String(r.exam_fee_id),
+    receiptNo: String(r.receipt_no || ''),
+    receiptDate: String(r.receipt_date || ''),
+    amount: Number(r.amount) || 0,
+    enteredMasked: redactAadhaarInString(String(r.entered_masked || '')),
+    enteredName: String(r.student_name || ''),
+    conflictReason: redactAadhaarInString(String(r.conflict_reason || 'Identity conflict awaiting review')),
+  }));
+
+  // 5. Invalid Aadhaar checksum with no candidate
+  const badChecksumRows = db
+    .prepare(
+      `SELECT fmr.id AS review_id, fmr.exam_fee_id, fmr.receipt_no, fmr.receipt_date,
+              fmr.amount, fmr.entered_masked, fmr.student_name
+       FROM fee_match_reviews fmr
+       INNER JOIN exam_fees ef ON ef.id = fmr.exam_fee_id
+       WHERE ef.deleted_at IS NULL
+         AND ef.matched = 0
+         AND fmr.entered_kind = 'aadhaar'
+         AND fmr.verhoeff_valid = 0
+         AND (fmr.status = 'unmatched' OR fmr.candidates_json = '[]' OR fmr.candidates_json = '')
+       ORDER BY fmr.updated_at DESC`,
+    )
+    .all() as unknown as Array<Record<string, unknown>>;
+  const invalidChecksumNoCandidate: NeedsAttentionFeedPayload['invalidChecksumNoCandidate'] =
+    badChecksumRows.map((r) => ({
+      reviewId: String(r.review_id),
+      examFeeId: String(r.exam_fee_id),
+      receiptNo: String(r.receipt_no || ''),
+      receiptDate: String(r.receipt_date || ''),
+      amount: Number(r.amount) || 0,
+      enteredMasked: redactAadhaarInString(String(r.entered_masked || '')),
+      enteredName: String(r.student_name || ''),
+    }));
+
+  // 6. Unmatched walk-in receipts older than M days
+  const walkinRows = db
+    .prepare(
+      `SELECT ef.id, ef.receipt_no, ef.receipt_date, ef.amount,
+              ef.roll_no, ef.student_name, ef.created_at, fmr.id AS review_id
+       FROM exam_fees ef
+       LEFT JOIN fee_match_reviews fmr ON fmr.exam_fee_id = ef.id
+       WHERE ef.deleted_at IS NULL
+         AND ef.matched = 0
+         AND ef.entry_kind = 'walkin'
+       ORDER BY ef.receipt_date ASC, ef.created_at ASC`,
+    )
+    .all() as unknown as Array<Record<string, unknown>>;
+
+  const unmatchedWalkinOverdue: NeedsAttentionFeedPayload['unmatchedWalkinOverdue'] = [];
+  for (const w of walkinRows) {
+    const rDate = String(w.receipt_date || '').trim();
+    const refMs = /^\d{4}-\d{2}-\d{2}$/.test(rDate)
+      ? Date.parse(`${rDate}T00:00:00Z`)
+      : Date.parse(String(w.created_at || ''));
+    const ageDaysExact = Number.isFinite(refMs) ? (nowMs - refMs) / 86400000 : 0;
+    if (ageDaysExact > unmatchedWalkinMaxDays) {
+      unmatchedWalkinOverdue.push({
+        examFeeId: String(w.id),
+        reviewId: String(w.review_id || ''),
+        receiptNo: String(w.receipt_no || ''),
+        receiptDate: rDate,
+        amount: Number(w.amount) || 0,
+        enteredMasked: redactAadhaarInString(String(w.roll_no || '')),
+        enteredName: String(w.student_name || ''),
+        daysOld: Math.floor(ageDaysExact),
+      });
+    }
+  }
+
+  const total =
+    pendingRegNoOverdue.length +
+    duplicateRegNos.length +
+    mappingConflicts.length +
+    aadhaarConflicts.length +
+    invalidChecksumNoCandidate.length +
+    unmatchedWalkinOverdue.length;
+
+  return {
+    thresholds: {
+      pendingRegNoMaxDays,
+      unmatchedWalkinMaxDays,
+    },
+    counts: {
+      pendingRegNoOverdue: pendingRegNoOverdue.length,
+      duplicateRegNos: duplicateRegNos.length,
+      mappingConflicts: mappingConflicts.length,
+      aadhaarConflicts: aadhaarConflicts.length,
+      invalidChecksumNoCandidate: invalidChecksumNoCandidate.length,
+      unmatchedWalkinOverdue: unmatchedWalkinOverdue.length,
+      total,
+    },
+    pendingRegNoOverdue,
+    duplicateRegNos,
+    mappingConflicts,
+    aadhaarConflicts,
+    invalidChecksumNoCandidate,
+    unmatchedWalkinOverdue,
+  };
+}
+

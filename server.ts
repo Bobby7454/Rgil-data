@@ -42,16 +42,22 @@ import {
   redactAadhaarInString,
 } from './server/aadhaarCrypto.ts';
 import {
+  applyRegNoMappings,
   deleteStudentAadhaar,
+  getIdentityNeedsAttentionSummary,
   getStudentIdentifiersMasked,
   importFirstYearStudents,
   listFirstYearUploadBatches,
+  listRegNoMappingBatches,
   previewFirstYearStudents,
+  previewRegNoMappings,
   reconcileWaitingAadhaarFeeReviews,
   revealStudentAadhaar,
   syncStudentIdentifiers,
   undoFirstYearUploadBatch,
+  undoRegNoMappingBatch,
   type FirstYearRawInputRow,
+  type RegNoMappingRawInputRow as RegNoMappingRawRow,
 } from './server/studentIdentity.ts';
 import {
   isStudentVerifiedInOrderEntries,
@@ -2429,7 +2435,7 @@ async function startServer(): Promise<void> {
       let autoLinkedFees = 0;
       try {
         const settings = getAutomationSettings();
-        if (settings.prefs.autoLinkFeesOnStudentSave) {
+        if (settings.prefs.autoLinkFeesOnStudentSave || rawAadhaar || sanitized.regNo) {
           if (sanitized.regNo) {
             autoLinkedFees += autoLinkUnmatchedFeesToStudents({
               triggerSource: 'student_add',
@@ -2443,6 +2449,9 @@ async function startServer(): Promise<void> {
             actorUsername: actor.username,
             ipAddress: extractClientIp(req),
             autoLinkNameThreshold: settings.prefs.autoLinkNameThreshold,
+            walkinExactNameThreshold: settings.prefs.walkinExactNameThreshold,
+            walkinConflictNameThreshold: settings.prefs.walkinConflictNameThreshold,
+            walkinTypoNameThreshold: settings.prefs.walkinTypoNameThreshold,
           }).linkedCount;
         }
       } catch {
@@ -2548,7 +2557,7 @@ async function startServer(): Promise<void> {
       let autoLinkedFees = 0;
       try {
         const settings = getAutomationSettings();
-        if (settings.prefs.autoLinkFeesOnStudentSave) {
+        if (settings.prefs.autoLinkFeesOnStudentSave || rawAadhaar || sanitized.regNo) {
           if (sanitized.regNo) {
             autoLinkedFees += autoLinkUnmatchedFeesToStudents({
               triggerSource: 'student_update',
@@ -2562,6 +2571,9 @@ async function startServer(): Promise<void> {
             actorUsername: actor.username,
             ipAddress: extractClientIp(req),
             autoLinkNameThreshold: settings.prefs.autoLinkNameThreshold,
+            walkinExactNameThreshold: settings.prefs.walkinExactNameThreshold,
+            walkinConflictNameThreshold: settings.prefs.walkinConflictNameThreshold,
+            walkinTypoNameThreshold: settings.prefs.walkinTypoNameThreshold,
           }).linkedCount;
         }
       } catch {
@@ -2682,7 +2694,34 @@ async function startServer(): Promise<void> {
       } catch {
         // non-fatal journal recording
       }
-      res.json({ ok: true, count: sanitizedList.length, automationRunId });
+      let autoLinkedFees = 0;
+      try {
+        const settings = getAutomationSettings();
+        const touchedRegNos = sanitizedList.map((s) => String(s.regNo || '')).filter(Boolean);
+        const hasAnyAadhaar = rawAadhaars.some(Boolean);
+        if (settings.prefs.autoLinkFeesOnStudentSave || hasAnyAadhaar || touchedRegNos.length > 0) {
+          if (touchedRegNos.length > 0) {
+            autoLinkedFees += autoLinkUnmatchedFeesToStudents({
+              triggerSource: 'student_batch_edit',
+              actorUsername: actor.username,
+              onlyRegNos: touchedRegNos,
+              ipAddress: extractClientIp(req),
+            }).linkedCount;
+          }
+          autoLinkedFees += reconcileWaitingAadhaarFeeReviews({
+            studentIds: sanitizedList.map((s) => String(s.id)),
+            actorUsername: actor.username,
+            ipAddress: extractClientIp(req),
+            autoLinkNameThreshold: settings.prefs.autoLinkNameThreshold,
+            walkinExactNameThreshold: settings.prefs.walkinExactNameThreshold,
+            walkinConflictNameThreshold: settings.prefs.walkinConflictNameThreshold,
+            walkinTypoNameThreshold: settings.prefs.walkinTypoNameThreshold,
+          }).linkedCount;
+        }
+      } catch {
+        // non-fatal automation safeguard
+      }
+      res.json({ ok: true, count: sanitizedList.length, automationRunId, autoLinkedFees });
     } catch (err) {
       res.status(400).json({
         ok: false,
@@ -2725,11 +2764,13 @@ async function startServer(): Promise<void> {
       let autoLinkedFees = 0;
       try {
         const settings = getAutomationSettings();
-        if (settings.prefs.autoLinkFeesOnStudentSave) {
+        const touchedRegNos = sanitizedList.map((s) => String(s.regNo || '')).filter(Boolean);
+        const hasAnyAadhaar = rawAadhaars.some(Boolean);
+        if (settings.prefs.autoLinkFeesOnStudentSave || hasAnyAadhaar || touchedRegNos.length > 0) {
           autoLinkedFees += autoLinkUnmatchedFeesToStudents({
             triggerSource: 'student_bulk_import',
             actorUsername: actor.username,
-            onlyRegNos: sanitizedList.map((s) => String(s.regNo || '')).filter(Boolean),
+            onlyRegNos: touchedRegNos,
             ipAddress: extractClientIp(req),
           }).linkedCount;
           autoLinkedFees += reconcileWaitingAadhaarFeeReviews({
@@ -2737,6 +2778,9 @@ async function startServer(): Promise<void> {
             actorUsername: actor.username,
             ipAddress: extractClientIp(req),
             autoLinkNameThreshold: settings.prefs.autoLinkNameThreshold,
+            walkinExactNameThreshold: settings.prefs.walkinExactNameThreshold,
+            walkinConflictNameThreshold: settings.prefs.walkinConflictNameThreshold,
+            walkinTypoNameThreshold: settings.prefs.walkinTypoNameThreshold,
           }).linkedCount;
         }
       } catch {
@@ -2886,6 +2930,9 @@ async function startServer(): Promise<void> {
         actor,
         ipAddress: extractClientIp(req),
         autoLinkNameThreshold: settings.prefs.autoLinkNameThreshold,
+        walkinExactNameThreshold: settings.prefs.walkinExactNameThreshold,
+        walkinConflictNameThreshold: settings.prefs.walkinConflictNameThreshold,
+        walkinTypoNameThreshold: settings.prefs.walkinTypoNameThreshold,
       });
       res.status(201).json({ ok: true, ...result });
     } catch (err) {
@@ -2910,6 +2957,98 @@ async function startServer(): Promise<void> {
       res.json(out);
     } catch (err) {
       const msg = err instanceof Error ? err.message : 'Failed to undo first-year upload batch.';
+      const status = msg.startsWith('NOT_FOUND:') ? 404 : msg.startsWith('CONFLICT:') ? 409 : 400;
+      res.status(status).json({
+        ok: false,
+        error: redactAadhaarInString(msg.replace(/^(NOT_FOUND|CONFLICT|BAD_REQUEST):\s*/, '')),
+      });
+    }
+  });
+
+  // --- Stage 2 Bulk Register Number Mapping Routes ---
+
+  app.get('/api/students/reg-no-mapping/batches', requireAuth, requirePermission('canView'), (_req: Request, res: Response) => {
+    try {
+      const batches = listRegNoMappingBatches();
+      res.json({ ok: true, batches });
+    } catch (err) {
+      res.status(500).json({
+        ok: false,
+        error: redactAadhaarInString(err instanceof Error ? err.message : 'Failed to load register-number mapping batches.'),
+      });
+    }
+  });
+
+  app.post('/api/students/reg-no-mapping/preview', requireAuth, requirePermission('canBulkUpload'), (req: AuthenticatedRequest, res: Response) => {
+    try {
+      const body = (req.body || {}) as { rows?: RegNoMappingRawRow[] };
+      if (!Array.isArray(body.rows) || body.rows.length === 0) {
+        res.status(400).json({ ok: false, error: 'No rows provided for register-number mapping preview.' });
+        return;
+      }
+      if (body.rows.length > 5000) {
+        res.status(400).json({ ok: false, error: 'Register-number mapping limit is 5000 rows per upload.' });
+        return;
+      }
+      const preview = previewRegNoMappings(body.rows);
+      res.json({ ok: true, preview });
+    } catch (err) {
+      res.status(400).json({
+        ok: false,
+        error: redactAadhaarInString(err instanceof Error ? err.message : 'Register-number mapping preview failed.'),
+      });
+    }
+  });
+
+  app.post('/api/students/reg-no-mapping/apply', requireAuth, requirePermission('canBulkUpload'), (req: AuthenticatedRequest, res: Response) => {
+    const actor = req.authUser!;
+    try {
+      const body = (req.body || {}) as {
+        rows?: RegNoMappingRawRow[];
+        fileName?: string;
+      };
+      if (!Array.isArray(body.rows) || body.rows.length === 0) {
+        res.status(400).json({ ok: false, error: 'No rows provided for register-number mapping.' });
+        return;
+      }
+      if (body.rows.length > 5000) {
+        res.status(400).json({ ok: false, error: 'Register-number mapping limit is 5000 rows per upload.' });
+        return;
+      }
+      const settings = getAutomationSettings();
+      const result = applyRegNoMappings({
+        rows: body.rows,
+        fileName: body.fileName,
+        actor,
+        ipAddress: extractClientIp(req),
+        autoLinkNameThreshold: settings.prefs.autoLinkNameThreshold,
+        walkinExactNameThreshold: settings.prefs.walkinExactNameThreshold,
+        walkinConflictNameThreshold: settings.prefs.walkinConflictNameThreshold,
+        walkinTypoNameThreshold: settings.prefs.walkinTypoNameThreshold,
+      });
+      res.status(201).json({ ok: true, ...result });
+    } catch (err) {
+      res.status(400).json({
+        ok: false,
+        error: redactAadhaarInString(err instanceof Error ? err.message : 'Failed to apply register-number mappings.'),
+      });
+    }
+  });
+
+  app.post('/api/students/reg-no-mapping/undo/:batchId', requireAuth, requirePermission('canBulkUpload'), (req: AuthenticatedRequest, res: Response) => {
+    const actor = req.authUser!;
+    try {
+      const batchId = sanitizeId(req.params.batchId);
+      const body = (req.body || {}) as { reason?: string };
+      const out = undoRegNoMappingBatch({
+        batchId,
+        reason: typeof body.reason === 'string' ? body.reason : undefined,
+        actor,
+        ipAddress: extractClientIp(req),
+      });
+      res.json(out);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Failed to undo register-number mapping batch.';
       const status = msg.startsWith('NOT_FOUND:') ? 404 : msg.startsWith('CONFLICT:') ? 409 : 400;
       res.status(status).json({
         ok: false,
@@ -5934,6 +6073,22 @@ async function startServer(): Promise<void> {
   });
 
   // --- Automated Management Hub, Action & Undo Journal, Shared Settings & Daily Briefing ---
+
+  app.get('/api/automation/needs-attention', requireAuth, requirePermission('canView'), (_req: Request, res: Response) => {
+    try {
+      const settings = getAutomationSettings();
+      const feed = getIdentityNeedsAttentionSummary({
+        pendingRegNoMaxDays: settings.prefs.pendingRegNoMaxDays,
+        unmatchedWalkinMaxDays: settings.prefs.unmatchedWalkinMaxDays,
+      });
+      res.json({ ok: true, feed });
+    } catch (err) {
+      res.status(500).json({
+        ok: false,
+        error: redactAadhaarInString(err instanceof Error ? err.message : 'Failed to build needs-attention feed.'),
+      });
+    }
+  });
 
   app.get('/api/automation/summary', requireAuth, requirePermission('canView'), (req: AuthenticatedRequest, res: Response) => {
     try {

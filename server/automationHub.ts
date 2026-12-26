@@ -28,6 +28,11 @@ const DEFAULT_AUTOMATION_PREFS: AutomationPrefsConfig = {
   autoSyncStaleClassifications: true,
   dailySummaryEnabled: true,
   autoLinkNameThreshold: 0.85,
+  walkinExactNameThreshold: 0.7,
+  walkinConflictNameThreshold: 0.5,
+  walkinTypoNameThreshold: 0.9,
+  pendingRegNoMaxDays: 30,
+  unmatchedWalkinMaxDays: 3,
 };
 
 const DEFAULT_SHARED_SCHOLARSHIP_RULES: SharedScholarshipRulesConfig = {
@@ -89,6 +94,32 @@ function sanitizePrefs(raw: Partial<AutomationPrefsConfig> | undefined): Automat
   const autoLinkNameThreshold = Number.isFinite(rawThresh)
     ? Math.max(0.65, Math.min(0.98, Number(rawThresh.toFixed(2))))
     : DEFAULT_AUTOMATION_PREFS.autoLinkNameThreshold ?? 0.85;
+
+  const rawWalkinExact = Number(raw?.walkinExactNameThreshold);
+  const walkinExactNameThreshold = Number.isFinite(rawWalkinExact)
+    ? Math.max(0.5, Math.min(0.98, Number(rawWalkinExact.toFixed(2))))
+    : DEFAULT_AUTOMATION_PREFS.walkinExactNameThreshold ?? 0.7;
+
+  const rawWalkinConflict = Number(raw?.walkinConflictNameThreshold);
+  const walkinConflictNameThreshold = Number.isFinite(rawWalkinConflict)
+    ? Math.max(0.2, Math.min(walkinExactNameThreshold, Number(rawWalkinConflict.toFixed(2))))
+    : Math.min(walkinExactNameThreshold, DEFAULT_AUTOMATION_PREFS.walkinConflictNameThreshold ?? 0.5);
+
+  const rawWalkinTypo = Number(raw?.walkinTypoNameThreshold);
+  const walkinTypoNameThreshold = Number.isFinite(rawWalkinTypo)
+    ? Math.max(0.65, Math.min(0.99, Number(rawWalkinTypo.toFixed(2))))
+    : DEFAULT_AUTOMATION_PREFS.walkinTypoNameThreshold ?? 0.9;
+
+  const rawPendingDays = Number(raw?.pendingRegNoMaxDays);
+  const pendingRegNoMaxDays = Number.isFinite(rawPendingDays)
+    ? Math.max(1, Math.min(365, Math.round(rawPendingDays)))
+    : DEFAULT_AUTOMATION_PREFS.pendingRegNoMaxDays ?? 30;
+
+  const rawWalkinDays = Number(raw?.unmatchedWalkinMaxDays);
+  const unmatchedWalkinMaxDays = Number.isFinite(rawWalkinDays)
+    ? Math.max(1, Math.min(90, Math.round(rawWalkinDays)))
+    : DEFAULT_AUTOMATION_PREFS.unmatchedWalkinMaxDays ?? 3;
+
   return {
     autoLinkFeesOnStudentSave:
       typeof raw?.autoLinkFeesOnStudentSave === 'boolean'
@@ -103,6 +134,11 @@ function sanitizePrefs(raw: Partial<AutomationPrefsConfig> | undefined): Automat
         ? raw.dailySummaryEnabled
         : DEFAULT_AUTOMATION_PREFS.dailySummaryEnabled,
     autoLinkNameThreshold,
+    walkinExactNameThreshold,
+    walkinConflictNameThreshold,
+    walkinTypoNameThreshold,
+    pendingRegNoMaxDays,
+    unmatchedWalkinMaxDays,
   };
 }
 
@@ -660,11 +696,14 @@ export function autoLinkUnmatchedFeesToStudents(params: {
 
   let aadhaarLinked = 0;
   try {
-    const threshold = getAutomationSettings().prefs.autoLinkNameThreshold ?? 0.85;
+    const prefs = getAutomationSettings().prefs;
     aadhaarLinked = reconcileWaitingAadhaarFeeReviews({
       actorUsername: params.actorUsername,
       ipAddress: params.ipAddress,
-      autoLinkNameThreshold: threshold,
+      autoLinkNameThreshold: prefs.autoLinkNameThreshold ?? 0.85,
+      walkinExactNameThreshold: prefs.walkinExactNameThreshold ?? 0.7,
+      walkinConflictNameThreshold: prefs.walkinConflictNameThreshold ?? 0.5,
+      walkinTypoNameThreshold: prefs.walkinTypoNameThreshold ?? 0.9,
     }).linkedCount;
   } catch {
     // non-fatal

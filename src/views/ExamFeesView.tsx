@@ -15,9 +15,14 @@ import type {
   ExamFeeRecord,
   ExamFeeType,
   FeeAllocationTargetOption,
+  FeeCounterCorrectionItem,
   FeeMatchReviewRecord,
 } from '../types/academic';
-import { exportExamFeesCsv, exportExamFeesExcel } from '../utils/spreadsheet';
+import {
+  exportExamFeesCsv,
+  exportExamFeesExcel,
+  exportFeeCounterCorrectionsExcel,
+} from '../utils/spreadsheet';
 import { stripBbaFromText } from '../utils/acknowledgementFormat';
 import { defaultBatchForCourse, generateBatchOptionsForCourse } from '../data/aknuCatalog';
 
@@ -128,6 +133,7 @@ export const ExamFeesView: React.FC<{ embedded?: boolean }> = () => {
     rejectFeeMatchReview,
     createStudentFromFeeReview,
     unlinkFeeMatch,
+    fetchFeeCounterCorrections,
     isLoadingRecords,
     currentRoute,
     historyState,
@@ -223,11 +229,13 @@ export const ExamFeesView: React.FC<{ embedded?: boolean }> = () => {
   const [confirmClosedAdj, setConfirmClosedAdj] = useState(false);
   const [savingAlloc, setSavingAlloc] = useState(false);
 
-  // Aadhaar / Student Match Review Queue state
-  const [activeSubTab, setActiveSubTab] = useState<'ledger' | 'reviews'>('ledger');
+  // Aadhaar / Student Match Review Queue + Fee Counter Corrections state
+  const [activeSubTab, setActiveSubTab] = useState<'ledger' | 'reviews' | 'corrections'>('ledger');
   const [reviewsList, setReviewsList] = useState<FeeMatchReviewRecord[]>([]);
   const [reviewCounts, setReviewCounts] = useState<Record<string, number>>({});
   const [loadingReviews, setLoadingReviews] = useState(false);
+  const [correctionsList, setCorrectionsList] = useState<FeeCounterCorrectionItem[]>([]);
+  const [loadingCorrections, setLoadingCorrections] = useState(false);
   const [reviewStatusFilter, setReviewStatusFilter] = useState<string>('attention');
   const [saveVariantByReview, setSaveVariantByReview] = useState<Record<string, boolean>>({});
   const [manualSearchByReview, setManualSearchByReview] = useState<Record<string, string>>({});
@@ -266,6 +274,18 @@ export const ExamFeesView: React.FC<{ embedded?: boolean }> = () => {
       setLoadingReviews(false);
     }
   }, [fetchFeeMatchReviews]);
+
+  const loadCorrections = useCallback(async () => {
+    setLoadingCorrections(true);
+    try {
+      const items = await fetchFeeCounterCorrections();
+      setCorrectionsList(items);
+    } catch {
+      // handled quietly
+    } finally {
+      setLoadingCorrections(false);
+    }
+  }, [fetchFeeCounterCorrections]);
 
   const updateLedgerQuery = useCallback(
     (patch: Record<string, string | number | boolean | null | undefined>) => {
@@ -1198,6 +1218,30 @@ export const ExamFeesView: React.FC<{ embedded?: boolean }> = () => {
             </span>
           )}
         </button>
+        <button
+          type="button"
+          role="tab"
+          aria-selected={activeSubTab === 'corrections'}
+          onClick={() => {
+            setActiveSubTab('corrections');
+            void loadCorrections();
+          }}
+          className={`inline-flex items-center gap-1.5 px-4 py-2 border-b-2 font-label text-label-md cursor-pointer transition-colors ${
+            activeSubTab === 'corrections'
+              ? 'border-light-primary text-light-primary bg-light-surface-container-lowest'
+              : 'border-transparent text-light-on-surface-variant hover:text-light-on-surface'
+          }`}
+        >
+          <span className="material-symbols-outlined text-[18px]" aria-hidden="true">
+            fact_check
+          </span>
+          <span>Fee Counter Corrections</span>
+          {correctionsList.length > 0 && (
+            <span className="inline-flex items-center px-1.5 py-0.5 rounded-xs bg-light-surface-container-low border border-light-outline-variant font-mono text-[11px] tabular-nums">
+              {correctionsList.length}
+            </span>
+          )}
+        </button>
       </div>
 
       {activeSubTab === 'reviews' ? (
@@ -1289,6 +1333,11 @@ export const ExamFeesView: React.FC<{ embedded?: boolean }> = () => {
                           <span className="px-2 py-0.5 rounded-xs bg-light-surface-container-low border border-light-outline-variant font-label text-[11px] text-light-on-surface">
                             {rev.enteredKind === 'aadhaar' ? 'Aadhaar' : rev.enteredKind === 'register_no' ? 'Register No' : 'Identifier'}
                           </span>
+                          {rev.entryKind === 'walkin' && (
+                            <span className="px-2 py-0.5 rounded-xs bg-light-tertiary-container/50 border border-light-tertiary/40 font-label text-[11px] text-light-primary">
+                              Walk-in
+                            </span>
+                          )}
                           {rev.enteredKind === 'aadhaar' && rev.verhoeffValid !== null && (
                             <span
                               className={`px-2 py-0.5 rounded-xs font-label text-[11px] ${
@@ -1417,12 +1466,18 @@ export const ExamFeesView: React.FC<{ embedded?: boolean }> = () => {
                                   </span>
                                   <span
                                     className={`px-1.5 py-0.5 rounded-xs font-label text-[11px] ${
-                                      cand.courseBatchMatch
+                                      cand.courseBatchMatch === true
                                         ? 'bg-success-container text-on-success-container'
-                                        : 'bg-warning-container text-on-warning-container'
+                                        : cand.courseBatchMatch === null
+                                          ? 'bg-slate-100 border border-slate-300 text-slate-700'
+                                          : 'bg-warning-container text-on-warning-container'
                                     }`}
                                   >
-                                    {cand.courseBatchMatch ? 'Course & Batch Match' : 'Course/Batch Differs'}
+                                    {cand.courseBatchMatch === true
+                                      ? 'Course & Batch Match'
+                                      : cand.courseBatchMatch === null
+                                        ? 'Cohort not provided'
+                                        : 'Course/Batch Differs'}
                                   </span>
                                 </div>
                                 <div className="font-body text-[11px] text-light-on-surface-variant">
@@ -1512,6 +1567,122 @@ export const ExamFeesView: React.FC<{ embedded?: boolean }> = () => {
                   </article>
                 );
               })}
+            </div>
+          )}
+        </section>
+      ) : activeSubTab === 'corrections' ? (
+        <section aria-label="Fee Counter Corrections Report" className="flex flex-col gap-gutter-md">
+          <div className="bg-light-surface-container-lowest border border-light-outline-variant rounded p-gutter-md flex flex-wrap items-center justify-between gap-3">
+            <div>
+              <h2 className="font-title text-title-md text-light-on-surface">
+                Fee Counter Aadhaar &amp; Name Corrections Report
+              </h2>
+              <p className="font-body text-body-sm text-light-on-surface-variant">
+                Receipts linked where the fee counter Aadhaar had a typo (digit distance &gt; 0) or the entered payer/student name differed from official college records. Send this list to the counter operator to fix master records.
+              </p>
+            </div>
+            <div className="flex items-center gap-2">
+              <button
+                type="button"
+                disabled={loadingCorrections}
+                onClick={() => void loadCorrections()}
+                className="inline-flex items-center gap-1 px-3 py-1.5 rounded-sm border border-light-outline-variant bg-white text-light-primary font-label text-label-sm cursor-pointer disabled:opacity-60"
+              >
+                <span className={`material-symbols-outlined text-[16px] ${loadingCorrections ? 'animate-spin' : ''}`}>
+                  refresh
+                </span>
+                <span>{loadingCorrections ? 'Loading...' : 'Refresh'}</span>
+              </button>
+              <button
+                type="button"
+                disabled={correctionsList.length === 0}
+                onClick={() => {
+                  exportFeeCounterCorrectionsExcel(correctionsList);
+                  showToast('Exported Fee Counter Corrections Excel report.');
+                }}
+                className="inline-flex items-center gap-1 px-3 py-1.5 rounded-sm bg-light-primary text-light-on-primary font-label text-label-sm cursor-pointer disabled:opacity-50"
+              >
+                <span className="material-symbols-outlined text-[16px]">download</span>
+                <span>Export Excel</span>
+              </button>
+            </div>
+          </div>
+
+          {loadingCorrections && correctionsList.length === 0 ? (
+            <div className="p-8 rounded-sm bg-light-surface-container-lowest border border-light-outline-variant text-center font-body text-body-md text-light-on-surface-variant">
+              Loading fee counter corrections report...
+            </div>
+          ) : correctionsList.length === 0 ? (
+            <div className="p-8 rounded-sm bg-light-surface-container-lowest border border-light-outline-variant text-center font-body text-body-md text-emerald-800">
+              No fee counter Aadhaar or name discrepancies detected on linked receipts.
+            </div>
+          ) : (
+            <div className="bg-light-surface-container-lowest border border-light-outline-variant rounded overflow-x-auto">
+              <table className="w-full border-collapse text-left">
+                <thead>
+                  <tr className="bg-light-surface-container-low border-b border-light-outline-variant">
+                    <th className="px-3 py-2 font-label text-label-sm uppercase text-light-on-surface-variant">Receipt</th>
+                    <th className="px-3 py-2 font-label text-label-sm uppercase text-light-on-surface-variant">Student (DB)</th>
+                    <th className="px-3 py-2 font-label text-label-sm uppercase text-light-on-surface-variant">Counter Entered Name</th>
+                    <th className="px-3 py-2 font-label text-label-sm uppercase text-light-on-surface-variant">Aadhaar Diff (Masked)</th>
+                    <th className="px-3 py-2 font-label text-label-sm uppercase text-light-on-surface-variant">Type &amp; Method</th>
+                    <th className="px-3 py-2 font-label text-label-sm uppercase text-light-on-surface-variant text-right">Amount</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-light-outline-variant font-body text-body-sm">
+                  {correctionsList.map((c) => (
+                    <tr key={c.reviewId}>
+                      <td className="px-3 py-2 font-mono text-mono-sm whitespace-nowrap">
+                        <div className="font-semibold">{c.receiptNo}</div>
+                        <div className="text-[11px] text-light-on-surface-variant">
+                          {c.receiptDate} · {c.counter || 'Counter'}
+                        </div>
+                      </td>
+                      <td className="px-3 py-2">
+                        <div className="font-semibold">{c.recordName || '—'}</div>
+                        <div className="font-mono text-[11px] text-light-primary">
+                          {c.studentRegNo || c.studentAdmissionNo || 'Pending RegNo'}
+                        </div>
+                      </td>
+                      <td className="px-3 py-2">
+                        <div>{c.enteredName || '—'}</div>
+                        {c.nameScore !== null && (
+                          <div className="font-mono text-[11px] text-light-on-surface-variant">
+                            Name match: {Math.round(c.nameScore * 100)}%
+                          </div>
+                        )}
+                      </td>
+                      <td className="px-3 py-2 font-mono text-[11px] whitespace-nowrap">
+                        <div>Counter: {c.enteredAadhaarMasked || '—'}</div>
+                        <div>Record: {c.recordAadhaarMasked || '—'}</div>
+                        {c.aadhaarDistance !== null && c.aadhaarDistance > 0 && (
+                          <span className="inline-block mt-0.5 px-1.5 py-0.5 rounded-xs bg-warning-container text-on-warning-container font-label">
+                            {c.aadhaarDistance} digit typo
+                          </span>
+                        )}
+                      </td>
+                      <td className="px-3 py-2 whitespace-nowrap">
+                        <div className="flex flex-wrap items-center gap-1">
+                          <span className="px-1.5 py-0.5 rounded-xs bg-warning-container text-on-warning-container font-label text-[11px]">
+                            {c.correctionType.replace(/_/g, ' ')}
+                          </span>
+                          {c.entryKind === 'walkin' && (
+                            <span className="px-1.5 py-0.5 rounded-xs bg-slate-100 border border-slate-300 font-label text-[11px]">
+                              Walk-in
+                            </span>
+                          )}
+                        </div>
+                        <div className="font-mono text-[11px] text-light-on-surface-variant mt-0.5">
+                          {c.matchMethod}
+                        </div>
+                      </td>
+                      <td className="px-3 py-2 font-mono text-right tabular-nums whitespace-nowrap">
+                        {formatInr(c.amount)}
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
             </div>
           )}
         </section>
@@ -2115,6 +2286,11 @@ export const ExamFeesView: React.FC<{ embedded?: boolean }> = () => {
                           {item.enteredIdentifierKind === 'aadhaar' && (
                             <span className="inline-flex items-center px-1.5 py-0.5 rounded-xs bg-light-surface-container-low border border-light-outline-variant text-light-primary font-label text-[11px]">
                               Aadhaar
+                            </span>
+                          )}
+                          {item.entryKind === 'walkin' && (
+                            <span className="inline-flex items-center px-1.5 py-0.5 rounded-xs bg-light-tertiary-container/50 border border-light-tertiary/40 text-light-primary font-label text-[11px]">
+                              Walk-in
                             </span>
                           )}
                           {!isDeleted && item.matchStatus === 'conflict' && (

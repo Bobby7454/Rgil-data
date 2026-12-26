@@ -15,6 +15,7 @@ import type {
   AutomationPrefsConfig,
   AutomationRunRecord,
   DailySummaryReport,
+  NeedsAttentionFeedPayload,
 } from '../types/academic';
 
 function formatInr(amount: number): string {
@@ -58,18 +59,33 @@ export const AutomationBriefingPanel: React.FC = () => {
     undoAutomationRun,
     fetchAutomationSettings,
     saveAutomationSettings,
+    fetchNeedsAttentionFeed,
     showToast,
   } = useRecords();
 
   const canEdit = hasPermission('canEdit');
 
   const [summary, setSummary] = useState<DailySummaryReport | null>(null);
+  const [needsAttention, setNeedsAttention] = useState<NeedsAttentionFeedPayload | null>(null);
   const [runs, setRuns] = useState<AutomationRunRecord[]>([]);
   const [prefs, setPrefs] = useState<AutomationPrefsConfig>({
     autoLinkFeesOnStudentSave: true,
     autoSyncStaleClassifications: true,
     dailySummaryEnabled: true,
+    walkinExactNameThreshold: 0.7,
+    walkinConflictNameThreshold: 0.5,
+    walkinTypoNameThreshold: 0.9,
+    pendingRegNoMaxDays: 30,
+    unmatchedWalkinMaxDays: 3,
   });
+  const [thresholdDraft, setThresholdDraft] = useState({
+    walkinExactNameThreshold: 0.7,
+    walkinConflictNameThreshold: 0.5,
+    walkinTypoNameThreshold: 0.9,
+    pendingRegNoMaxDays: 30,
+    unmatchedWalkinMaxDays: 3,
+  });
+  const [savingThresholds, setSavingThresholds] = useState(false);
   const [loading, setLoading] = useState(true);
   const [busyCheck, setBusyCheck] = useState(false);
   const [undoingId, setUndoingId] = useState<string | null>(null);
@@ -80,21 +96,36 @@ export const AutomationBriefingPanel: React.FC = () => {
     async (forceRefreshSummary = false) => {
       setLoading(true);
       try {
-        const [sum, runList, settings] = await Promise.all([
+        const [sum, runList, settings, feed] = await Promise.all([
           fetchDailySummary(forceRefreshSummary),
           fetchAutomationRuns(30),
           fetchAutomationSettings(),
+          fetchNeedsAttentionFeed().catch(() => null),
         ]);
         setSummary(sum);
         setRuns(runList);
         setPrefs(settings.prefs);
+        setThresholdDraft({
+          walkinExactNameThreshold: settings.prefs.walkinExactNameThreshold ?? 0.7,
+          walkinConflictNameThreshold: settings.prefs.walkinConflictNameThreshold ?? 0.5,
+          walkinTypoNameThreshold: settings.prefs.walkinTypoNameThreshold ?? 0.9,
+          pendingRegNoMaxDays: settings.prefs.pendingRegNoMaxDays ?? 30,
+          unmatchedWalkinMaxDays: settings.prefs.unmatchedWalkinMaxDays ?? 3,
+        });
+        if (feed) setNeedsAttention(feed);
       } catch (err) {
         showToast(err instanceof Error ? err.message : 'Unable to load daily automation summary.');
       } finally {
         setLoading(false);
       }
     },
-    [fetchAutomationRuns, fetchAutomationSettings, fetchDailySummary, showToast],
+    [
+      fetchAutomationRuns,
+      fetchAutomationSettings,
+      fetchDailySummary,
+      fetchNeedsAttentionFeed,
+      showToast,
+    ],
   );
 
   useEffect(() => {
@@ -116,7 +147,9 @@ export const AutomationBriefingPanel: React.FC = () => {
     }
   };
 
-  const handleTogglePref = async (key: keyof AutomationPrefsConfig) => {
+  const handleTogglePref = async (
+    key: 'autoLinkFeesOnStudentSave' | 'autoSyncStaleClassifications' | 'dailySummaryEnabled',
+  ) => {
     if (!canEdit) return;
     const next = { ...prefs, [key]: !prefs[key] };
     setPrefs(next);
@@ -126,6 +159,37 @@ export const AutomationBriefingPanel: React.FC = () => {
     } catch (err) {
       setPrefs(prefs);
       showToast(err instanceof Error ? err.message : 'Could not update setting.');
+    }
+  };
+
+  const handleSaveThresholds = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!canEdit || savingThresholds) return;
+    setSavingThresholds(true);
+    try {
+      const next: AutomationPrefsConfig = {
+        ...prefs,
+        walkinExactNameThreshold: Number(thresholdDraft.walkinExactNameThreshold),
+        walkinConflictNameThreshold: Number(thresholdDraft.walkinConflictNameThreshold),
+        walkinTypoNameThreshold: Number(thresholdDraft.walkinTypoNameThreshold),
+        pendingRegNoMaxDays: Math.round(Number(thresholdDraft.pendingRegNoMaxDays)),
+        unmatchedWalkinMaxDays: Math.round(Number(thresholdDraft.unmatchedWalkinMaxDays)),
+      };
+      const saved = await saveAutomationSettings({ prefs: next });
+      setPrefs(saved.prefs);
+      setThresholdDraft({
+        walkinExactNameThreshold: saved.prefs.walkinExactNameThreshold ?? 0.7,
+        walkinConflictNameThreshold: saved.prefs.walkinConflictNameThreshold ?? 0.5,
+        walkinTypoNameThreshold: saved.prefs.walkinTypoNameThreshold ?? 0.9,
+        pendingRegNoMaxDays: saved.prefs.pendingRegNoMaxDays ?? 30,
+        unmatchedWalkinMaxDays: saved.prefs.unmatchedWalkinMaxDays ?? 3,
+      });
+      const refreshedFeed = await fetchNeedsAttentionFeed().catch(() => null);
+      if (refreshedFeed) setNeedsAttention(refreshedFeed);
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : 'Could not update automation thresholds.');
+    } finally {
+      setSavingThresholds(false);
     }
   };
 
@@ -509,8 +573,292 @@ export const AutomationBriefingPanel: React.FC = () => {
         </>
       )}
 
-      {/* Shared Automation Switches */}
-      <section className="bg-light-surface-container-lowest border border-light-outline-variant rounded p-4">
+      {/* Needs Attention Feed (6 Identity & Fee Counter Categories) */}
+      {needsAttention && (
+        <section className="bg-light-surface-container-lowest border border-light-outline-variant rounded overflow-hidden">
+          <div className="px-4 py-3 border-b border-light-outline-variant flex flex-wrap items-center justify-between gap-2">
+            <div>
+              <h3 className="font-title text-title-sm text-light-on-surface">
+                Identity &amp; Fee Counter Needs Attention ({needsAttention.counts.total})
+              </h3>
+              <p className="font-body text-body-sm text-light-on-surface-variant">
+                Pending Register Numbers (&gt;{needsAttention.thresholds.pendingRegNoMaxDays}d), duplicates, mapping conflicts, Aadhaar mismatches, and overdue walk-in receipts (&gt;{needsAttention.thresholds.unmatchedWalkinMaxDays}d).
+              </p>
+            </div>
+            <div className="flex flex-wrap items-center gap-1.5 text-[11px] font-label">
+              <span
+                className={`px-2 py-0.5 rounded-xs border ${
+                  needsAttention.counts.pendingRegNoOverdue > 0
+                    ? 'bg-amber-50 text-amber-900 border-amber-300'
+                    : 'bg-light-surface-container-low text-light-on-surface-variant border-light-outline-variant'
+                }`}
+              >
+                Pending Reg No: {needsAttention.counts.pendingRegNoOverdue}
+              </span>
+              <span
+                className={`px-2 py-0.5 rounded-xs border ${
+                  needsAttention.counts.duplicateRegNos > 0
+                    ? 'bg-red-50 text-red-900 border-red-300'
+                    : 'bg-light-surface-container-low text-light-on-surface-variant border-light-outline-variant'
+                }`}
+              >
+                Duplicate Reg No: {needsAttention.counts.duplicateRegNos}
+              </span>
+              <span
+                className={`px-2 py-0.5 rounded-xs border ${
+                  needsAttention.counts.mappingConflicts > 0
+                    ? 'bg-amber-50 text-amber-900 border-amber-300'
+                    : 'bg-light-surface-container-low text-light-on-surface-variant border-light-outline-variant'
+                }`}
+              >
+                Mapping Conflicts: {needsAttention.counts.mappingConflicts}
+              </span>
+              <span
+                className={`px-2 py-0.5 rounded-xs border ${
+                  needsAttention.counts.aadhaarConflicts > 0
+                    ? 'bg-red-50 text-red-900 border-red-300'
+                    : 'bg-light-surface-container-low text-light-on-surface-variant border-light-outline-variant'
+                }`}
+              >
+                Aadhaar Conflicts: {needsAttention.counts.aadhaarConflicts}
+              </span>
+              <span
+                className={`px-2 py-0.5 rounded-xs border ${
+                  needsAttention.counts.invalidChecksumNoCandidate > 0
+                    ? 'bg-amber-50 text-amber-900 border-amber-300'
+                    : 'bg-light-surface-container-low text-light-on-surface-variant border-light-outline-variant'
+                }`}
+              >
+                Invalid Checksum: {needsAttention.counts.invalidChecksumNoCandidate}
+              </span>
+              <span
+                className={`px-2 py-0.5 rounded-xs border ${
+                  needsAttention.counts.unmatchedWalkinOverdue > 0
+                    ? 'bg-amber-50 text-amber-900 border-amber-300'
+                    : 'bg-light-surface-container-low text-light-on-surface-variant border-light-outline-variant'
+                }`}
+              >
+                Overdue Walk-ins: {needsAttention.counts.unmatchedWalkinOverdue}
+              </span>
+            </div>
+          </div>
+
+          {needsAttention.counts.total === 0 ? (
+            <div className="p-6 text-center text-xs text-emerald-800">
+              All 6 identity and fee-counter checks are clear.
+            </div>
+          ) : (
+            <div className="grid grid-cols-1 lg:grid-cols-2 divide-y lg:divide-y-0 lg:divide-x divide-light-outline-variant">
+              <div className="p-3.5 space-y-3 text-xs">
+                {needsAttention.aadhaarConflicts.length > 0 && (
+                  <div className="space-y-1">
+                    <div className="flex items-center justify-between">
+                      <span className="font-semibold text-red-900">
+                        Aadhaar / Name Conflicts ({needsAttention.counts.aadhaarConflicts})
+                      </span>
+                      <button
+                        type="button"
+                        onClick={() => navigate('exam-fees')}
+                        className="text-light-primary hover:underline font-label cursor-pointer"
+                      >
+                        Review in Exam Fees →
+                      </button>
+                    </div>
+                    <div className="space-y-1 max-h-36 overflow-y-auto">
+                      {needsAttention.aadhaarConflicts.slice(0, 8).map((c) => (
+                        <div
+                          key={c.reviewId}
+                          className="p-2 rounded-xs bg-red-50/60 border border-red-200 flex items-center justify-between gap-2"
+                        >
+                          <div className="min-w-0">
+                            <div className="font-mono font-semibold truncate">
+                              {c.receiptNo} · {c.enteredMasked || '—'}
+                            </div>
+                            <div className="text-[11px] text-light-on-surface-variant truncate">
+                              {c.enteredName || '—'} · {c.conflictReason}
+                            </div>
+                          </div>
+                          <span className="font-mono shrink-0">{formatInr(c.amount)}</span>
+                        </div>
+                      ))}
+                    </div>
+                  </div>
+                )}
+
+                {needsAttention.unmatchedWalkinOverdue.length > 0 && (
+                  <div className="space-y-1">
+                    <div className="flex items-center justify-between">
+                      <span className="font-semibold text-amber-900">
+                        Unmatched Walk-in Receipts (&gt;{needsAttention.thresholds.unmatchedWalkinMaxDays}d)
+                      </span>
+                      <button
+                        type="button"
+                        onClick={() => navigate('exam-fees')}
+                        className="text-light-primary hover:underline font-label cursor-pointer"
+                      >
+                        Resolve →
+                      </button>
+                    </div>
+                    <div className="space-y-1 max-h-36 overflow-y-auto">
+                      {needsAttention.unmatchedWalkinOverdue.slice(0, 8).map((w) => (
+                        <div
+                          key={w.examFeeId}
+                          className="p-2 rounded-xs bg-amber-50/60 border border-amber-200 flex items-center justify-between gap-2"
+                        >
+                          <div className="min-w-0">
+                            <div className="font-mono font-semibold truncate">
+                              {w.receiptNo} · {w.enteredMasked || '—'}
+                            </div>
+                            <div className="text-[11px] text-light-on-surface-variant truncate">
+                              {w.enteredName || '—'} · {w.daysOld}d waiting
+                            </div>
+                          </div>
+                          <span className="font-mono shrink-0">{formatInr(w.amount)}</span>
+                        </div>
+                      ))}
+                    </div>
+                  </div>
+                )}
+
+                {needsAttention.invalidChecksumNoCandidate.length > 0 && (
+                  <div className="space-y-1">
+                    <div className="flex items-center justify-between">
+                      <span className="font-semibold text-amber-900">
+                        Invalid Aadhaar Checksum &amp; No Match (
+                        {needsAttention.counts.invalidChecksumNoCandidate})
+                      </span>
+                      <button
+                        type="button"
+                        onClick={() => navigate('exam-fees')}
+                        className="text-light-primary hover:underline font-label cursor-pointer"
+                      >
+                        Check Queue →
+                      </button>
+                    </div>
+                    <div className="space-y-1 max-h-36 overflow-y-auto">
+                      {needsAttention.invalidChecksumNoCandidate.slice(0, 8).map((item) => (
+                        <div
+                          key={item.examFeeId}
+                          className="p-2 rounded-xs bg-light-surface-container-low border border-light-outline-variant flex items-center justify-between gap-2"
+                        >
+                          <div className="min-w-0">
+                            <div className="font-mono font-semibold truncate">
+                              {item.receiptNo} · {item.enteredMasked || '—'}
+                            </div>
+                            <div className="text-[11px] text-light-on-surface-variant truncate">
+                              {item.enteredName || '—'} · {formatIsoDate(item.receiptDate)}
+                            </div>
+                          </div>
+                          <span className="font-mono shrink-0">{formatInr(item.amount)}</span>
+                        </div>
+                      ))}
+                    </div>
+                  </div>
+                )}
+              </div>
+
+              <div className="p-3.5 space-y-3 text-xs">
+                {needsAttention.pendingRegNoOverdue.length > 0 && (
+                  <div className="space-y-1">
+                    <div className="flex items-center justify-between">
+                      <span className="font-semibold text-amber-900">
+                        Pending Register No (&gt;{needsAttention.thresholds.pendingRegNoMaxDays}d):{' '}
+                        {needsAttention.counts.pendingRegNoOverdue}
+                      </span>
+                      <button
+                        type="button"
+                        onClick={() => navigate('upload', { query: { tab: 'reg-no-mapping' } })}
+                        className="text-light-primary hover:underline font-label cursor-pointer"
+                      >
+                        Map Register Nos →
+                      </button>
+                    </div>
+                    <div className="space-y-1 max-h-36 overflow-y-auto">
+                      {needsAttention.pendingRegNoOverdue.slice(0, 8).map((st) => (
+                        <button
+                          key={st.studentId}
+                          type="button"
+                          onClick={() =>
+                            navigate('student-details', { studentId: st.studentId })
+                          }
+                          className="w-full text-left p-2 rounded-xs bg-amber-50/50 border border-amber-200 hover:border-light-primary flex items-center justify-between gap-2 cursor-pointer"
+                        >
+                          <div className="min-w-0">
+                            <div className="font-semibold truncate">{st.fullName}</div>
+                            <div className="text-[11px] text-light-on-surface-variant truncate">
+                              {st.admissionNo || 'No Adm No'} · {st.course} ({st.batch})
+                            </div>
+                          </div>
+                          <span className="font-mono text-amber-900 shrink-0">
+                            {st.daysPending}d
+                          </span>
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+                )}
+
+                {needsAttention.duplicateRegNos.length > 0 && (
+                  <div className="space-y-1">
+                    <span className="font-semibold text-red-900 block">
+                      Duplicate Register Numbers ({needsAttention.counts.duplicateRegNos})
+                    </span>
+                    <div className="space-y-1 max-h-36 overflow-y-auto">
+                      {needsAttention.duplicateRegNos.slice(0, 6).map((dup) => (
+                        <div
+                          key={dup.regNo}
+                          className="p-2 rounded-xs bg-red-50/60 border border-red-200"
+                        >
+                          <div className="font-mono font-semibold text-red-900">
+                            Reg No: {dup.regNo} ({dup.students.length} records)
+                          </div>
+                          <div className="text-[11px] text-light-on-surface-variant">
+                            {dup.students.map((s) => `${s.fullName} (${s.batch})`).join(' · ')}
+                          </div>
+                        </div>
+                      ))}
+                    </div>
+                  </div>
+                )}
+
+                {needsAttention.mappingConflicts.length > 0 && (
+                  <div className="space-y-1">
+                    <div className="flex items-center justify-between">
+                      <span className="font-semibold text-amber-900">
+                        Register Mapping Batches With Unresolved Rows (
+                        {needsAttention.counts.mappingConflicts})
+                      </span>
+                      <button
+                        type="button"
+                        onClick={() => navigate('upload', { query: { tab: 'reg-no-mapping' } })}
+                        className="text-light-primary hover:underline font-label cursor-pointer"
+                      >
+                        Open Mapping →
+                      </button>
+                    </div>
+                    <div className="space-y-1 max-h-36 overflow-y-auto">
+                      {needsAttention.mappingConflicts.slice(0, 6).map((mc) => (
+                        <div
+                          key={mc.batchId}
+                          className="p-2 rounded-xs bg-light-surface-container-low border border-light-outline-variant flex items-center justify-between gap-2"
+                        >
+                          <span className="truncate font-medium">{mc.fileName}</span>
+                          <span className="font-mono shrink-0 text-amber-900">
+                            {mc.unresolvedCount} unresolved
+                          </span>
+                        </div>
+                      ))}
+                    </div>
+                  </div>
+                )}
+              </div>
+            </div>
+          )}
+        </section>
+      )}
+
+      {/* Shared Automation Switches & Configurable Walk-In Thresholds */}
+      <section className="bg-light-surface-container-lowest border border-light-outline-variant rounded p-4 space-y-4">
         <div className="flex flex-wrap items-center justify-between gap-4">
           <div>
             <h3 className="font-title text-title-sm text-light-on-surface">
@@ -550,6 +898,121 @@ export const AutomationBriefingPanel: React.FC = () => {
             </label>
           </div>
         </div>
+
+        <form
+          onSubmit={(e) => void handleSaveThresholds(e)}
+          className="pt-3 border-t border-light-outline-variant/60 grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-6 gap-3 items-end text-xs"
+        >
+          <label className="flex flex-col gap-1">
+            <span className="font-label text-label-sm text-light-on-surface-variant">
+              Walk-in Exact Name Min
+            </span>
+            <input
+              type="number"
+              min={0.3}
+              max={0.99}
+              step={0.05}
+              disabled={!canEdit}
+              value={thresholdDraft.walkinExactNameThreshold}
+              onChange={(e) =>
+                setThresholdDraft((prev) => ({
+                  ...prev,
+                  walkinExactNameThreshold: Number(e.target.value),
+                }))
+              }
+              className="px-2.5 py-1.5 rounded-sm border border-light-outline-variant bg-white font-mono tabular-nums"
+            />
+          </label>
+          <label className="flex flex-col gap-1">
+            <span className="font-label text-label-sm text-light-on-surface-variant">
+              Walk-in Review Min (below = Conflict)
+            </span>
+            <input
+              type="number"
+              min={0.2}
+              max={0.95}
+              step={0.05}
+              disabled={!canEdit}
+              value={thresholdDraft.walkinConflictNameThreshold}
+              onChange={(e) =>
+                setThresholdDraft((prev) => ({
+                  ...prev,
+                  walkinConflictNameThreshold: Number(e.target.value),
+                }))
+              }
+              className="px-2.5 py-1.5 rounded-sm border border-light-outline-variant bg-white font-mono tabular-nums"
+            />
+          </label>
+          <label className="flex flex-col gap-1">
+            <span className="font-label text-label-sm text-light-on-surface-variant">
+              Walk-in 1-Digit Typo Name Min
+            </span>
+            <input
+              type="number"
+              min={0.5}
+              max={0.99}
+              step={0.05}
+              disabled={!canEdit}
+              value={thresholdDraft.walkinTypoNameThreshold}
+              onChange={(e) =>
+                setThresholdDraft((prev) => ({
+                  ...prev,
+                  walkinTypoNameThreshold: Number(e.target.value),
+                }))
+              }
+              className="px-2.5 py-1.5 rounded-sm border border-light-outline-variant bg-white font-mono tabular-nums"
+            />
+          </label>
+          <label className="flex flex-col gap-1">
+            <span className="font-label text-label-sm text-light-on-surface-variant">
+              Pending Reg No Alert (days)
+            </span>
+            <input
+              type="number"
+              min={1}
+              max={365}
+              step={1}
+              disabled={!canEdit}
+              value={thresholdDraft.pendingRegNoMaxDays}
+              onChange={(e) =>
+                setThresholdDraft((prev) => ({
+                  ...prev,
+                  pendingRegNoMaxDays: Number(e.target.value),
+                }))
+              }
+              className="px-2.5 py-1.5 rounded-sm border border-light-outline-variant bg-white font-mono tabular-nums"
+            />
+          </label>
+          <label className="flex flex-col gap-1">
+            <span className="font-label text-label-sm text-light-on-surface-variant">
+              Unmatched Walk-in Alert (days)
+            </span>
+            <input
+              type="number"
+              min={1}
+              max={90}
+              step={1}
+              disabled={!canEdit}
+              value={thresholdDraft.unmatchedWalkinMaxDays}
+              onChange={(e) =>
+                setThresholdDraft((prev) => ({
+                  ...prev,
+                  unmatchedWalkinMaxDays: Number(e.target.value),
+                }))
+              }
+              className="px-2.5 py-1.5 rounded-sm border border-light-outline-variant bg-white font-mono tabular-nums"
+            />
+          </label>
+          {canEdit && (
+            <button
+              type="submit"
+              disabled={savingThresholds}
+              className="px-3 py-1.5 rounded-sm bg-light-primary text-light-on-primary hover:bg-light-primary-container font-label text-label-md cursor-pointer disabled:opacity-50"
+            >
+              {savingThresholds ? 'Saving…' : 'Save Thresholds'}
+            </button>
+          )}
+        </form>
       </section>
 
       {/* Action & Undo Journal */}

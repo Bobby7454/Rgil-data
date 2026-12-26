@@ -502,6 +502,7 @@ export interface ExamFeeRecord {
   matchConflictReason?: string;
   matchReviewId?: string;
   matchMethod?: string;
+  entryKind?: 'regular' | 'walkin';
   syncedAt: string;
   createdAt: string;
   updatedAt: string;
@@ -968,6 +969,8 @@ export interface ExamCandidatePaperItem {
 export interface ExamCandidateItem {
   studentId: string;
   regNo: string;
+  admissionNo?: string;
+  regNoPending?: boolean;
   fullName: string;
   fatherName: string;
   course: string;
@@ -1116,11 +1119,15 @@ export interface ExamAcknowledgementRecord {
   hideReason?: string;
   replacesAckId?: string;
   replacesAckNo?: string;
+  needsRegNoReissue?: boolean;
+  currentStudentRegNo?: string;
 }
 
 export interface CombinedExamCandidate {
   studentId: string;
   regNo: string;
+  admissionNo?: string;
+  regNoPending?: boolean;
   fullName: string;
   fatherName: string;
   course: string;
@@ -1655,6 +1662,11 @@ export interface AutomationPrefsConfig {
   autoSyncStaleClassifications: boolean;
   dailySummaryEnabled: boolean;
   autoLinkNameThreshold?: number;
+  walkinExactNameThreshold?: number;
+  walkinConflictNameThreshold?: number;
+  walkinTypoNameThreshold?: number;
+  pendingRegNoMaxDays?: number;
+  unmatchedWalkinMaxDays?: number;
 }
 
 export interface SharedScholarshipRulesConfig {
@@ -1800,7 +1812,7 @@ export interface FeeMatchCandidateSuggestion {
   aadhaarDistance: number | null;
   nameScore: number;
   fatherScore: number;
-  courseBatchMatch: boolean;
+  courseBatchMatch: boolean | null;
   reason: string;
 }
 
@@ -1813,6 +1825,7 @@ export interface FeeMatchReviewRecord {
   feeHead: string;
   feeType: string;
   amount: number;
+  entryKind?: 'regular' | 'walkin';
   enteredKind: 'register_no' | 'aadhaar' | 'unknown';
   enteredMasked: string;
   verhoeffValid: boolean | null;
@@ -1884,3 +1897,212 @@ export interface FirstYearUploadBatchRecord {
   undoneBy: string;
   undoReason: string;
 }
+
+export type ExamFeePushStatus =
+  | 'linked'
+  | 'auto_linked_corrected'
+  | 'review'
+  | 'conflict'
+  | 'unmatched'
+  | 'duplicate_ignored'
+  | 'invalid';
+
+export interface ExamFeePushItemResult {
+  receipt_no: string;
+  fee_head: string;
+  status: ExamFeePushStatus;
+  reason: string;
+}
+
+export type RegNoMappingStatus =
+  | 'matched'
+  | 'already_has_reg_no'
+  | 'ambiguous'
+  | 'not_found'
+  | 'duplicate_reg_no'
+  | 'invalid_format';
+
+export interface RegNoMappingPreviewRow {
+  rowNumber: number;
+  status: RegNoMappingStatus;
+  reason: string;
+  admissionNo: string;
+  aadhaarMasked: string;
+  fullName: string;
+  fatherName: string;
+  dob: string;
+  registerNo: string;
+  matchedStudentId: string;
+  matchedStudentName: string;
+  existingRegNo: string;
+  course: string;
+  batch: string;
+  candidateCount: number;
+}
+
+export interface RegNoMappingPreviewResult {
+  totalRows: number;
+  matchedCount: number;
+  alreadyHasRegNoCount: number;
+  ambiguousCount: number;
+  notFoundCount: number;
+  duplicateRegNoCount: number;
+  invalidFormatCount: number;
+  rows: RegNoMappingPreviewRow[];
+}
+
+export interface RegNoMappingBatchRecord {
+  id: string;
+  fileName: string;
+  matchedCount: number;
+  createdBy: string;
+  createdAt: string;
+  undoneAt: string | null;
+  undoneBy: string;
+  undoReason: string;
+}
+
+export interface FeeCounterCorrectionItem {
+  examFeeId: string;
+  reviewId: string;
+  receiptNo: string;
+  receiptDate: string;
+  counter: string;
+  feeHead: string;
+  feeType: string;
+  amount: number;
+  entryKind: 'regular' | 'walkin';
+  studentId: string;
+  studentRegNo: string;
+  studentAdmissionNo: string;
+  recordName: string;
+  enteredName: string;
+  nameScore: number | null;
+  recordAadhaarMasked: string;
+  enteredAadhaarMasked: string;
+  aadhaarDistance: number | null;
+  matchMethod: string;
+  correctionType: 'aadhaar_differs' | 'name_differs' | 'both_differ';
+  resolvedBy: string;
+  resolvedAt: string;
+}
+
+export interface NeedsAttentionFeedPayload {
+  thresholds: {
+    pendingRegNoMaxDays: number;
+    unmatchedWalkinMaxDays: number;
+  };
+  counts: {
+    pendingRegNoOverdue: number;
+    duplicateRegNos: number;
+    mappingConflicts: number;
+    aadhaarConflicts: number;
+    invalidChecksumNoCandidate: number;
+    unmatchedWalkinOverdue: number;
+    total: number;
+  };
+  pendingRegNoOverdue: Array<{
+    studentId: string;
+    admissionNo: string;
+    fullName: string;
+    course: string;
+    batch: string;
+    createdAt: string;
+    daysPending: number;
+  }>;
+  duplicateRegNos: Array<{
+    regNo: string;
+    students: Array<{
+      studentId: string;
+      admissionNo: string;
+      fullName: string;
+      course: string;
+      batch: string;
+    }>;
+  }>;
+  mappingConflicts: Array<{
+    batchId: string;
+    fileName: string;
+    createdAt: string;
+    unresolvedCount: number;
+  }>;
+  aadhaarConflicts: Array<{
+    reviewId: string;
+    examFeeId: string;
+    receiptNo: string;
+    receiptDate: string;
+    amount: number;
+    enteredMasked: string;
+    enteredName: string;
+    conflictReason: string;
+  }>;
+  invalidChecksumNoCandidate: Array<{
+    reviewId: string;
+    examFeeId: string;
+    receiptNo: string;
+    receiptDate: string;
+    amount: number;
+    enteredMasked: string;
+    enteredName: string;
+  }>;
+  unmatchedWalkinOverdue: Array<{
+    examFeeId: string;
+    reviewId: string;
+    receiptNo: string;
+    receiptDate: string;
+    amount: number;
+    enteredMasked: string;
+    enteredName: string;
+    daysOld: number;
+  }>;
+}
+
+export interface NotificationDdReport {
+  notification: {
+    id: string;
+    title: string;
+    reference: string;
+    sessionLabel: string;
+    status: ExamNotificationStatus;
+    examStartDate: string;
+  };
+  summary: {
+    totalCandidates: number;
+    paidOrAckCandidates: number;
+    missingRegNoCandidates: number;
+    regularCandidateCount: number;
+    regularExpectedTotal: number;
+    regularPaidTotal: number;
+    supplementaryCandidateCount: number;
+    supplementaryExpectedTotal: number;
+    supplementaryPaidTotal: number;
+    grandExpectedTotal: number;
+    grandPaidTotal: number;
+  };
+  breakdownByProgrammeBatch: Array<{
+    programme: string;
+    batch: string;
+    kind: 'Regular' | 'Supplementary';
+    semesterLabel: string;
+    candidateCount: number;
+    paidCount: number;
+    missingRegNoCount: number;
+    expectedTotal: number;
+    paidTotal: number;
+  }>;
+  missingRegNoStudents: Array<{
+    studentId: string;
+    admissionNo: string;
+    fullName: string;
+    fatherName: string;
+    course: string;
+    batch: string;
+    aadhaarMasked: string;
+    kindSummary: string;
+    feeDue: number;
+    feePaid: number;
+    overallStatus: 'Paid' | 'Not Paid' | 'Acknowledged';
+    acknowledgementNo: string;
+  }>;
+}
+

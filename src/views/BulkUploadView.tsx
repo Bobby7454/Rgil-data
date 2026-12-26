@@ -1,21 +1,31 @@
 import React, { useCallback, useEffect, useMemo, useState } from 'react';
-import { FileCheck2, Images, Lock, Table, UserPlus } from 'lucide-react';
+import { FileCheck2, Hash, Images, Lock, Table, UserPlus } from 'lucide-react';
 import { BulkPhotoUploadPanel } from '../components/BulkPhotoUploadPanel';
 import { ReadmissionOrderPanel } from '../components/ReadmissionOrderPanel';
 import { useRecords } from '../context/RecordsContext';
 import type {
   FirstYearUploadBatchRecord,
   FirstYearUploadPreviewResult,
+  RegNoMappingBatchRecord,
+  RegNoMappingPreviewResult,
 } from '../types/academic';
 import { parseEnumParam } from '../utils/navigationState';
 import {
   downloadFirstYearTemplate,
+  downloadRegNoMappingTemplate,
   downloadResultsTemplate,
   downloadStudentsTemplate,
+  exportRegNoMappingFailuresExcel,
   parseSpreadsheetFile,
 } from '../utils/spreadsheet';
 
-const VALID_UPLOAD_TABS = ['spreadsheets', 'first-year', 'photos', 'readmission'] as const;
+const VALID_UPLOAD_TABS = [
+  'spreadsheets',
+  'first-year',
+  'reg-no-mapping',
+  'photos',
+  'readmission',
+] as const;
 type UploadTab = (typeof VALID_UPLOAD_TABS)[number];
 
 export const BulkUploadView: React.FC = () => {
@@ -27,6 +37,10 @@ export const BulkUploadView: React.FC = () => {
     importFirstYearStudents,
     fetchFirstYearBatches,
     undoFirstYearBatch,
+    previewRegNoMapping,
+    applyRegNoMapping,
+    fetchRegNoMappingBatches,
+    undoRegNoMappingBatch,
     showToast,
     hasPermission,
     currentRoute,
@@ -180,6 +194,103 @@ export const BulkUploadView: React.FC = () => {
     }
   };
 
+  // Register Number Mapping state
+  const [mapFile, setMapFile] = useState<File | null>(null);
+  const [mapRawRows, setMapRawRows] = useState<Record<string, unknown>[]>([]);
+  const [mapPreview, setMapPreview] = useState<RegNoMappingPreviewResult | null>(null);
+  const [mapPreviewing, setMapPreviewing] = useState(false);
+  const [mapApplying, setMapApplying] = useState(false);
+  const [mapSummary, setMapSummary] = useState<string | null>(null);
+  const [mapBatches, setMapBatches] = useState<RegNoMappingBatchRecord[]>([]);
+  const [mapBatchesLoading, setMapBatchesLoading] = useState(false);
+  const [undoingMapBatchId, setUndoingMapBatchId] = useState<string | null>(null);
+  const [undoConfirmMapBatch, setUndoConfirmMapBatch] = useState<RegNoMappingBatchRecord | null>(null);
+  const [undoMapReason, setUndoMapReason] = useState('');
+
+  const loadMapMeta = useCallback(async () => {
+    setMapBatchesLoading(true);
+    try {
+      const batches = await fetchRegNoMappingBatches().catch(() => [] as RegNoMappingBatchRecord[]);
+      setMapBatches(batches);
+    } finally {
+      setMapBatchesLoading(false);
+    }
+  }, [fetchRegNoMappingBatches]);
+
+  useEffect(() => {
+    if (activeTab === 'reg-no-mapping' && canBulkUpload) {
+      void loadMapMeta();
+    }
+  }, [activeTab, canBulkUpload, loadMapMeta]);
+
+  const handleMapFilePicked = async (file: File | null) => {
+    setMapFile(file);
+    setMapPreview(null);
+    setMapSummary(null);
+    if (!file) {
+      setMapRawRows([]);
+      return;
+    }
+    setMapPreviewing(true);
+    try {
+      const rows = await parseSpreadsheetFile(file);
+      setMapRawRows(rows);
+      if (rows.length === 0) {
+        showToast('The selected spreadsheet contains no data rows.');
+        return;
+      }
+      const preview = await previewRegNoMapping(rows);
+      setMapPreview(preview);
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : 'Unable to preview register-number mapping file.');
+    } finally {
+      setMapPreviewing(false);
+    }
+  };
+
+  const handleConfirmMapApply = async () => {
+    if (!mapPreview || mapRawRows.length === 0 || mapPreview.matchedCount === 0) return;
+    setMapApplying(true);
+    try {
+      const res = await applyRegNoMapping({
+        rows: mapRawRows,
+        fileName: mapFile?.name || 'reg-no-mapping.xlsx',
+      });
+      setMapSummary(
+        `Mapped ${res.matchedCount} Register Number(s)${
+          res.autoLinkedFeesCount > 0 ? `, auto-linked ${res.autoLinkedFeesCount} waiting receipt(s)` : ''
+        }${
+          res.reconciledNotificationsCount > 0
+            ? `, updated ${res.reconciledNotificationsCount} open notification(s)`
+            : ''
+        }.`,
+      );
+      setMapPreview(res.preview);
+      setMapFile(null);
+      setMapRawRows([]);
+      await loadMapMeta();
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : 'Failed to apply register-number mappings.');
+    } finally {
+      setMapApplying(false);
+    }
+  };
+
+  const handleUndoMapBatch = async () => {
+    if (!undoConfirmMapBatch) return;
+    setUndoingMapBatchId(undoConfirmMapBatch.id);
+    try {
+      await undoRegNoMappingBatch(undoConfirmMapBatch.id, undoMapReason.trim() || undefined);
+      setUndoConfirmMapBatch(null);
+      setUndoMapReason('');
+      await loadMapMeta();
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : 'Unable to undo mapping batch.');
+    } finally {
+      setUndoingMapBatchId(null);
+    }
+  };
+
   const handleUploadStudents = async () => {
     if (!studentFile) {
       showToast('Select a student .xlsx, .xls, or .csv file first');
@@ -268,6 +379,23 @@ export const BulkUploadView: React.FC = () => {
             <UserPlus className="w-4 h-4 shrink-0" aria-hidden="true" />
             <span className="font-label text-label-lg whitespace-nowrap">
               First-Year Upload (No Register No)
+            </span>
+          </button>
+
+          <button
+            type="button"
+            role="tab"
+            aria-selected={activeTab === 'reg-no-mapping'}
+            onClick={() => setActiveTab('reg-no-mapping')}
+            className={`inline-flex items-center gap-2 px-1 py-2 border-b-2 cursor-pointer transition-colors duration-state-change ${
+              activeTab === 'reg-no-mapping'
+                ? 'border-light-primary text-light-primary'
+                : 'border-transparent text-light-on-surface-variant hover:text-light-on-surface'
+            }`}
+          >
+            <Hash className="w-4 h-4 shrink-0" aria-hidden="true" />
+            <span className="font-label text-label-lg whitespace-nowrap">
+              Map Register Numbers
             </span>
           </button>
 
@@ -672,6 +800,353 @@ export const BulkUploadView: React.FC = () => {
                     className="px-4 py-1.5 rounded-sm bg-red-700 text-white font-label text-label-md cursor-pointer disabled:opacity-50"
                   >
                     {undoingBatchId === undoConfirmBatch.id ? 'Undoing...' : 'Confirm Undo'}
+                  </button>
+                </div>
+              </div>
+            </div>
+          )}
+        </div>
+      ) : activeTab === 'reg-no-mapping' ? (
+        <div className="flex flex-col gap-gutter-md">
+          <section className="bg-light-surface-container-lowest border border-light-outline-variant rounded p-gutter-md flex flex-col gap-gutter-md">
+            <header className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-gutter-sm pb-gutter-sm border-b border-light-outline-variant">
+              <div>
+                <h2 className="font-title text-title-md text-light-on-surface">
+                  Bulk Map University Register Numbers
+                </h2>
+                <p className="font-body text-body-md text-light-on-surface-variant">
+                  Upload AKNU&apos;s newly allotted Register Numbers and match pending students via Admission Number, Aadhaar, or Name + Father&apos;s Name + DOB. All existing Aadhaar and Admission aliases remain preserved.
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => {
+                  downloadRegNoMappingTemplate();
+                  showToast('Downloaded rgil-reg-no-mapping-template.xlsx');
+                }}
+                className="inline-flex items-center gap-gutter-xs px-4 py-2 rounded-sm bg-light-surface-container-lowest text-light-primary border border-light-outline-variant hover:bg-light-surface-container-low font-label text-label-lg cursor-pointer shrink-0"
+              >
+                <span className="material-symbols-outlined text-[18px]" aria-hidden="true">
+                  download
+                </span>
+                <span>Download Mapping Template</span>
+              </button>
+            </header>
+
+            <label
+              onDragOver={(e) => e.preventDefault()}
+              onDrop={(e) => {
+                e.preventDefault();
+                const dropped = e.dataTransfer.files?.[0];
+                if (dropped) void handleMapFilePicked(dropped);
+              }}
+              className="border-2 border-dashed border-light-outline-variant rounded bg-light-surface-container-low hover:border-light-primary hover:bg-light-surface-container p-8 flex flex-col items-center justify-center gap-gutter-xs text-center cursor-pointer transition-colors duration-state-change"
+            >
+              <span
+                className="material-symbols-outlined text-light-primary text-[32px]"
+                aria-hidden="true"
+              >
+                fact_check
+              </span>
+              <span className="font-title text-title-md text-light-on-surface">
+                {mapPreviewing
+                  ? 'Matching students & checking conflicts...'
+                  : mapFile
+                    ? mapFile.name
+                    : 'Drop the Register Number allotment sheet here'}
+              </span>
+              <span className="font-body text-body-md text-light-on-surface-variant">
+                {mapFile
+                  ? `${Math.max(1, Math.round(mapFile.size / 1024))} KB selected · .xlsx, .xls, or .csv`
+                  : 'Columns: register_no + at least one of admission_no, aadhaar, or (name + father_name + dob)'}
+              </span>
+              <input
+                type="file"
+                accept=".xlsx,.xls,.csv"
+                onChange={(e) => {
+                  const picked = e.target.files?.[0] || null;
+                  e.target.value = '';
+                  void handleMapFilePicked(picked);
+                }}
+                className="hidden"
+              />
+            </label>
+
+            {mapSummary && (
+              <div className="px-3.5 py-2.5 rounded-sm bg-success-container text-on-success-container font-label text-label-md">
+                {mapSummary}
+              </div>
+            )}
+
+            {mapPreview && (
+              <div className="flex flex-col gap-gutter-sm">
+                <div className="flex flex-wrap items-center justify-between gap-gutter-sm p-3 rounded-sm bg-light-surface-container-low border border-light-outline-variant">
+                  <div className="flex flex-wrap items-center gap-1.5 font-label text-label-sm tabular-nums">
+                    <span className="px-2.5 py-1 rounded-xs bg-white border border-light-outline-variant text-light-on-surface">
+                      Total: {mapPreview.totalRows}
+                    </span>
+                    <span className="px-2.5 py-1 rounded-xs bg-success-container text-on-success-container">
+                      Matched: {mapPreview.matchedCount}
+                    </span>
+                    {mapPreview.alreadyHasRegNoCount > 0 && (
+                      <span className="px-2.5 py-1 rounded-xs bg-slate-100 border border-slate-300 text-slate-800">
+                        Already Mapped: {mapPreview.alreadyHasRegNoCount}
+                      </span>
+                    )}
+                    {mapPreview.ambiguousCount > 0 && (
+                      <span className="px-2.5 py-1 rounded-xs bg-warning-container text-on-warning-container">
+                        Ambiguous: {mapPreview.ambiguousCount}
+                      </span>
+                    )}
+                    {mapPreview.notFoundCount > 0 && (
+                      <span className="px-2.5 py-1 rounded-xs bg-warning-container text-on-warning-container">
+                        Not Found: {mapPreview.notFoundCount}
+                      </span>
+                    )}
+                    {mapPreview.duplicateRegNoCount > 0 && (
+                      <span className="px-2.5 py-1 rounded-xs bg-light-error-container text-light-on-error-container">
+                        Duplicate RegNo: {mapPreview.duplicateRegNoCount}
+                      </span>
+                    )}
+                    {mapPreview.invalidFormatCount > 0 && (
+                      <span className="px-2.5 py-1 rounded-xs bg-light-error-container text-light-on-error-container">
+                        Invalid Format: {mapPreview.invalidFormatCount}
+                      </span>
+                    )}
+                  </div>
+
+                  <div className="flex flex-wrap items-center gap-gutter-sm">
+                    {mapPreview.rows.some((r) => r.status !== 'matched') && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          exportRegNoMappingFailuresExcel(mapPreview.rows);
+                          showToast('Downloaded non-matched / conflict mapping rows.');
+                        }}
+                        className="inline-flex items-center gap-1 px-3 py-1.5 rounded-sm border border-light-outline-variant bg-white text-light-on-surface hover:bg-light-surface-container-low font-label text-label-sm cursor-pointer"
+                      >
+                        <span className="material-symbols-outlined text-[16px]" aria-hidden="true">
+                          download
+                        </span>
+                        <span>Download Non-Matched Report</span>
+                      </button>
+                    )}
+                    {mapRawRows.length > 0 && (
+                      <button
+                        type="button"
+                        disabled={mapApplying || mapPreview.matchedCount === 0}
+                        onClick={() => void handleConfirmMapApply()}
+                        className="px-4 py-2 rounded-sm bg-light-primary text-light-on-primary hover:bg-light-primary-container font-label text-label-lg cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed"
+                      >
+                        {mapApplying
+                          ? 'Mapping Register Numbers...'
+                          : `Confirm & Map ${mapPreview.matchedCount} Student${mapPreview.matchedCount === 1 ? '' : 's'}`}
+                      </button>
+                    )}
+                  </div>
+                </div>
+
+                <div className="border border-light-outline-variant rounded overflow-hidden">
+                  <div className="max-h-96 overflow-auto">
+                    <table className="w-full border-collapse text-left">
+                      <thead className="sticky top-0 bg-light-surface-container-low border-b border-light-outline-variant">
+                        <tr>
+                          <th className="px-3 py-2 font-label text-label-sm uppercase text-light-on-surface-variant">#</th>
+                          <th className="px-3 py-2 font-label text-label-sm uppercase text-light-on-surface-variant">Status</th>
+                          <th className="px-3 py-2 font-label text-label-sm uppercase text-light-on-surface-variant">Register No</th>
+                          <th className="px-3 py-2 font-label text-label-sm uppercase text-light-on-surface-variant">Admission No</th>
+                          <th className="px-3 py-2 font-label text-label-sm uppercase text-light-on-surface-variant">Aadhaar</th>
+                          <th className="px-3 py-2 font-label text-label-sm uppercase text-light-on-surface-variant">Matched Student</th>
+                          <th className="px-3 py-2 font-label text-label-sm uppercase text-light-on-surface-variant">Notes / Reason</th>
+                        </tr>
+                      </thead>
+                      <tbody className="divide-y divide-light-outline-variant font-body text-body-sm">
+                        {mapPreview.rows.map((row) => (
+                          <tr
+                            key={row.rowNumber}
+                            className={
+                              row.status === 'invalid_format' || row.status === 'duplicate_reg_no'
+                                ? 'bg-light-error-container/35'
+                                : row.status === 'ambiguous' || row.status === 'not_found'
+                                  ? 'bg-warning-container/30'
+                                  : row.status === 'already_has_reg_no'
+                                    ? 'bg-slate-50'
+                                    : ''
+                            }
+                          >
+                            <td className="px-3 py-2 font-mono text-mono-sm tabular-nums">{row.rowNumber}</td>
+                            <td className="px-3 py-2 whitespace-nowrap">
+                              <span
+                                className={`inline-flex items-center px-2 py-0.5 rounded-xs font-label text-label-sm ${
+                                  row.status === 'matched'
+                                    ? 'bg-success-container text-on-success-container'
+                                    : row.status === 'already_has_reg_no'
+                                      ? 'bg-slate-100 border border-slate-300 text-slate-800'
+                                      : row.status === 'duplicate_reg_no' || row.status === 'invalid_format'
+                                        ? 'bg-light-error-container text-light-on-error-container'
+                                        : 'bg-warning-container text-on-warning-container'
+                                }`}
+                              >
+                                {row.status.replace(/_/g, ' ')}
+                              </span>
+                            </td>
+                            <td className="px-3 py-2 font-mono text-mono-sm text-light-primary whitespace-nowrap">
+                              {row.registerNo || '—'}
+                            </td>
+                            <td className="px-3 py-2 font-mono text-mono-sm whitespace-nowrap">
+                              {row.admissionNo || '—'}
+                            </td>
+                            <td className="px-3 py-2 font-mono text-mono-sm whitespace-nowrap">
+                              {row.aadhaarMasked || '—'}
+                            </td>
+                            <td className="px-3 py-2">
+                              {row.matchedStudentName ? (
+                                <span>
+                                  <strong>{row.matchedStudentName}</strong>
+                                  {row.course ? ` · ${row.course}` : ''}
+                                  {row.batch ? ` · ${row.batch}` : ''}
+                                  {row.existingRegNo ? ` (Has: ${row.existingRegNo})` : ''}
+                                </span>
+                              ) : (
+                                row.fullName || '—'
+                              )}
+                            </td>
+                            <td className="px-3 py-2 text-xs">{row.reason}</td>
+                          </tr>
+                        ))}
+                      </tbody>
+                    </table>
+                  </div>
+                </div>
+              </div>
+            )}
+          </section>
+
+          {/* Recent Register Number Mapping Batches */}
+          <section className="bg-light-surface-container-lowest border border-light-outline-variant rounded p-gutter-md flex flex-col gap-gutter-sm">
+            <div className="flex items-center justify-between gap-gutter-sm pb-gutter-xs border-b border-light-outline-variant">
+              <div>
+                <h2 className="font-title text-title-md text-light-on-surface">
+                  Recent Register-Number Mapping Batches
+                </h2>
+                <p className="font-body text-body-sm text-light-on-surface-variant">
+                  Undo a mapping batch to restore previous blank Register Numbers (blocked only if an active Issued acknowledgement already uses the newly mapped Register Number).
+                </p>
+              </div>
+              <button
+                type="button"
+                disabled={mapBatchesLoading}
+                onClick={() => void loadMapMeta()}
+                className="px-3 py-1.5 rounded-sm border border-light-outline-variant bg-light-surface-container-low text-light-primary font-label text-label-sm cursor-pointer disabled:opacity-60"
+              >
+                {mapBatchesLoading ? 'Loading...' : 'Refresh'}
+              </button>
+            </div>
+
+            {mapBatches.length === 0 ? (
+              <p className="font-body text-body-md text-light-on-surface-variant py-2">
+                No Register Number mapping batches recorded yet.
+              </p>
+            ) : (
+              <div className="overflow-x-auto">
+                <table className="w-full border-collapse text-left">
+                  <thead>
+                    <tr className="bg-light-surface-container-low border-b border-light-outline-variant">
+                      <th className="px-3 py-2 font-label text-label-sm uppercase text-light-on-surface-variant">File Name</th>
+                      <th className="px-3 py-2 font-label text-label-sm uppercase text-light-on-surface-variant text-right">Mapped</th>
+                      <th className="px-3 py-2 font-label text-label-sm uppercase text-light-on-surface-variant">Uploaded By</th>
+                      <th className="px-3 py-2 font-label text-label-sm uppercase text-light-on-surface-variant">Date</th>
+                      <th className="px-3 py-2 font-label text-label-sm uppercase text-light-on-surface-variant">Status</th>
+                      <th className="px-3 py-2 font-label text-label-sm uppercase text-light-on-surface-variant text-right">Action</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-light-outline-variant font-body text-body-sm">
+                    {mapBatches.map((b) => (
+                      <tr key={b.id}>
+                        <td className="px-3 py-2 font-mono text-mono-sm text-light-on-surface">{b.fileName}</td>
+                        <td className="px-3 py-2 font-mono text-mono-sm text-right tabular-nums">{b.matchedCount}</td>
+                        <td className="px-3 py-2">{b.createdBy}</td>
+                        <td className="px-3 py-2 font-mono text-mono-sm tabular-nums">
+                          {new Date(b.createdAt).toLocaleString('en-IN')}
+                        </td>
+                        <td className="px-3 py-2">
+                          {b.undoneAt ? (
+                            <span className="inline-flex items-center px-2 py-0.5 rounded-xs bg-slate-100 border border-slate-300 text-slate-700 font-label text-label-sm">
+                              Undone by {b.undoneBy || 'staff'}
+                            </span>
+                          ) : (
+                            <span className="inline-flex items-center px-2 py-0.5 rounded-xs bg-success-container text-on-success-container font-label text-label-sm">
+                              Active
+                            </span>
+                          )}
+                        </td>
+                        <td className="px-3 py-2 text-right">
+                          {!b.undoneAt ? (
+                            <button
+                              type="button"
+                              disabled={undoingMapBatchId === b.id}
+                              onClick={() => {
+                                setUndoConfirmMapBatch(b);
+                                setUndoMapReason('');
+                              }}
+                              className="px-2.5 py-1 rounded-xs border border-red-300 bg-red-50 text-red-900 hover:bg-red-100 font-label text-label-sm cursor-pointer disabled:opacity-50"
+                            >
+                              Undo Mapping
+                            </button>
+                          ) : (
+                            <span className="text-xs text-light-on-surface-variant">{b.undoReason || '—'}</span>
+                          )}
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            )}
+          </section>
+
+          {undoConfirmMapBatch && (
+            <div
+              role="dialog"
+              aria-modal="true"
+              aria-label="Confirm Undo Register Number Mapping Batch"
+              className="fixed inset-0 z-50 bg-black/50 flex items-center justify-center p-4"
+            >
+              <div className="w-full max-w-md rounded-sm bg-light-surface-container-lowest border border-light-outline-variant p-5 flex flex-col gap-3">
+                <h3 className="font-title text-title-md text-light-on-surface">
+                  Undo Register Number Mapping Batch?
+                </h3>
+                <p className="font-body text-body-sm text-light-on-surface-variant">
+                  This clears the Register Numbers assigned to <strong>{undoConfirmMapBatch.matchedCount}</strong> student(s) from{' '}
+                  <span className="font-mono">{undoConfirmMapBatch.fileName}</span> and restores their pending status.
+                </p>
+                <label className="flex flex-col gap-1">
+                  <span className="font-label text-label-sm text-light-on-surface-variant">
+                    Reason (Optional)
+                  </span>
+                  <input
+                    type="text"
+                    value={undoMapReason}
+                    onChange={(e) => setUndoMapReason(e.target.value)}
+                    placeholder="e.g. Uploaded incorrect batch mapping"
+                    className="px-3 py-2 rounded-sm border border-light-outline-variant bg-white font-body text-body-sm"
+                  />
+                </label>
+                <div className="flex justify-end gap-2 pt-2">
+                  <button
+                    type="button"
+                    onClick={() => setUndoConfirmMapBatch(null)}
+                    className="px-3 py-1.5 rounded-sm border border-light-outline-variant font-label text-label-md cursor-pointer"
+                  >
+                    Cancel
+                  </button>
+                  <button
+                    type="button"
+                    disabled={undoingMapBatchId === undoConfirmMapBatch.id}
+                    onClick={() => void handleUndoMapBatch()}
+                    className="px-4 py-1.5 rounded-sm bg-red-700 text-white font-label text-label-md cursor-pointer disabled:opacity-50"
+                  >
+                    {undoingMapBatchId === undoConfirmMapBatch.id ? 'Undoing...' : 'Confirm Undo'}
                   </button>
                 </div>
               </div>
