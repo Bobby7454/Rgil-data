@@ -1949,19 +1949,46 @@ db.exec(`
 
 export const DB_PATH_RESOLVED = DB_FILE;
 
+let txDepth = 0;
+let savepointSeq = 0;
+
 export function runInTransaction<T>(fn: () => T): T {
-  db.exec('BEGIN IMMEDIATE');
+  if (txDepth === 0) {
+    db.exec('BEGIN IMMEDIATE');
+    txDepth = 1;
+    try {
+      const result = fn();
+      db.exec('COMMIT');
+      return result;
+    } catch (err) {
+      try {
+        db.exec('ROLLBACK');
+      } catch {
+        // Ignore rollback error if transaction already closed
+      }
+      throw err;
+    } finally {
+      txDepth = 0;
+    }
+  }
+
+  const sp = `sp_${++savepointSeq}`;
+  db.exec(`SAVEPOINT ${sp}`);
+  txDepth += 1;
   try {
     const result = fn();
-    db.exec('COMMIT');
+    db.exec(`RELEASE SAVEPOINT ${sp}`);
     return result;
   } catch (err) {
     try {
-      db.exec('ROLLBACK');
+      db.exec(`ROLLBACK TO SAVEPOINT ${sp}`);
+      db.exec(`RELEASE SAVEPOINT ${sp}`);
     } catch {
-      // Ignore rollback error if transaction already closed
+      // Ignore rollback error if savepoint no longer active
     }
     throw err;
+  } finally {
+    txDepth = Math.max(0, txDepth - 1);
   }
 }
 

@@ -675,15 +675,31 @@ export const ExamCandidateDrawer: React.FC<ExamCandidateDrawerProps> = ({
                             )}
                           </td>
                           <td className="px-3 py-2">
-                            <span
-                              className={`inline-block px-1.5 py-0.5 rounded-xs border font-label text-[11px] ${
-                                r.decision === 'counted'
-                                  ? 'bg-emerald-50 text-emerald-800 border-emerald-300'
-                                  : 'bg-slate-100 text-slate-800 border-slate-300'
-                              }`}
-                            >
-                              {r.decision === 'counted' ? 'Counted' : 'Not counted'}
-                            </span>
+                            <div className="flex flex-wrap items-center gap-1">
+                              <span
+                                className={`inline-block px-1.5 py-0.5 rounded-xs border font-label text-[11px] ${
+                                  r.decision === 'counted'
+                                    ? 'bg-emerald-50 text-emerald-800 border-emerald-300'
+                                    : 'bg-slate-100 text-slate-800 border-slate-300'
+                                }`}
+                              >
+                                {r.decision === 'counted' ? 'Counted' : 'Not counted'}
+                              </span>
+                              {r.decision === 'counted' &&
+                                r.allocations &&
+                                r.allocations.map((alloc, aIdx) => (
+                                  <span
+                                    key={`${r.examFeeId}-alloc-${aIdx}`}
+                                    className={`inline-block px-1.5 py-0.5 rounded-xs border font-label text-[10px] uppercase tracking-wide ${
+                                      alloc.matchMode === 'manual'
+                                        ? 'bg-indigo-50 text-indigo-800 border-indigo-200'
+                                        : 'bg-emerald-50 text-emerald-900 border-emerald-200'
+                                    }`}
+                                  >
+                                    {alloc.matchMode === 'manual' ? 'manual' : 'auto'}
+                                  </span>
+                                ))}
+                            </div>
                             <div className="mt-1 text-[12px] text-light-on-surface-variant leading-snug">
                               {r.reason}
                             </div>

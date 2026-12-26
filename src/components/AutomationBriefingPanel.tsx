@@ -640,12 +640,21 @@ export const AutomationBriefingPanel: React.FC = () => {
               >
                 Overdue Walk-ins: {needsAttention.counts.unmatchedWalkinOverdue}
               </span>
+              <span
+                className={`px-2 py-0.5 rounded-xs border ${
+                  needsAttention.counts.overpaidOrUnallocatedReceipts > 0
+                    ? 'bg-amber-50 text-amber-900 border-amber-300'
+                    : 'bg-light-surface-container-low text-light-on-surface-variant border-light-outline-variant'
+                }`}
+              >
+                Overpaid / Unallocated: {needsAttention.counts.overpaidOrUnallocatedReceipts}
+              </span>
             </div>
           </div>
 
           {needsAttention.counts.total === 0 ? (
             <div className="p-6 text-center text-xs text-emerald-800">
-              All 6 identity and fee-counter checks are clear.
+              All 7 identity and fee-counter checks are clear.
             </div>
           ) : (
             <div className="grid grid-cols-1 lg:grid-cols-2 divide-y lg:divide-y-0 lg:divide-x divide-light-outline-variant">
@@ -755,6 +764,45 @@ export const AutomationBriefingPanel: React.FC = () => {
                     </div>
                   </div>
                 )}
+
+                {needsAttention.overpaidOrUnallocatedReceipts &&
+                  needsAttention.overpaidOrUnallocatedReceipts.length > 0 && (
+                    <div className="space-y-1">
+                      <div className="flex items-center justify-between">
+                        <span className="font-semibold text-amber-900">
+                          Overpaid or unallocated receipt (
+                          {needsAttention.counts.overpaidOrUnallocatedReceipts})
+                        </span>
+                        <button
+                          type="button"
+                          onClick={() => navigate('exam-fees')}
+                          className="text-light-primary hover:underline font-label cursor-pointer"
+                        >
+                          View in Exam Fees →
+                        </button>
+                      </div>
+                      <div className="space-y-1 max-h-36 overflow-y-auto">
+                        {needsAttention.overpaidOrUnallocatedReceipts.slice(0, 8).map((item) => (
+                          <div
+                            key={item.examFeeId}
+                            className="p-2 rounded-xs bg-amber-50/60 border border-amber-200 flex items-center justify-between gap-2"
+                          >
+                            <div className="min-w-0">
+                              <div className="font-mono font-semibold truncate">
+                                {item.receiptNo} · {item.rollNo || 'Pending Reg No'}
+                              </div>
+                              <div className="text-[11px] text-light-on-surface-variant truncate">
+                                {item.studentName || '—'} · {item.reason}
+                              </div>
+                            </div>
+                            <span className="font-mono shrink-0 text-amber-900">
+                              +{formatInr(item.unallocatedAmount)}
+                            </span>
+                          </div>
+                        ))}
+                      </div>
+                    </div>
+                  )}
               </div>
 
               <div className="p-3.5 space-y-3 text-xs">

@@ -1431,9 +1431,7 @@ export function restoreExamFee(params: {
       reason: cleanReason,
       ipAddress: params.ipAddress ?? null,
     });
-  });
 
-  try {
     const studentMaps = loadActiveStudentMatchMaps();
     const stuMatch =
       (row.matched_student_id ? studentMaps.byId.get(row.matched_student_id) : undefined) ||
@@ -1458,9 +1456,7 @@ export function restoreExamFee(params: {
     if (openCnt === 0) {
       refreshExamFeeClassifications([cleanId]);
     }
-  } catch {
-    // Non-fatal
-  }
+  });
 
   return {
     restoredId: cleanId,
@@ -1954,6 +1950,8 @@ export function registerExamFeeRoutes({
         });
       }
 
+      let reconciledNotifications = 0;
+
       if (toUpsert.size > 0 || tombstoneIgnored > 0) {
         const upsertStmt = db.prepare(`
           INSERT INTO exam_fees (
@@ -2069,42 +2067,37 @@ export function registerExamFeeRoutes({
             details: `Synced ${toUpsert.size} exam fee item(s) [capture=${defaultCapture}] from ${source} (${unmatched} unmatched, ${autoLinkedAadhaar} auto-linked by Aadhaar, ${pendingReviewCount} pending review, ${conflictCount} conflict, ${ignored} ignored, ${tombstoneIgnored} tombstoned, ${invalid} invalid).`,
             ipAddress: extractClientIp(req),
           });
-        });
-      }
 
-      let reconciledNotifications = 0;
-      if (toUpsert.size > 0) {
-        try {
-          const examFeeIds: string[] = [];
-          const examStudentIds: string[] = [];
-          const revalFeeIds: string[] = [];
-          const revalStudentIds: string[] = [];
-          for (const row of toUpsert.values()) {
-            if (row.feeType === 'Revaluation') {
-              revalFeeIds.push(row.id);
-              if (row.matchedStudentId) revalStudentIds.push(row.matchedStudentId);
-            } else {
-              examFeeIds.push(row.id);
-              if (row.matchedStudentId) examStudentIds.push(row.matchedStudentId);
+          if (toUpsert.size > 0) {
+            const examFeeIds: string[] = [];
+            const examStudentIds: string[] = [];
+            const revalFeeIds: string[] = [];
+            const revalStudentIds: string[] = [];
+            for (const row of toUpsert.values()) {
+              if (row.feeType === 'Revaluation') {
+                revalFeeIds.push(row.id);
+                if (row.matchedStudentId) revalStudentIds.push(row.matchedStudentId);
+              } else {
+                examFeeIds.push(row.id);
+                if (row.matchedStudentId) examStudentIds.push(row.matchedStudentId);
+              }
+            }
+            if (examFeeIds.length > 0) {
+              reconciledNotifications += reconcileOpenNotificationsForFeePush({
+                feeIds: examFeeIds,
+                matchedStudentIds: examStudentIds,
+                actorUsername: source,
+              });
+            }
+            if (revalFeeIds.length > 0) {
+              reconciledNotifications += reconcileRevaluationPaymentsForPush({
+                feeIds: revalFeeIds,
+                matchedStudentIds: revalStudentIds,
+                actorUsername: source,
+              });
             }
           }
-          if (examFeeIds.length > 0) {
-            reconciledNotifications += reconcileOpenNotificationsForFeePush({
-              feeIds: examFeeIds,
-              matchedStudentIds: examStudentIds,
-              actorUsername: source,
-            });
-          }
-          if (revalFeeIds.length > 0) {
-            reconciledNotifications += reconcileRevaluationPaymentsForPush({
-              feeIds: revalFeeIds,
-              matchedStudentIds: revalStudentIds,
-              actorUsername: source,
-            });
-          }
-        } catch {
-          // Non-fatal: receipts are saved and can be reconciled manually
-        }
+        });
       }
 
       res.json({

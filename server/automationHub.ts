@@ -622,6 +622,8 @@ export function autoLinkUnmatchedFeesToStudents(params: {
   const examStuIds: string[] = [];
   const revalFeeIds: string[] = [];
   const revalStuIds: string[] = [];
+  let aadhaarLinked = 0;
+  let runId: string | null = null;
 
   runInTransaction(() => {
     const updStmt = db.prepare(`
@@ -659,43 +661,33 @@ export function autoLinkUnmatchedFeesToStudents(params: {
         examStuIds.push(c.student.id);
       }
     }
-  });
 
-  if (examFeeIds.length > 0) {
-    try {
+    if (examFeeIds.length > 0) {
       reconcileOpenNotificationsForFeePush({
         feeIds: examFeeIds,
         matchedStudentIds: examStuIds,
         actorUsername: params.actorUsername,
       });
-    } catch {
-      // non-fatal
     }
-  }
-  if (revalFeeIds.length > 0) {
-    try {
+    if (revalFeeIds.length > 0) {
       reconcileRevaluationPaymentsForPush({
         feeIds: revalFeeIds,
         matchedStudentIds: revalStuIds,
         actorUsername: params.actorUsername,
       });
-    } catch {
-      // non-fatal
     }
-  }
 
-  const run = recordAutomationRun({
-    jobKey: 'auto_link_fees',
-    title: 'Auto-linked Waiting Fee Receipts',
-    triggerSource: params.triggerSource,
-    actorUsername: params.actorUsername,
-    summary: `Linked ${candidates.length} previously unmatched fee receipt(s) to matching students and reconciled open notifications.`,
-    items: journalItems,
-    ipAddress: params.ipAddress,
-  });
+    const run = recordAutomationRun({
+      jobKey: 'auto_link_fees',
+      title: 'Auto-linked Waiting Fee Receipts',
+      triggerSource: params.triggerSource,
+      actorUsername: params.actorUsername,
+      summary: `Linked ${candidates.length} previously unmatched fee receipt(s) to matching students and reconciled open notifications.`,
+      items: journalItems,
+      ipAddress: params.ipAddress,
+    });
+    runId = run?.id ?? null;
 
-  let aadhaarLinked = 0;
-  try {
     const prefs = getAutomationSettings().prefs;
     aadhaarLinked = reconcileWaitingAadhaarFeeReviews({
       actorUsername: params.actorUsername,
@@ -705,11 +697,9 @@ export function autoLinkUnmatchedFeesToStudents(params: {
       walkinConflictNameThreshold: prefs.walkinConflictNameThreshold ?? 0.5,
       walkinTypoNameThreshold: prefs.walkinTypoNameThreshold ?? 0.9,
     }).linkedCount;
-  } catch {
-    // non-fatal
-  }
+  });
 
-  return { linkedCount: candidates.length + aadhaarLinked, runId: run?.id ?? null };
+  return { linkedCount: candidates.length + aadhaarLinked, runId };
 }
 
 /**

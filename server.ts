@@ -104,6 +104,7 @@ import {
 } from './server/automationHub.ts';
 import {
   ensureAutoRevaluationFromResults,
+  ensureRegistrationsAndAllocateForStudents,
   recomputeBatchSemesterProgress,
   registerExamNotificationRoutes,
 } from './server/examNotifications.ts';
@@ -2420,6 +2421,7 @@ async function startServer(): Promise<void> {
       const rawBody = (req.body || {}) as Record<string, unknown>;
       const rawAadhaar = extractRawAadhaarInput(rawBody);
       const sanitized = sanitizeStudentRecord({ ...rawBody, deleted: false }, actor.id);
+      let autoLinkedFees = 0;
       runInTransaction(() => {
         upsertStudentRow(sanitized, actor.id, { rawAadhaar, source: 'manual_add' });
         writeAuditLog({
@@ -2431,9 +2433,7 @@ async function startServer(): Promise<void> {
           details: `Added student ${String(sanitized.fullName)} (${String(sanitized.course)} · ${String(sanitized.batch)}).`,
           ipAddress: extractClientIp(req),
         });
-      });
-      let autoLinkedFees = 0;
-      try {
+
         const settings = getAutomationSettings();
         if (settings.prefs.autoLinkFeesOnStudentSave || rawAadhaar || sanitized.regNo) {
           if (sanitized.regNo) {
@@ -2454,9 +2454,12 @@ async function startServer(): Promise<void> {
             walkinTypoNameThreshold: settings.prefs.walkinTypoNameThreshold,
           }).linkedCount;
         }
-      } catch {
-        // non-fatal automation safeguard
-      }
+
+        ensureRegistrationsAndAllocateForStudents({
+          studentIds: [String(sanitized.id)],
+          actorUsername: actor.username,
+        });
+      });
       res.status(201).json({ ok: true, student: sanitized, autoLinkedFees });
     } catch (err) {
       res.status(400).json({
@@ -2542,6 +2545,7 @@ async function startServer(): Promise<void> {
         return;
       }
 
+      let autoLinkedFees = 0;
       runInTransaction(() => {
         upsertStudentRow(sanitized, actor.id, { rawAadhaar, source: 'manual_edit' });
         writeAuditLog({
@@ -2553,9 +2557,7 @@ async function startServer(): Promise<void> {
           details: `Updated student ${String(sanitized.fullName)} (status=${String(sanitized.status)}).`,
           ipAddress: extractClientIp(req),
         });
-      });
-      let autoLinkedFees = 0;
-      try {
+
         const settings = getAutomationSettings();
         if (settings.prefs.autoLinkFeesOnStudentSave || rawAadhaar || sanitized.regNo) {
           if (sanitized.regNo) {
@@ -2576,9 +2578,12 @@ async function startServer(): Promise<void> {
             walkinTypoNameThreshold: settings.prefs.walkinTypoNameThreshold,
           }).linkedCount;
         }
-      } catch {
-        // non-fatal automation safeguard
-      }
+
+        ensureRegistrationsAndAllocateForStudents({
+          studentIds: [String(sanitized.id)],
+          actorUsername: actor.username,
+        });
+      });
       res.json({ ok: true, student: sanitized, autoLinkedFees });
     } catch (err) {
       res.status(400).json({
@@ -2650,6 +2655,10 @@ async function startServer(): Promise<void> {
         }
       }
       const batchReason = truncateStr(body.reason || 'Data correction / standardization', 240);
+      let automationRunId: string | null = null;
+      let autoLinkedFees = 0;
+      const touchedIds = sanitizedList.map((s) => String(s.id));
+
       runInTransaction(() => {
         sanitizedList.forEach((s, idx) => {
           upsertStudentRow(s, actor.id, { rawAadhaar: rawAadhaars[idx], source: 'batch_edit' });
@@ -2663,9 +2672,7 @@ async function startServer(): Promise<void> {
           details: batchReason,
           ipAddress: extractClientIp(req),
         });
-      });
-      let automationRunId: string | null = null;
-      try {
+
         const journalItems: AutomationRunItemInput[] = [];
         for (const s of sanitizedList) {
           const prev = beforeById.get(String(s.id));
@@ -2691,11 +2698,7 @@ async function startServer(): Promise<void> {
           });
           automationRunId = run?.id ?? null;
         }
-      } catch {
-        // non-fatal journal recording
-      }
-      let autoLinkedFees = 0;
-      try {
+
         const settings = getAutomationSettings();
         const touchedRegNos = sanitizedList.map((s) => String(s.regNo || '')).filter(Boolean);
         const hasAnyAadhaar = rawAadhaars.some(Boolean);
@@ -2709,7 +2712,7 @@ async function startServer(): Promise<void> {
             }).linkedCount;
           }
           autoLinkedFees += reconcileWaitingAadhaarFeeReviews({
-            studentIds: sanitizedList.map((s) => String(s.id)),
+            studentIds: touchedIds,
             actorUsername: actor.username,
             ipAddress: extractClientIp(req),
             autoLinkNameThreshold: settings.prefs.autoLinkNameThreshold,
@@ -2718,9 +2721,12 @@ async function startServer(): Promise<void> {
             walkinTypoNameThreshold: settings.prefs.walkinTypoNameThreshold,
           }).linkedCount;
         }
-      } catch {
-        // non-fatal automation safeguard
-      }
+
+        ensureRegistrationsAndAllocateForStudents({
+          studentIds: touchedIds,
+          actorUsername: actor.username,
+        });
+      });
       res.json({ ok: true, count: sanitizedList.length, automationRunId, autoLinkedFees });
     } catch (err) {
       res.status(400).json({
@@ -2747,6 +2753,9 @@ async function startServer(): Promise<void> {
       const sanitizedList = rawItems.map((item) =>
         preserveLockedDiscontinuedFields(sanitizeStudentRecord(item, actor.id)),
       );
+      let autoLinkedFees = 0;
+      const importedIds = sanitizedList.map((s) => String(s.id));
+
       runInTransaction(() => {
         sanitizedList.forEach((s, idx) => {
           upsertStudentRow(s, actor.id, { rawAadhaar: rawAadhaars[idx], source: 'bulk_import' });
@@ -2760,9 +2769,7 @@ async function startServer(): Promise<void> {
           details: `Bulk uploaded ${sanitizedList.length} student record(s).`,
           ipAddress: extractClientIp(req),
         });
-      });
-      let autoLinkedFees = 0;
-      try {
+
         const settings = getAutomationSettings();
         const touchedRegNos = sanitizedList.map((s) => String(s.regNo || '')).filter(Boolean);
         const hasAnyAadhaar = rawAadhaars.some(Boolean);
@@ -2774,7 +2781,7 @@ async function startServer(): Promise<void> {
             ipAddress: extractClientIp(req),
           }).linkedCount;
           autoLinkedFees += reconcileWaitingAadhaarFeeReviews({
-            studentIds: sanitizedList.map((s) => String(s.id)),
+            studentIds: importedIds,
             actorUsername: actor.username,
             ipAddress: extractClientIp(req),
             autoLinkNameThreshold: settings.prefs.autoLinkNameThreshold,
@@ -2783,9 +2790,12 @@ async function startServer(): Promise<void> {
             walkinTypoNameThreshold: settings.prefs.walkinTypoNameThreshold,
           }).linkedCount;
         }
-      } catch {
-        // non-fatal automation safeguard
-      }
+
+        ensureRegistrationsAndAllocateForStudents({
+          studentIds: importedIds,
+          actorUsername: actor.username,
+        });
+      });
       res.json({ ok: true, count: sanitizedList.length, autoLinkedFees });
     } catch (err) {
       res.status(400).json({

@@ -16,6 +16,7 @@ import {
   redactAadhaarInString,
 } from './aadhaarCrypto.ts';
 import {
+  ensureRegistrationsAndAllocateForStudents,
   recalculateNotificationRegistrationsFromAllocations,
   recalculateRevaluationApplicationFromAllocations,
   reconcileAllOpenNotificationsForExamFees,
@@ -1647,6 +1648,8 @@ export function confirmFeeMatchReview(params: {
     }
   }
 
+  let reconciledNotifications = 0;
+
   runInTransaction(() => {
     db.prepare(
       `UPDATE exam_fees
@@ -1724,10 +1727,7 @@ export function confirmFeeMatchReview(params: {
       reason: cleanNote,
       ipAddress: params.ipAddress ?? null,
     });
-  });
 
-  let reconciledNotifications = 0;
-  try {
     reconciledNotifications =
       String(reviewRow.ef_fee_type || '').toLowerCase() === 'revaluation'
         ? reconcileRevaluationPaymentsForPush({
@@ -1743,9 +1743,7 @@ export function confirmFeeMatchReview(params: {
     if (reconciledNotifications === 0) {
       refreshExamFeeClassifications([examFeeId]);
     }
-  } catch {
-    // non-fatal
-  }
+  });
 
   const updated = db
     .prepare('SELECT * FROM fee_match_reviews WHERE id = ?')
@@ -2182,36 +2180,36 @@ export function reconcileWaitingAadhaarFeeReviews(params: {
   const revalFeeIds: string[] = [];
   const revalStuIds: string[] = [];
 
-  for (const r of openReviews) {
-    let rawDigits = '';
-    if (keyReady && r.entered_value_enc) {
-      try {
-        rawDigits = extractDigits(decryptAadhaar(String(r.entered_value_enc)));
-      } catch {
-        rawDigits = '';
+  runInTransaction(() => {
+    for (const r of openReviews) {
+      let rawDigits = '';
+      if (keyReady && r.entered_value_enc) {
+        try {
+          rawDigits = extractDigits(decryptAadhaar(String(r.entered_value_enc)));
+        } catch {
+          rawDigits = '';
+        }
       }
-    }
-    const entryKind: 'regular' | 'walkin' =
-      String(r.ef_entry_kind || r.entry_kind || '') === 'walkin' ? 'walkin' : 'regular';
-    const rollInput = rawDigits || String(r.entered_masked || '');
-    const res = resolveIncomingRollNo({
-      rollNo: entryKind === 'walkin' ? '' : rollInput,
-      aadhaarNo: entryKind === 'walkin' ? rollInput : undefined,
-      entryKind,
-      studentName: String(r.student_name || ''),
-      fatherName: String(r.father_name || ''),
-      course: String(r.course || ''),
-      batch: String(r.batch || ''),
-      autoLinkNameThreshold: params.autoLinkNameThreshold,
-      walkinExactNameThreshold: params.walkinExactNameThreshold,
-      walkinConflictNameThreshold: params.walkinConflictNameThreshold,
-      walkinTypoNameThreshold: params.walkinTypoNameThreshold,
-      activeStudentsById: stuById,
-    });
+      const entryKind: 'regular' | 'walkin' =
+        String(r.ef_entry_kind || r.entry_kind || '') === 'walkin' ? 'walkin' : 'regular';
+      const rollInput = rawDigits || String(r.entered_masked || '');
+      const res = resolveIncomingRollNo({
+        rollNo: entryKind === 'walkin' ? '' : rollInput,
+        aadhaarNo: entryKind === 'walkin' ? rollInput : undefined,
+        entryKind,
+        studentName: String(r.student_name || ''),
+        fatherName: String(r.father_name || ''),
+        course: String(r.course || ''),
+        batch: String(r.batch || ''),
+        autoLinkNameThreshold: params.autoLinkNameThreshold,
+        walkinExactNameThreshold: params.walkinExactNameThreshold,
+        walkinConflictNameThreshold: params.walkinConflictNameThreshold,
+        walkinTypoNameThreshold: params.walkinTypoNameThreshold,
+        activeStudentsById: stuById,
+      });
 
-    if (res.matched && res.matchedStudentId) {
-      const feeId = String(r.exam_fee_id);
-      runInTransaction(() => {
+      if (res.matched && res.matchedStudentId) {
+        const feeId = String(r.exam_fee_id);
         db.prepare(
           `UPDATE exam_fees
            SET matched_student_id = ?, matched = 1, course = ?, batch = ?, updated_at = ?
@@ -2257,95 +2255,93 @@ export function reconcileWaitingAadhaarFeeReviews(params: {
             source: 'walkin_typo_auto',
           });
         }
-      });
 
-      linkedCount++;
-      if (String(r.ef_fee_type || '').toLowerCase() === 'revaluation') {
-        revalFeeIds.push(feeId);
-        revalStuIds.push(res.matchedStudentId);
-      } else {
-        examFeeIds.push(feeId);
-        examStuIds.push(res.matchedStudentId);
+        linkedCount++;
+        if (String(r.ef_fee_type || '').toLowerCase() === 'revaluation') {
+          revalFeeIds.push(feeId);
+          revalStuIds.push(res.matchedStudentId);
+        } else {
+          examFeeIds.push(feeId);
+          examStuIds.push(res.matchedStudentId);
+        }
+      } else if (
+        res.reviewStatus !== String(r.status) ||
+        JSON.stringify(res.candidates) !== String(r.candidates_json || '[]')
+      ) {
+        db.prepare(
+          `UPDATE fee_match_reviews
+           SET status = ?,
+               match_method = ?,
+               aadhaar_distance = ?,
+               name_score = ?,
+               father_score = ?,
+               course_batch_match = ?,
+               conflict_reason = ?,
+               candidates_json = ?,
+               updated_at = ?
+           WHERE id = ?`,
+        ).run(
+          res.reviewStatus,
+          res.matchMethod,
+          res.aadhaarDistance,
+          res.nameScore,
+          res.fatherScore,
+          res.courseBatchMatch === null ? null : res.courseBatchMatch ? 1 : 0,
+          redactAadhaarInString(res.conflictReason),
+          JSON.stringify(res.candidates),
+          nowIso,
+          String(r.id),
+        );
+        updatedCount++;
       }
-    } else if (
-      res.reviewStatus !== String(r.status) ||
-      JSON.stringify(res.candidates) !== String(r.candidates_json || '[]')
-    ) {
-      db.prepare(
-        `UPDATE fee_match_reviews
-         SET status = ?,
-             match_method = ?,
-             aadhaar_distance = ?,
-             name_score = ?,
-             father_score = ?,
-             course_batch_match = ?,
-             conflict_reason = ?,
-             candidates_json = ?,
-             updated_at = ?
-         WHERE id = ?`,
-      ).run(
-        res.reviewStatus,
-        res.matchMethod,
-        res.aadhaarDistance,
-        res.nameScore,
-        res.fatherScore,
-        res.courseBatchMatch === null ? null : res.courseBatchMatch ? 1 : 0,
-        redactAadhaarInString(res.conflictReason),
-        JSON.stringify(res.candidates),
-        nowIso,
-        String(r.id),
-      );
+    }
+
+    for (const ef of missingReviewRows) {
+      const entryKind: 'regular' | 'walkin' =
+        String(ef.entry_kind || '') === 'walkin' ? 'walkin' : 'regular';
+      const res = resolveIncomingRollNo({
+        rollNo: entryKind === 'walkin' ? '' : String(ef.roll_no || ''),
+        aadhaarNo: entryKind === 'walkin' ? String(ef.roll_no || '') : undefined,
+        entryKind,
+        studentName: String(ef.student_name || ''),
+        fatherName: String(ef.father_name || ''),
+        course: String(ef.course || ''),
+        batch: String(ef.batch || ''),
+        autoLinkNameThreshold: params.autoLinkNameThreshold,
+        walkinExactNameThreshold: params.walkinExactNameThreshold,
+        walkinConflictNameThreshold: params.walkinConflictNameThreshold,
+        walkinTypoNameThreshold: params.walkinTypoNameThreshold,
+        activeStudentsById: stuById,
+      });
+      upsertFeeMatchReviewForReceipt({
+        examFeeId: String(ef.id),
+        receiptId: String(ef.receipt_id || ''),
+        receiptNo: String(ef.receipt_no || ''),
+        receiptDate: String(ef.receipt_date || ''),
+        feeHead: String(ef.fee_head || ''),
+        feeType: String(ef.fee_type || ''),
+        entryKind,
+        amount: Number(ef.amount) || 0,
+        studentName: String(ef.student_name || ''),
+        fatherName: String(ef.father_name || ''),
+        course: String(ef.course || ''),
+        batch: String(ef.batch || ''),
+        resolution: res,
+      });
       updatedCount++;
     }
-  }
 
-  for (const ef of missingReviewRows) {
-    const entryKind: 'regular' | 'walkin' =
-      String(ef.entry_kind || '') === 'walkin' ? 'walkin' : 'regular';
-    const res = resolveIncomingRollNo({
-      rollNo: entryKind === 'walkin' ? '' : String(ef.roll_no || ''),
-      aadhaarNo: entryKind === 'walkin' ? String(ef.roll_no || '') : undefined,
-      entryKind,
-      studentName: String(ef.student_name || ''),
-      fatherName: String(ef.father_name || ''),
-      course: String(ef.course || ''),
-      batch: String(ef.batch || ''),
-      autoLinkNameThreshold: params.autoLinkNameThreshold,
-      walkinExactNameThreshold: params.walkinExactNameThreshold,
-      walkinConflictNameThreshold: params.walkinConflictNameThreshold,
-      walkinTypoNameThreshold: params.walkinTypoNameThreshold,
-      activeStudentsById: stuById,
-    });
-    upsertFeeMatchReviewForReceipt({
-      examFeeId: String(ef.id),
-      receiptId: String(ef.receipt_id || ''),
-      receiptNo: String(ef.receipt_no || ''),
-      receiptDate: String(ef.receipt_date || ''),
-      feeHead: String(ef.fee_head || ''),
-      feeType: String(ef.fee_type || ''),
-      entryKind,
-      amount: Number(ef.amount) || 0,
-      studentName: String(ef.student_name || ''),
-      fatherName: String(ef.father_name || ''),
-      course: String(ef.course || ''),
-      batch: String(ef.batch || ''),
-      resolution: res,
-    });
-    updatedCount++;
-  }
+    if (linkedCount > 0) {
+      writeAuditLog({
+        actorUsername: params.actorUsername || 'system',
+        actorRole: 'system',
+        action: 'WAITING_AADHAAR_FEES_AUTO_LINKED',
+        target: `${linkedCount} receipt(s)`,
+        details: `Automatically matched ${linkedCount} waiting Aadhaar/walk-in fee receipt(s) after student upload/save.`,
+        ipAddress: params.ipAddress ?? null,
+      });
+    }
 
-  if (linkedCount > 0) {
-    writeAuditLog({
-      actorUsername: params.actorUsername || 'system',
-      actorRole: 'system',
-      action: 'WAITING_AADHAAR_FEES_AUTO_LINKED',
-      target: `${linkedCount} receipt(s)`,
-      details: `Automatically matched ${linkedCount} waiting Aadhaar/walk-in fee receipt(s) after student upload/save.`,
-      ipAddress: params.ipAddress ?? null,
-    });
-  }
-
-  try {
     if (examFeeIds.length > 0) {
       reconcileOpenNotificationsForFeePush({
         feeIds: examFeeIds,
@@ -2360,9 +2356,7 @@ export function reconcileWaitingAadhaarFeeReviews(params: {
         actorUsername: params.actorUsername,
       });
     }
-  } catch {
-    // non-fatal
-  }
+  });
 
   return { linkedCount, updatedCount };
 }
@@ -2629,6 +2623,8 @@ export function importFirstYearStudents(params: {
   const importedStudents: Record<string, unknown>[] = [];
   const importedIds: string[] = [];
 
+  let autoLinkedFeesCount = 0;
+
   runInTransaction(() => {
     const insStu = db.prepare(`
       INSERT INTO students (
@@ -2727,11 +2723,7 @@ export function importFirstYearStudents(params: {
       details: `Imported ${importedIds.length} first-year pending-regNo student(s) from ${cleanFileName} (skipped ${preview.errorCount + preview.duplicateCount}).`,
       ipAddress: params.ipAddress ?? null,
     });
-  });
 
-  // Auto-link any waiting Aadhaar receipts immediately
-  let autoLinkedFeesCount = 0;
-  try {
     const res = reconcileWaitingAadhaarFeeReviews({
       studentIds: importedIds,
       actorUsername: params.actor.username,
@@ -2742,9 +2734,12 @@ export function importFirstYearStudents(params: {
       walkinTypoNameThreshold: params.walkinTypoNameThreshold,
     });
     autoLinkedFeesCount = res.linkedCount;
-  } catch {
-    // non-fatal
-  }
+
+    ensureRegistrationsAndAllocateForStudents({
+      studentIds: importedIds,
+      actorUsername: params.actor.username,
+    });
+  });
 
   return {
     batchId,
@@ -3245,6 +3240,9 @@ export function applyRegNoMappings(params: {
       reason: r.reason,
     }));
 
+  let autoLinkedFeesCount = 0;
+  let reconciledNotifications = 0;
+
   runInTransaction(() => {
     for (const row of matchedRows) {
       const stu = db
@@ -3336,12 +3334,7 @@ export function applyRegNoMappings(params: {
       details: `Mapped university register numbers for ${appliedItems.length} student(s) from ${cleanFileName} (${unresolvedItems.length} unresolved/skipped).`,
       ipAddress: params.ipAddress ?? null,
     });
-  });
 
-  let autoLinkedFeesCount = 0;
-  let reconciledNotifications = 0;
-
-  try {
     // Re-link any waiting exam_fees whose roll_no already carries one of these new regNos
     const newRegSet = new Set(appliedItems.map((i) => cleanRollMatch(i.newRegNo)));
     const waitingRollFees = db
@@ -3392,8 +3385,9 @@ export function applyRegNoMappings(params: {
       });
     }
 
+    const mappedStudentIds = appliedItems.map((i) => i.studentId);
     const resWait = reconcileWaitingAadhaarFeeReviews({
-      studentIds: appliedItems.map((i) => i.studentId),
+      studentIds: mappedStudentIds,
       actorUsername: params.actor.username,
       ipAddress: params.ipAddress,
       autoLinkNameThreshold: params.autoLinkNameThreshold,
@@ -3403,13 +3397,21 @@ export function applyRegNoMappings(params: {
     });
     autoLinkedFeesCount += resWait.linkedCount;
 
+    if (mappedStudentIds.length > 0) {
+      reconciledNotifications = Math.max(
+        reconciledNotifications,
+        ensureRegistrationsAndAllocateForStudents({
+          studentIds: mappedStudentIds,
+          actorUsername: params.actor.username,
+        }),
+      );
+    }
+
     reconciledNotifications = Math.max(
       reconciledNotifications,
       reconcileAllOpenNotificationsForExamFees(params.actor.username),
     );
-  } catch {
-    // non-fatal
-  }
+  });
 
   return {
     batchId,
@@ -3849,13 +3851,82 @@ export function getIdentityNeedsAttentionSummary(opts?: {
     }
   }
 
+  // 7. Overpaid or unallocated receipts (matched in-window receipts not fully allocated, or partial surplus)
+  const allocCheckRows = db
+    .prepare(
+      `SELECT ef.id, ef.receipt_no, ef.receipt_date, ef.matched_student_id, ef.matched,
+              ef.roll_no, ef.student_name, ef.fee_head, ef.fee_type, ef.amount,
+              ef.timing_classification, ef.classification, ef.classification_reason,
+              s.reg_no AS stu_reg_no, s.data_json AS stu_data_json,
+              COALESCE((
+                SELECT SUM(efa.allocated_amount)
+                FROM exam_fee_allocations efa
+                INNER JOIN exam_notifications en ON en.id = efa.notification_id
+                WHERE efa.exam_fee_id = ef.id AND efa.status = 'active' AND en.deleted_at IS NULL
+              ), 0) +
+              COALESCE((
+                SELECT SUM(rpa.allocated_amount)
+                FROM revaluation_payment_allocations rpa
+                INNER JOIN exam_notifications en2 ON en2.id = rpa.notification_id
+                WHERE rpa.exam_fee_id = ef.id AND rpa.status = 'active' AND en2.deleted_at IS NULL
+              ), 0) AS allocated_total
+       FROM exam_fees ef
+       LEFT JOIN students s ON s.id = ef.matched_student_id AND s.deleted = 0
+       WHERE ef.deleted_at IS NULL
+         AND COALESCE(ef.classification, '') != 'Ignored'
+       ORDER BY ef.receipt_date DESC, ef.created_at DESC`,
+    )
+    .all() as unknown as Array<Record<string, unknown>>;
+
+  const overpaidOrUnallocatedReceipts: NeedsAttentionFeedPayload['overpaidOrUnallocatedReceipts'] = [];
+  for (const row of allocCheckRows) {
+    const amount = Math.max(0, Number(row.amount) || 0);
+    const allocatedAmount = Math.max(0, Number((Number(row.allocated_total) || 0).toFixed(2)));
+    const unallocatedAmount = Math.max(0, Number((amount - allocatedAmount).toFixed(2)));
+    if (unallocatedAmount <= 0.009) continue;
+
+    const timing = String(row.timing_classification || '');
+    const cls = String(row.classification || '');
+    const isMatched = Number(row.matched) === 1 && Boolean(String(row.matched_student_id || ''));
+    const hasPartialSurplus = allocatedAmount > 0.009;
+    const isInWindowMatchedUnallocated =
+      isMatched && cls === 'Unallocated' && (timing === 'Live' || timing === 'Backfilled');
+    if (!hasPartialSurplus && !isInWindowMatchedUnallocated) continue;
+
+    const stuData = row.stu_data_json
+      ? safeJsonParse<Record<string, unknown>>(String(row.stu_data_json), {})
+      : {};
+    const stuName = String(stuData.fullName || row.student_name || '');
+    const displayRoll = redactAadhaarInString(String(row.stu_reg_no || row.roll_no || ''));
+    const reason = hasPartialSurplus
+      ? `Overpaid or unallocated receipt: ₹${allocatedAmount.toFixed(2)} allocated, ₹${unallocatedAmount.toFixed(2)} surplus left unallocated`
+      : `Overpaid or unallocated receipt: ₹${unallocatedAmount.toFixed(2)} inside open payment window left unallocated`;
+
+    overpaidOrUnallocatedReceipts.push({
+      examFeeId: String(row.id),
+      receiptNo: String(row.receipt_no || ''),
+      receiptDate: String(row.receipt_date || ''),
+      studentId: String(row.matched_student_id || ''),
+      rollNo: displayRoll,
+      studentName: stuName,
+      feeHead: String(row.fee_head || ''),
+      feeType: String(row.fee_type || ''),
+      amount,
+      allocatedAmount,
+      unallocatedAmount,
+      classification: hasPartialSurplus ? 'Overpaid' : cls || 'Unallocated',
+      reason,
+    });
+  }
+
   const total =
     pendingRegNoOverdue.length +
     duplicateRegNos.length +
     mappingConflicts.length +
     aadhaarConflicts.length +
     invalidChecksumNoCandidate.length +
-    unmatchedWalkinOverdue.length;
+    unmatchedWalkinOverdue.length +
+    overpaidOrUnallocatedReceipts.length;
 
   return {
     thresholds: {
@@ -3869,6 +3940,7 @@ export function getIdentityNeedsAttentionSummary(opts?: {
       aadhaarConflicts: aadhaarConflicts.length,
       invalidChecksumNoCandidate: invalidChecksumNoCandidate.length,
       unmatchedWalkinOverdue: unmatchedWalkinOverdue.length,
+      overpaidOrUnallocatedReceipts: overpaidOrUnallocatedReceipts.length,
       total,
     },
     pendingRegNoOverdue,
@@ -3877,6 +3949,7 @@ export function getIdentityNeedsAttentionSummary(opts?: {
     aadhaarConflicts,
     invalidChecksumNoCandidate,
     unmatchedWalkinOverdue,
+    overpaidOrUnallocatedReceipts,
   };
 }
 

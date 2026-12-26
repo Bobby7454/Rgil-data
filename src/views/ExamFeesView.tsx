@@ -2441,8 +2441,14 @@ export const ExamFeesView: React.FC<{ embedded?: boolean }> = () => {
                                 <span className="font-mono tabular-nums">
                                   {formatInr(alloc.allocatedAmount)}
                                 </span>{' '}
-                                <span className="text-light-on-surface-variant">
-                                  ({alloc.matchMode})
+                                <span
+                                  className={`inline-block ml-0.5 px-1.5 py-0.2 rounded-xs border font-label text-[10px] uppercase tracking-wide ${
+                                    alloc.matchMode === 'manual'
+                                      ? 'bg-indigo-50 text-indigo-800 border-indigo-200'
+                                      : 'bg-emerald-50 text-emerald-800 border-emerald-200'
+                                  }`}
+                                >
+                                  {alloc.matchMode === 'manual' ? 'manual' : 'auto'}
                                 </span>
                               </div>
                             ))}

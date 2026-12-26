@@ -1440,6 +1440,12 @@ export interface CandidateReceiptExplanationItem {
   paymentRef: string;
   decision: 'counted' | 'not_counted';
   allocatedAmount: number;
+  allocations?: Array<{
+    kind: string;
+    semester: number;
+    allocatedAmount: number;
+    matchMode: 'auto' | 'manual';
+  }>;
   reason: string;
   allocatedNotificationId?: string;
   allocatedNotificationTitle?: string;
@@ -1999,6 +2005,7 @@ export interface NeedsAttentionFeedPayload {
     aadhaarConflicts: number;
     invalidChecksumNoCandidate: number;
     unmatchedWalkinOverdue: number;
+    overpaidOrUnallocatedReceipts: number;
     total: number;
   };
   pendingRegNoOverdue: Array<{
@@ -2054,6 +2061,21 @@ export interface NeedsAttentionFeedPayload {
     enteredMasked: string;
     enteredName: string;
     daysOld: number;
+  }>;
+  overpaidOrUnallocatedReceipts: Array<{
+    examFeeId: string;
+    receiptNo: string;
+    receiptDate: string;
+    studentId: string;
+    rollNo: string;
+    studentName: string;
+    feeHead: string;
+    feeType: string;
+    amount: number;
+    allocatedAmount: number;
+    unallocatedAmount: number;
+    classification: string;
+    reason: string;
   }>;
 }
 

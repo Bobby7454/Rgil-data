@@ -1360,6 +1360,7 @@ export function resolveStudentEffectiveSemesters(params: {
   student: StudentRecord;
   batchProgressMap: Map<string, BatchSemesterProgressRecord>;
   overrideMap: Map<string, StudentSemesterOverrideRecord>;
+  hasAnyResults?: boolean;
 }): {
   courseKey: 'LLB' | 'BALLB';
   courseLabel: string;
@@ -1369,7 +1370,7 @@ export function resolveStudentEffectiveSemesters(params: {
   overridden: boolean;
   overrideReason: string;
 } {
-  const { student, batchProgressMap, overrideMap } = params;
+  const { student, batchProgressMap, overrideMap, hasAnyResults = false } = params;
   const courseKey = courseKeyOf(student.course, student.regNo);
   const courseLabel = normProgramme(student.course, student.regNo);
   const normBatch = normalizeBatchLabel(student.batch, courseLabel, student.regNo);
@@ -1401,12 +1402,20 @@ export function resolveStudentEffectiveSemesters(params: {
     };
   }
 
+  const hasRegNo = Boolean(String(student.regNo || '').trim());
+  const hasEnteredSems = Number(student.semestersEntered) > 0;
+  const hasReadmittedSem = Number(student.readmittedSemester) >= 1;
+  const isFirstYearPendingNoHistory =
+    !hasRegNo && !hasEnteredSems && !hasReadmittedSem && !hasAnyResults;
+
+  const effectiveSemesters = isFirstYearPendingNoHistory ? [1] : batchSems;
+
   return {
     courseKey,
     courseLabel,
     normBatch,
-    batchCurrentSemester,
-    effectiveSemesters: batchSems,
+    batchCurrentSemester: batchCurrentSemester ?? (isFirstYearPendingNoHistory ? 1 : null),
+    effectiveSemesters,
     overridden: false,
     overrideReason: '',
   };
@@ -1496,10 +1505,17 @@ export function buildCandidateListsForNotification(params: {
     if (st.deleted || st.transferStatus === 'Transferred Out') continue;
     if (st.status === 'Discontinued') continue;
 
+    const stuResById = resultsByStudentKey.get(`id:${st.id}`) || [];
+    const stuResByReg = st.regNo
+      ? resultsByStudentKey.get(`reg:${st.regNo.trim().toUpperCase()}`) || []
+      : [];
+    const hasAnyResults = stuResById.length > 0 || stuResByReg.length > 0;
+
     const resolvedSem = resolveStudentEffectiveSemesters({
       student: st,
       batchProgressMap,
       overrideMap,
+      hasAnyResults,
     });
     const {
       courseKey,
