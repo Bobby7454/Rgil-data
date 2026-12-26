@@ -115,6 +115,7 @@ import {
   type RouteKey,
 } from '../utils/navigationState';
 import { mapStudentSpreadsheetRows } from '../utils/spreadsheet';
+import { makeId } from '../utils/id';
 
 export interface ReadmissionApplyItem {
   existingStudentId?: string;
@@ -1908,7 +1909,7 @@ export const RecordsProvider: React.FC<{ children: React.ReactNode }> = ({ child
       if (!cleanReg && !cleanAdm) {
         throw new Error('Provide either Register Number or Admission Number.');
       }
-      const id = cleanReg ? sanitizeId(cleanReg) : `stu_${crypto.randomUUID()}`;
+      const id = cleanReg ? sanitizeId(cleanReg) : `stu_${makeId()}`;
       const newStudent = buildStudentRecordDefaults({
         id,
         ownerId: user?.id,
