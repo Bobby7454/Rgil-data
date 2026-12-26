@@ -60,6 +60,9 @@ import type {
   ExamPaperSlot,
   ExamScheduleRecord,
   FeeAllocationTargetOption,
+  FeeMatchReviewRecord,
+  FirstYearUploadBatchRecord,
+  FirstYearUploadPreviewResult,
   IssueType,
   LastChanceRule,
   NavPage,
@@ -81,6 +84,7 @@ import type {
   SavedReadmissionOrder,
   SavedReadmissionOrderEntry,
   SharedScholarshipRulesConfig,
+  StudentIdentifierSummary,
   StudentRecord,
   StudentStatus,
   SyncLogRecord,
@@ -306,9 +310,83 @@ interface RecordsContextValue {
   };
 
   addStudent: (
-    input: Partial<StudentRecord> & { regNo: string; fullName: string; course: string; batch: string },
+    input: Partial<StudentRecord> & { regNo?: string; fullName: string; course: string; batch: string },
   ) => Promise<void>;
   updateStudent: (studentId: string, patch: Partial<StudentRecord>) => Promise<void>;
+  fetchAadhaarKeyStatus: () => Promise<boolean>;
+  fetchStudentIdentifiers: (studentId: string) => Promise<{
+    studentId: string;
+    regNo: string;
+    regNoPending: boolean;
+    admissionNo: string;
+    aadhaarMasked: string;
+    aadhaarConsentNote: string;
+    hasStoredAadhaar: boolean;
+    identifiers: StudentIdentifierSummary[];
+  }>;
+  revealStudentAadhaar: (
+    studentId: string,
+    reason: string,
+  ) => Promise<{
+    aadhaarNumber: string;
+    formatted: string;
+    masked: string;
+    last4: string;
+    consentNote: string;
+  }>;
+  deleteStudentAadhaar: (studentId: string, reason: string) => Promise<void>;
+  fetchFeeMatchReviews: (status?: string) => Promise<{
+    items: FeeMatchReviewRecord[];
+    counts: Record<string, number>;
+  }>;
+  confirmFeeMatchReview: (
+    reviewId: string,
+    input: { studentId: string; note?: string; saveAadhaarVariant?: boolean },
+  ) => Promise<{ review: FeeMatchReviewRecord; variantAdded: boolean; reconciledNotifications: number }>;
+  rejectFeeMatchReview: (reviewId: string, reason: string) => Promise<{ review: FeeMatchReviewRecord }>;
+  createStudentFromFeeReview: (
+    reviewId: string,
+    input: {
+      admissionNo: string;
+      fullName?: string;
+      fatherName?: string;
+      dob?: string;
+      gender?: string;
+      course?: string;
+      batch?: string;
+      mobile?: string;
+      aadhaarConsentNote?: string;
+    },
+  ) => Promise<{
+    student: StudentRecord;
+    review: FeeMatchReviewRecord;
+    reconciledNotifications: number;
+  }>;
+  unlinkFeeMatch: (
+    idOrReviewId: string,
+    reason?: string,
+  ) => Promise<{
+    examFeeId: string;
+    unlinkedAllocationsCount: number;
+    review: FeeMatchReviewRecord;
+  }>;
+  previewFirstYearStudents: (rows: Record<string, unknown>[]) => Promise<FirstYearUploadPreviewResult>;
+  importFirstYearStudents: (input: {
+    rows: Record<string, unknown>[];
+    fileName?: string;
+    skipInvalidAndDuplicates?: boolean;
+  }) => Promise<{
+    batchId: string;
+    importedCount: number;
+    skippedCount: number;
+    autoLinkedFeesCount: number;
+    students: StudentRecord[];
+  }>;
+  fetchFirstYearBatches: () => Promise<FirstYearUploadBatchRecord[]>;
+  undoFirstYearBatch: (
+    batchId: string,
+    reason?: string,
+  ) => Promise<{ batchId: string; removedStudentsCount: number; unlinkedFeesCount: number }>;
   setStudentDiscontinuation: (
     studentId: string,
     input: {
@@ -999,7 +1077,8 @@ function buildStudentRecordDefaults(params: {
     id: params.id,
     ownerId: ov.ownerId ?? params.ownerId,
     regNo: params.regNo,
-    admissionNo: ov.admissionNo?.trim() || `RGIL/${admissionYear}/${params.regNo.slice(-3)}`,
+    regNoPending: !params.regNo,
+    admissionNo: ov.admissionNo?.trim() || (params.regNo ? `RGIL/${admissionYear}/${params.regNo.slice(-3)}` : ''),
     fullName: params.fullName,
     course,
     batch,
@@ -1774,10 +1853,12 @@ export const RecordsProvider: React.FC<{ children: React.ReactNode }> = ({ child
     };
   }, [activeStudents, flaggedStudents.length, results]);
 
+  const refreshExamFeesRef = useRef<() => Promise<void>>(async () => {});
+
   const addStudent = useCallback(
     async (
       input: Partial<StudentRecord> & {
-        regNo: string;
+        regNo?: string;
         fullName: string;
         course: string;
         batch: string;
@@ -1788,8 +1869,12 @@ export const RecordsProvider: React.FC<{ children: React.ReactNode }> = ({ child
         showToast(err.message);
         throw err;
       }
-      const cleanReg = input.regNo.trim().replace(/\s+/g, '');
-      const id = sanitizeId(cleanReg);
+      const cleanReg = String(input.regNo || '').trim().replace(/\s+/g, '');
+      const cleanAdm = String(input.admissionNo || '').trim();
+      if (!cleanReg && !cleanAdm) {
+        throw new Error('Provide either Register Number or Admission Number.');
+      }
+      const id = cleanReg ? sanitizeId(cleanReg) : `stu_${crypto.randomUUID()}`;
       const newStudent = buildStudentRecordDefaults({
         id,
         ownerId: user?.id,
@@ -1801,13 +1886,18 @@ export const RecordsProvider: React.FC<{ children: React.ReactNode }> = ({ child
         overrides: input,
       });
 
-      const resp = await apiFetch<{ student: StudentRecord }>('/api/students', {
+      const resp = await apiFetch<{ student: StudentRecord; autoLinkedFees?: number }>('/api/students', {
         method: 'POST',
         body: JSON.stringify(newStudent),
       });
       const saved = resp.student || newStudent;
       setStudents((prev) => [saved, ...prev.filter((s) => s.id !== saved.id)]);
-      showToast(`Added ${saved.fullName} (${saved.regNo})`);
+      if (Number(resp.autoLinkedFees) > 0) {
+        void refreshExamFeesRef.current();
+      }
+      showToast(
+        `Added ${saved.fullName} (${saved.regNo || saved.admissionNo || 'Pending Reg.No'})${Number(resp.autoLinkedFees) > 0 ? ` · Linked ${resp.autoLinkedFees} fee receipt(s)` : ''}`,
+      );
     },
     [apiFetch, hasPermission, showToast, user?.id],
   );
@@ -1838,9 +1928,10 @@ export const RecordsProvider: React.FC<{ children: React.ReactNode }> = ({ child
         normalizedPatch.bloodGroup = bloodCanon(normalizedPatch.bloodGroup);
       }
       const merged: StudentRecord = { ...existing, ...normalizedPatch };
+      merged.regNoPending = !String(merged.regNo || '').trim();
       merged.flaggedIssue = deriveIssue(merged);
 
-      const resp = await apiFetch<{ student: StudentRecord }>(
+      const resp = await apiFetch<{ student: StudentRecord; autoLinkedFees?: number }>(
         `/api/students/${encodeURIComponent(existing.id)}`,
         {
           method: 'PUT',
@@ -1849,7 +1940,14 @@ export const RecordsProvider: React.FC<{ children: React.ReactNode }> = ({ child
       );
       const saved = resp.student || merged;
       setStudents((prev) => prev.map((s) => (s.id === existing.id ? saved : s)));
-      showToast('Saved changes');
+      if (Number(resp.autoLinkedFees) > 0) {
+        void refreshExamFeesRef.current();
+      }
+      showToast(
+        Number(resp.autoLinkedFees) > 0
+          ? `Saved changes · Linked ${resp.autoLinkedFees} fee receipt(s)`
+          : 'Saved changes',
+      );
     },
     [apiFetch, hasPermission, showToast, students],
   );
@@ -2127,7 +2225,10 @@ export const RecordsProvider: React.FC<{ children: React.ReactNode }> = ({ child
         return stripped.length >= 4 && !/^0+$/.test(stripped);
       };
 
-      const byReg = new Map(students.map((s) => [sanitizeId(s.regNo), s]));
+      const byId = new Map(students.map((s) => [s.id, s]));
+      const byReg = new Map(
+        students.filter((s) => Boolean(s.regNo)).map((s) => [sanitizeId(s.regNo), s]),
+      );
       const byLawcet = new Map<string, StudentRecord>();
       for (const s of students) {
         if (s.lawcetHallTicket && isUsableLawcetHt(s.lawcetHallTicket)) {
@@ -2500,7 +2601,8 @@ export const RecordsProvider: React.FC<{ children: React.ReactNode }> = ({ child
         if (existing && sanitizeId(existing.regNo) !== sanitizeId(merged.regNo)) {
           byReg.delete(sanitizeId(existing.regNo));
         }
-        byReg.set(sanitizeId(merged.regNo), merged);
+        if (merged.regNo) byReg.set(sanitizeId(merged.regNo), merged);
+        byId.set(merged.id, merged);
         if (merged.lawcetHallTicket && isUsableLawcetHt(merged.lawcetHallTicket)) {
           byLawcet.set(sanitizeId(merged.lawcetHallTicket), merged);
         }
@@ -2515,7 +2617,7 @@ export const RecordsProvider: React.FC<{ children: React.ReactNode }> = ({ child
           body: JSON.stringify({ students: toPersist }),
         });
         autoLinkedFees = Number(importRes.autoLinkedFees) || 0;
-        setStudents(Array.from(byReg.values()));
+        setStudents(Array.from(byId.values()));
         if (autoLinkedFees > 0) {
           apiFetch<{ items: ExamFeeRecord[]; lastSynced?: string | null }>('/api/exam-fees')
             .then((resp) => {
@@ -4014,6 +4116,7 @@ export const RecordsProvider: React.FC<{ children: React.ReactNode }> = ({ child
       throw err;
     }
   }, [apiFetch, invalidateNotificationCandidatesCache]);
+  refreshExamFeesRef.current = refreshExamFees;
 
   const fetchExamFeesLedger = useCallback(
     async (
@@ -5995,6 +6098,237 @@ export const RecordsProvider: React.FC<{ children: React.ReactNode }> = ({ child
     [apiFetch, showToast],
   );
 
+  const fetchAadhaarKeyStatus = useCallback(async (): Promise<boolean> => {
+    const resp = await apiFetch<{ configured: boolean }>('/api/system/aadhaar-key-status');
+    return Boolean(resp.configured);
+  }, [apiFetch]);
+
+  const fetchStudentIdentifiers = useCallback(
+    async (studentId: string) => {
+      return apiFetch<{
+        studentId: string;
+        regNo: string;
+        regNoPending: boolean;
+        admissionNo: string;
+        aadhaarMasked: string;
+        aadhaarConsentNote: string;
+        hasStoredAadhaar: boolean;
+        identifiers: StudentIdentifierSummary[];
+      }>(`/api/students/${encodeURIComponent(studentId)}/identifiers`);
+    },
+    [apiFetch],
+  );
+
+  const revealStudentAadhaar = useCallback(
+    async (studentId: string, reason: string) => {
+      return apiFetch<{
+        aadhaarNumber: string;
+        formatted: string;
+        masked: string;
+        last4: string;
+        consentNote: string;
+      }>(`/api/students/${encodeURIComponent(studentId)}/aadhaar/reveal`, {
+        method: 'POST',
+        body: JSON.stringify({ reason }),
+      });
+    },
+    [apiFetch],
+  );
+
+  const deleteStudentAadhaar = useCallback(
+    async (studentId: string, reason: string) => {
+      await apiFetch(`/api/students/${encodeURIComponent(studentId)}/aadhaar`, {
+        method: 'DELETE',
+        body: JSON.stringify({ reason }),
+      });
+      setStudents((prev) =>
+        prev.map((s) =>
+          s.id === studentId || s.regNo === studentId
+            ? { ...s, aadhaarMasked: '', aadhaarConsentNote: '' }
+            : s,
+        ),
+      );
+      showToast('Deleted stored Aadhaar data and recorded audit log.');
+    },
+    [apiFetch, showToast],
+  );
+
+  const fetchFeeMatchReviews = useCallback(
+    async (status?: string) => {
+      const qs = status && status !== 'all' ? `?status=${encodeURIComponent(status)}` : '';
+      return apiFetch<{ items: FeeMatchReviewRecord[]; counts: Record<string, number> }>(
+        `/api/fee-matches/reviews${qs}`,
+      );
+    },
+    [apiFetch],
+  );
+
+  const confirmFeeMatchReview = useCallback(
+    async (
+      reviewId: string,
+      input: { studentId: string; note?: string; saveAadhaarVariant?: boolean },
+    ) => {
+      const resp = await apiFetch<{
+        review: FeeMatchReviewRecord;
+        variantAdded: boolean;
+        reconciledNotifications: number;
+      }>(`/api/fee-matches/reviews/${encodeURIComponent(reviewId)}/confirm`, {
+        method: 'POST',
+        body: JSON.stringify(input),
+      });
+      await refreshExamFees();
+      showToast(
+        resp.variantAdded
+          ? 'Confirmed match & saved Aadhaar variant alias for future receipts.'
+          : 'Confirmed fee receipt match.',
+      );
+      return resp;
+    },
+    [apiFetch, refreshExamFees, showToast],
+  );
+
+  const rejectFeeMatchReview = useCallback(
+    async (reviewId: string, reason: string) => {
+      const resp = await apiFetch<{ review: FeeMatchReviewRecord }>(
+        `/api/fee-matches/reviews/${encodeURIComponent(reviewId)}/reject`,
+        {
+          method: 'POST',
+          body: JSON.stringify({ reason }),
+        },
+      );
+      await refreshExamFees();
+      showToast('Marked suggested match as rejected.');
+      return resp;
+    },
+    [apiFetch, refreshExamFees, showToast],
+  );
+
+  const createStudentFromFeeReview = useCallback(
+    async (
+      reviewId: string,
+      input: {
+        admissionNo: string;
+        fullName?: string;
+        fatherName?: string;
+        dob?: string;
+        gender?: string;
+        course?: string;
+        batch?: string;
+        mobile?: string;
+        aadhaarConsentNote?: string;
+      },
+    ) => {
+      const resp = await apiFetch<{
+        student: StudentRecord;
+        review: FeeMatchReviewRecord;
+        reconciledNotifications: number;
+      }>(`/api/fee-matches/reviews/${encodeURIComponent(reviewId)}/create-student`, {
+        method: 'POST',
+        body: JSON.stringify(input),
+      });
+      if (resp.student) {
+        setStudents((prev) => [resp.student, ...prev.filter((s) => s.id !== resp.student.id)]);
+      }
+      await refreshExamFees();
+      showToast(`Created student ${resp.student.fullName} and linked receipt.`);
+      return resp;
+    },
+    [apiFetch, refreshExamFees, showToast],
+  );
+
+  const unlinkFeeMatch = useCallback(
+    async (idOrReviewId: string, reason?: string) => {
+      const resp = await apiFetch<{
+        examFeeId: string;
+        unlinkedAllocationsCount: number;
+        review: FeeMatchReviewRecord;
+      }>(`/api/exam-fees/${encodeURIComponent(idOrReviewId)}/unlink`, {
+        method: 'POST',
+        body: JSON.stringify({ reason: reason || 'Unlinked from Exam Fees' }),
+      });
+      await refreshExamFees();
+      showToast('Unlinked fee receipt and moved to Review Matches.');
+      return resp;
+    },
+    [apiFetch, refreshExamFees, showToast],
+  );
+
+  const previewFirstYearStudents = useCallback(
+    async (rows: Record<string, unknown>[]) => {
+      const resp = await apiFetch<{ preview: FirstYearUploadPreviewResult }>(
+        '/api/students/first-year/preview',
+        {
+          method: 'POST',
+          body: JSON.stringify({ rows }),
+        },
+      );
+      return resp.preview;
+    },
+    [apiFetch],
+  );
+
+  const importFirstYearStudents = useCallback(
+    async (input: {
+      rows: Record<string, unknown>[];
+      fileName?: string;
+      skipInvalidAndDuplicates?: boolean;
+    }) => {
+      const resp = await apiFetch<{
+        batchId: string;
+        importedCount: number;
+        skippedCount: number;
+        autoLinkedFeesCount: number;
+        students: StudentRecord[];
+      }>('/api/students/first-year/import', {
+        method: 'POST',
+        body: JSON.stringify(input),
+      });
+      if (Array.isArray(resp.students) && resp.students.length > 0) {
+        setStudents((prev) => {
+          const map = new Map(prev.map((s) => [s.id, s]));
+          for (const st of resp.students) map.set(st.id, st);
+          return Array.from(map.values());
+        });
+      }
+      if (resp.autoLinkedFeesCount > 0) {
+        void refreshExamFees();
+      }
+      showToast(
+        `Imported ${resp.importedCount} first-year student(s)${resp.autoLinkedFeesCount > 0 ? ` · Auto-linked ${resp.autoLinkedFeesCount} fee receipt(s)` : ''}.`,
+      );
+      return resp;
+    },
+    [apiFetch, refreshExamFees, showToast],
+  );
+
+  const fetchFirstYearBatches = useCallback(async () => {
+    const resp = await apiFetch<{ batches: FirstYearUploadBatchRecord[] }>(
+      '/api/students/first-year/batches',
+    );
+    return resp.batches || [];
+  }, [apiFetch]);
+
+  const undoFirstYearBatch = useCallback(
+    async (batchId: string, reason?: string) => {
+      const resp = await apiFetch<{
+        batchId: string;
+        removedStudentsCount: number;
+        unlinkedFeesCount: number;
+      }>(`/api/students/first-year/undo/${encodeURIComponent(batchId)}`, {
+        method: 'POST',
+        body: JSON.stringify({ reason: reason || 'Undone by staff' }),
+      });
+      if (user) {
+        await loadWorkspaceData(user);
+      }
+      showToast(
+        `Undid batch: removed ${resp.removedStudentsCount} student(s), unlinked ${resp.unlinkedFeesCount} receipt(s).`,
+      );
+      return resp;
+    },
+    [apiFetch, loadWorkspaceData, showToast, user],
+  );
+
   const value: RecordsContextValue = {
     user,
     authReady,
@@ -6048,6 +6382,19 @@ export const RecordsProvider: React.FC<{ children: React.ReactNode }> = ({ child
     metrics,
     addStudent,
     updateStudent,
+    fetchAadhaarKeyStatus,
+    fetchStudentIdentifiers,
+    revealStudentAadhaar,
+    deleteStudentAadhaar,
+    fetchFeeMatchReviews,
+    confirmFeeMatchReview,
+    rejectFeeMatchReview,
+    createStudentFromFeeReview,
+    unlinkFeeMatch,
+    previewFirstYearStudents,
+    importFirstYearStudents,
+    fetchFirstYearBatches,
+    undoFirstYearBatch,
     setStudentDiscontinuation,
     reEvaluateStudentStatus,
     deleteStudent,

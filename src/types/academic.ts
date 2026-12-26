@@ -111,6 +111,8 @@ export interface StudentRecord {
   caste: string;
   subCaste: string;
   aadhaarMasked: string;
+  aadhaarConsentNote?: string;
+  regNoPending?: boolean;
   aadhaarName?: string;
   identificationMarks?: string;
   apaarId: string;
@@ -495,6 +497,11 @@ export interface ExamFeeRecord {
   deleteReason?: string;
   restoredAt?: string;
   restoredBy?: string;
+  matchStatus?: FeeMatchReviewStatus;
+  enteredIdentifierKind?: 'register_no' | 'aadhaar' | 'unknown';
+  matchConflictReason?: string;
+  matchReviewId?: string;
+  matchMethod?: string;
   syncedAt: string;
   createdAt: string;
   updatedAt: string;
@@ -1647,6 +1654,7 @@ export interface AutomationPrefsConfig {
   autoLinkFeesOnStudentSave: boolean;
   autoSyncStaleClassifications: boolean;
   dailySummaryEnabled: boolean;
+  autoLinkNameThreshold?: number;
 }
 
 export interface SharedScholarshipRulesConfig {
@@ -1754,11 +1762,125 @@ export interface DailySummaryReport {
   recentRuns: AutomationRunRecord[];
 }
 
+export type StudentIdentifierType =
+  | 'admission_no'
+  | 'register_no'
+  | 'aadhaar'
+  | 'aadhaar_variant'
+  | 'fee_counter_roll';
 
+export interface StudentIdentifierSummary {
+  id: string;
+  studentId: string;
+  type: StudentIdentifierType;
+  maskedValue: string;
+  last4: string;
+  source: string;
+  createdAt: string;
+  isPrimary: boolean;
+}
 
+export type FeeMatchReviewStatus =
+  | 'auto_linked'
+  | 'pending_review'
+  | 'conflict'
+  | 'confirmed'
+  | 'rejected'
+  | 'unmatched';
 
+export interface FeeMatchCandidateSuggestion {
+  studentId: string;
+  regNo: string;
+  admissionNo: string;
+  fullName: string;
+  fatherName: string;
+  course: string;
+  batch: string;
+  aadhaarMasked: string;
+  aadhaarDistance: number | null;
+  nameScore: number;
+  fatherScore: number;
+  courseBatchMatch: boolean;
+  reason: string;
+}
 
+export interface FeeMatchReviewRecord {
+  id: string;
+  examFeeId: string;
+  receiptId: string;
+  receiptNo: string;
+  receiptDate: string;
+  feeHead: string;
+  feeType: string;
+  amount: number;
+  enteredKind: 'register_no' | 'aadhaar' | 'unknown';
+  enteredMasked: string;
+  verhoeffValid: boolean | null;
+  studentName: string;
+  fatherName: string;
+  course: string;
+  batch: string;
+  status: FeeMatchReviewStatus;
+  matchedStudentId: string;
+  matchedStudentName?: string;
+  matchedStudentRegNo?: string;
+  matchedStudentAdmissionNo?: string;
+  matchMethod: string;
+  aadhaarDistance: number | null;
+  nameScore: number | null;
+  fatherScore: number | null;
+  courseBatchMatch: boolean | null;
+  conflictReason: string;
+  candidates: FeeMatchCandidateSuggestion[];
+  resolvedBy: string;
+  resolvedAt: string;
+  resolutionNote: string;
+  createdAt: string;
+  updatedAt: string;
+}
 
+export interface FirstYearUploadPreviewRow {
+  rowNumber: number;
+  status: 'valid' | 'error' | 'duplicate';
+  errors: string[];
+  warnings?: string[];
+  duplicateReason: string;
+  duplicateOfStudentId?: string;
+  admissionNo: string;
+  fullName: string;
+  fatherName: string;
+  dob: string;
+  gender: string;
+  aadhaarMasked: string;
+  verhoeffValid: boolean | null;
+  course: string;
+  batch: string;
+  mobile: string;
+  email: string;
+  caste: string;
+  district: string;
+  state: string;
+  pinCode: string;
+  admissionCategory?: string;
+  aadhaarConsentNote?: string;
+}
 
+export interface FirstYearUploadPreviewResult {
+  aadhaarKeyConfigured: boolean;
+  totalRows: number;
+  validCount: number;
+  errorCount: number;
+  duplicateCount: number;
+  rows: FirstYearUploadPreviewRow[];
+}
 
-
+export interface FirstYearUploadBatchRecord {
+  id: string;
+  fileName: string;
+  importedCount: number;
+  createdBy: string;
+  createdAt: string;
+  undoneAt: string | null;
+  undoneBy: string;
+  undoReason: string;
+}

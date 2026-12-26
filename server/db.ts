@@ -2,7 +2,16 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { DatabaseSync } from 'node:sqlite';
+import crypto from 'node:crypto';
 import { SUBJECT_CATALOG_SEED } from '../src/utils/examLogic.ts';
+import {
+  computeIdentifierLookupHash,
+  encryptAadhaar,
+  extractTwelveDigits,
+  isAadhaarKeyConfigured,
+  isMaskedAadhaarFormat,
+  maskAadhaar,
+} from './aadhaarCrypto.ts';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -1521,6 +1530,320 @@ db.exec(`
       generated_at TEXT NOT NULL
     );
   `);
+}
+
+// Idempotent Stage 1 Migration: Stable internal student_id identity, nullable reg_no, identifiers, fee_match_reviews, and first_year_upload_batches
+{
+  const stuCols = db.prepare('PRAGMA table_info(students)').all() as unknown as Array<{
+    name: string;
+    notnull: number;
+  }>;
+  const regCol = stuCols.find((c) => c.name === 'reg_no');
+  const colNames = new Set(stuCols.map((c) => c.name));
+  const needsStudentRebuild =
+    regCol?.notnull === 1 ||
+    !colNames.has('admission_no') ||
+    !colNames.has('aadhaar_enc') ||
+    !colNames.has('aadhaar_last4') ||
+    !colNames.has('aadhaar_hmac') ||
+    !colNames.has('aadhaar_consent_note');
+
+  const hasIdentifiersTable = Boolean(
+    db.prepare("SELECT name FROM sqlite_master WHERE type='table' AND name='identifiers'").get(),
+  );
+  const hasMatchReviewsTable = Boolean(
+    db.prepare("SELECT name FROM sqlite_master WHERE type='table' AND name='fee_match_reviews'").get(),
+  );
+  const hasFirstYearBatchesTable = Boolean(
+    db.prepare("SELECT name FROM sqlite_master WHERE type='table' AND name='first_year_upload_batches'").get(),
+  );
+
+  if (
+    DB_EXISTED_BEFORE_OPEN &&
+    (needsStudentRebuild || !hasIdentifiersTable || !hasMatchReviewsTable || !hasFirstYearBatchesTable)
+  ) {
+    try {
+      const backupDir = path.join(path.dirname(DB_FILE), 'backups');
+      fs.mkdirSync(backupDir, { recursive: true });
+      const stamp = new Date().toISOString().replace(/[:.]/g, '-');
+      const backupPath = path.join(backupDir, `rgil-pre-aadhaar-identity-${stamp}.sqlite`).replace(/'/g, "''");
+      db.exec(`VACUUM INTO '${backupPath}'`);
+    } catch (err) {
+      console.warn('Pre-identity-migration DB backup skipped:', err instanceof Error ? err.message : err);
+    }
+  }
+
+  if (needsStudentRebuild) {
+    db.exec('PRAGMA foreign_keys = OFF;');
+    db.exec('BEGIN IMMEDIATE');
+    try {
+      const hasAdmCol = colNames.has('admission_no');
+      const hasEncCol = colNames.has('aadhaar_enc');
+      const hasLast4Col = colNames.has('aadhaar_last4');
+      const hasHmacCol = colNames.has('aadhaar_hmac');
+      const hasConsentCol = colNames.has('aadhaar_consent_note');
+      db.exec(`
+        CREATE TABLE students_identity_mig (
+          id TEXT PRIMARY KEY,
+          reg_no TEXT DEFAULT NULL,
+          admission_no TEXT NOT NULL DEFAULT '',
+          aadhaar_enc TEXT NOT NULL DEFAULT '',
+          aadhaar_last4 TEXT NOT NULL DEFAULT '',
+          aadhaar_hmac TEXT NOT NULL DEFAULT '',
+          aadhaar_consent_note TEXT NOT NULL DEFAULT '',
+          course TEXT NOT NULL,
+          batch TEXT NOT NULL,
+          status TEXT NOT NULL,
+          deleted INTEGER NOT NULL DEFAULT 0,
+          data_json TEXT NOT NULL,
+          owner_id TEXT,
+          created_at TEXT NOT NULL,
+          updated_at TEXT NOT NULL
+        );
+        INSERT INTO students_identity_mig (
+          id, reg_no, admission_no, aadhaar_enc, aadhaar_last4, aadhaar_hmac, aadhaar_consent_note,
+          course, batch, status, deleted, data_json, owner_id, created_at, updated_at
+        )
+        SELECT
+          id,
+          CASE WHEN TRIM(COALESCE(reg_no, '')) = '' THEN NULL ELSE TRIM(reg_no) END,
+          ${hasAdmCol ? "COALESCE(admission_no, '')" : "''"},
+          ${hasEncCol ? "COALESCE(aadhaar_enc, '')" : "''"},
+          ${hasLast4Col ? "COALESCE(aadhaar_last4, '')" : "''"},
+          ${hasHmacCol ? "COALESCE(aadhaar_hmac, '')" : "''"},
+          ${hasConsentCol ? "COALESCE(aadhaar_consent_note, '')" : "''"},
+          course, batch, status, deleted, data_json, owner_id, created_at, updated_at
+        FROM students;
+        DROP TABLE students;
+        ALTER TABLE students_identity_mig RENAME TO students;
+      `);
+      db.exec('COMMIT');
+    } catch (err) {
+      try {
+        db.exec('ROLLBACK');
+      } catch {
+        // ignore
+      }
+      throw err;
+    } finally {
+      db.exec('PRAGMA foreign_keys = ON;');
+    }
+  }
+
+  db.exec(`
+    CREATE INDEX IF NOT EXISTS idx_students_reg_no ON students(reg_no);
+    CREATE INDEX IF NOT EXISTS idx_students_admission_no ON students(admission_no);
+    CREATE INDEX IF NOT EXISTS idx_students_aadhaar_hmac ON students(aadhaar_hmac);
+    CREATE INDEX IF NOT EXISTS idx_students_deleted ON students(deleted);
+    CREATE INDEX IF NOT EXISTS idx_students_deleted_course_batch ON students(deleted, course, batch);
+    CREATE INDEX IF NOT EXISTS idx_students_deleted_status ON students(deleted, status);
+
+    CREATE TABLE IF NOT EXISTS identifiers (
+      id TEXT PRIMARY KEY,
+      student_id TEXT NOT NULL,
+      type TEXT NOT NULL CHECK(type IN ('admission_no', 'register_no', 'aadhaar', 'aadhaar_variant', 'fee_counter_roll')),
+      lookup_hash TEXT NOT NULL,
+      value_enc TEXT NOT NULL DEFAULT '',
+      last4 TEXT NOT NULL DEFAULT '',
+      source TEXT NOT NULL DEFAULT 'system',
+      created_at TEXT NOT NULL,
+      is_primary INTEGER NOT NULL DEFAULT 0,
+      UNIQUE(type, lookup_hash),
+      FOREIGN KEY (student_id) REFERENCES students(id) ON DELETE CASCADE
+    );
+
+    CREATE INDEX IF NOT EXISTS idx_identifiers_student_id ON identifiers(student_id);
+    CREATE INDEX IF NOT EXISTS idx_identifiers_lookup ON identifiers(type, lookup_hash);
+
+    CREATE TABLE IF NOT EXISTS fee_match_reviews (
+      id TEXT PRIMARY KEY,
+      exam_fee_id TEXT NOT NULL UNIQUE,
+      receipt_id TEXT NOT NULL DEFAULT '',
+      receipt_no TEXT NOT NULL DEFAULT '',
+      receipt_date TEXT NOT NULL DEFAULT '',
+      fee_head TEXT NOT NULL DEFAULT '',
+      fee_type TEXT NOT NULL DEFAULT '',
+      amount REAL NOT NULL DEFAULT 0,
+      entered_kind TEXT NOT NULL DEFAULT 'unknown',
+      entered_masked TEXT NOT NULL DEFAULT '',
+      entered_value_enc TEXT NOT NULL DEFAULT '',
+      entered_value_hmac TEXT NOT NULL DEFAULT '',
+      verhoeff_valid INTEGER,
+      student_name TEXT NOT NULL DEFAULT '',
+      father_name TEXT NOT NULL DEFAULT '',
+      course TEXT NOT NULL DEFAULT '',
+      batch TEXT NOT NULL DEFAULT '',
+      status TEXT NOT NULL DEFAULT 'pending_review' CHECK(status IN ('auto_linked', 'pending_review', 'conflict', 'confirmed', 'rejected', 'unmatched')),
+      matched_student_id TEXT NOT NULL DEFAULT '',
+      match_method TEXT NOT NULL DEFAULT '',
+      aadhaar_distance INTEGER,
+      name_score REAL,
+      father_score REAL,
+      course_batch_match INTEGER,
+      conflict_reason TEXT NOT NULL DEFAULT '',
+      candidates_json TEXT NOT NULL DEFAULT '[]',
+      resolved_by TEXT NOT NULL DEFAULT '',
+      resolved_at TEXT NOT NULL DEFAULT '',
+      resolution_note TEXT NOT NULL DEFAULT '',
+      created_at TEXT NOT NULL,
+      updated_at TEXT NOT NULL,
+      FOREIGN KEY (exam_fee_id) REFERENCES exam_fees(id) ON DELETE CASCADE
+    );
+
+    CREATE INDEX IF NOT EXISTS idx_fee_match_reviews_status ON fee_match_reviews(status, updated_at DESC);
+    CREATE INDEX IF NOT EXISTS idx_fee_match_reviews_student ON fee_match_reviews(matched_student_id);
+
+    CREATE TABLE IF NOT EXISTS first_year_upload_batches (
+      id TEXT PRIMARY KEY,
+      file_name TEXT NOT NULL DEFAULT '',
+      imported_count INTEGER NOT NULL DEFAULT 0,
+      student_ids_json TEXT NOT NULL DEFAULT '[]',
+      created_by TEXT NOT NULL DEFAULT '',
+      created_at TEXT NOT NULL,
+      undone_at TEXT DEFAULT NULL,
+      undone_by TEXT NOT NULL DEFAULT '',
+      undo_reason TEXT NOT NULL DEFAULT ''
+    );
+
+    CREATE INDEX IF NOT EXISTS idx_first_year_batches_created ON first_year_upload_batches(created_at DESC);
+  `);
+
+  // Idempotent backfill of existing students into identifiers & encrypted Aadhaar (never fails startup if AADHAAR_KEY is unset)
+  const existingStudents = db
+    .prepare('SELECT id, reg_no, admission_no, aadhaar_enc, aadhaar_last4, aadhaar_hmac, data_json, created_at FROM students')
+    .all() as unknown as Array<{
+    id: string;
+    reg_no: string | null;
+    admission_no: string;
+    aadhaar_enc: string;
+    aadhaar_last4: string;
+    aadhaar_hmac: string;
+    data_json: string;
+    created_at: string;
+  }>;
+
+  const insertIdentifierStmt = db.prepare(`
+    INSERT INTO identifiers (id, student_id, type, lookup_hash, value_enc, last4, source, created_at, is_primary)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+    ON CONFLICT(type, lookup_hash) DO NOTHING
+  `);
+  const updateStuColsStmt = db.prepare(`
+    UPDATE students
+    SET admission_no = ?, aadhaar_enc = ?, aadhaar_last4 = ?, aadhaar_hmac = ?, data_json = ?
+    WHERE id = ?
+  `);
+
+  const keyReady = isAadhaarKeyConfigured();
+  const nowIso = new Date().toISOString();
+  db.exec('BEGIN IMMEDIATE');
+  try {
+    for (const s of existingStudents) {
+      let parsed: Record<string, unknown> = {};
+      try {
+        parsed = JSON.parse(s.data_json) as Record<string, unknown>;
+      } catch {
+        parsed = {};
+      }
+      const regNo = String(s.reg_no || '').trim();
+      const admissionNo = String(s.admission_no || parsed.admissionNo || '').trim();
+      let aadhaarEnc = String(s.aadhaar_enc || '');
+      let aadhaarLast4 = String(s.aadhaar_last4 || '');
+      let aadhaarHmac = String(s.aadhaar_hmac || '');
+      let jsonDirty = false;
+
+      if (regNo) {
+        const regHash = computeIdentifierLookupHash('register_no', regNo);
+        if (regHash) {
+          insertIdentifierStmt.run(
+            `id_${crypto.randomUUID()}`,
+            s.id,
+            'register_no',
+            regHash,
+            '',
+            regNo.slice(-4),
+            'migration',
+            s.created_at || nowIso,
+            1,
+          );
+        }
+      }
+
+      if (admissionNo) {
+        const admHash = computeIdentifierLookupHash('admission_no', admissionNo);
+        if (admHash) {
+          insertIdentifierStmt.run(
+            `id_${crypto.randomUUID()}`,
+            s.id,
+            'admission_no',
+            admHash,
+            '',
+            admissionNo.slice(-4),
+            'migration',
+            s.created_at || nowIso,
+            regNo ? 0 : 1,
+          );
+        }
+      }
+
+      const rawAadhaarField = String(parsed.aadhaarMasked || '').trim();
+      const rawDigits = !isMaskedAadhaarFormat(rawAadhaarField) ? extractTwelveDigits(rawAadhaarField) : '';
+      if (rawDigits && keyReady) {
+        if (!aadhaarEnc) aadhaarEnc = encryptAadhaar(rawDigits);
+        aadhaarLast4 = rawDigits.slice(-4);
+        aadhaarHmac = computeIdentifierLookupHash('aadhaar', rawDigits);
+        insertIdentifierStmt.run(
+          `id_${crypto.randomUUID()}`,
+          s.id,
+          'aadhaar',
+          aadhaarHmac,
+          aadhaarEnc,
+          aadhaarLast4,
+          'migration',
+          s.created_at || nowIso,
+          0,
+        );
+        parsed.aadhaarMasked = maskAadhaar(rawDigits);
+        jsonDirty = true;
+      } else if (aadhaarHmac && keyReady) {
+        insertIdentifierStmt.run(
+          `id_${crypto.randomUUID()}`,
+          s.id,
+          'aadhaar',
+          aadhaarHmac,
+          aadhaarEnc,
+          aadhaarLast4,
+          'migration',
+          s.created_at || nowIso,
+          0,
+        );
+      }
+
+      if (
+        admissionNo !== String(s.admission_no || '') ||
+        aadhaarEnc !== String(s.aadhaar_enc || '') ||
+        aadhaarLast4 !== String(s.aadhaar_last4 || '') ||
+        aadhaarHmac !== String(s.aadhaar_hmac || '') ||
+        jsonDirty
+      ) {
+        updateStuColsStmt.run(
+          admissionNo,
+          aadhaarEnc,
+          aadhaarLast4,
+          aadhaarHmac,
+          JSON.stringify(parsed),
+          s.id,
+        );
+      }
+    }
+    db.exec('COMMIT');
+  } catch (err) {
+    try {
+      db.exec('ROLLBACK');
+    } catch {
+      // ignore
+    }
+    throw err;
+  }
 }
 
 // Idempotent paper_catalog seed (preserves existing staff configuration such as counts_for_fee)

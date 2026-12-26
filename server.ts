@@ -35,6 +35,25 @@ import {
 } from './server/auth.ts';
 import { DB_PATH_RESOLVED, db, runInTransaction, writeAuditLog } from './server/db.ts';
 import {
+  extractTwelveDigits,
+  isAadhaarKeyConfigured,
+  isMaskedAadhaarFormat,
+  maskAadhaar,
+  redactAadhaarInString,
+} from './server/aadhaarCrypto.ts';
+import {
+  deleteStudentAadhaar,
+  getStudentIdentifiersMasked,
+  importFirstYearStudents,
+  listFirstYearUploadBatches,
+  previewFirstYearStudents,
+  reconcileWaitingAadhaarFeeReviews,
+  revealStudentAadhaar,
+  syncStudentIdentifiers,
+  undoFirstYearUploadBatch,
+  type FirstYearRawInputRow,
+} from './server/studentIdentity.ts';
+import {
   isStudentVerifiedInOrderEntries,
   verifyReadmissionOrderDocument,
 } from './server/orderVerifier.ts';
@@ -175,21 +194,46 @@ function parseBool(val: unknown, fallback = false): boolean {
 const VALID_STUDENT_STATUSES = new Set(['Final', 'Provisional', 'Arrears', 'Discontinued']);
 const VALID_RESULT_STATUSES = new Set(['Pass', 'Fail', 'AB']);
 
+function extractRawAadhaarInput(raw: Record<string, unknown> | undefined | null): string {
+  if (!raw || typeof raw !== 'object') return '';
+  const candidates = [raw.aadhaarNumber, raw.aadhaar, raw.aadhaarNo, raw.aadhaarMasked];
+  for (const c of candidates) {
+    const s = String(c ?? '').trim();
+    if (!s || isMaskedAadhaarFormat(s)) continue;
+    const digits = extractTwelveDigits(s);
+    if (digits) return digits;
+    if (/^\d{8,14}$/.test(s.replace(/\s+/g, ''))) return s.replace(/\s+/g, '');
+  }
+  return '';
+}
+
 function sanitizeStudentRecord(raw: Record<string, unknown>, actorId: string): Record<string, unknown> {
   const regNo = truncateStr(raw.regNo, 32);
+  const admissionNo = truncateStr(raw.admissionNo, 40);
   const fullName = truncateStr(raw.fullName, 120);
-  if (!regNo || !fullName) {
-    throw new Error('Student record requires both regNo and fullName.');
+  if ((!regNo && !admissionNo) || !fullName) {
+    throw new Error('Student record requires fullName and either regNo or admissionNo.');
   }
-  const id = sanitizeId(raw.id || regNo);
+  const id = raw.id
+    ? sanitizeId(raw.id)
+    : regNo
+      ? sanitizeId(regNo)
+      : `stu_${crypto.randomUUID()}`;
   const statusRaw = truncateStr(raw.status, 24);
   const status = VALID_STUDENT_STATUSES.has(statusRaw) ? statusRaw : 'Provisional';
+  const rawAadhaarField = truncateStr(raw.aadhaarNumber ?? raw.aadhaar ?? raw.aadhaarMasked, 32);
+  const maskedAadhaarVal = rawAadhaarField
+    ? isMaskedAadhaarFormat(rawAadhaarField)
+      ? rawAadhaarField
+      : maskAadhaar(rawAadhaarField)
+    : '';
 
   return {
     id,
     ownerId: truncateStr(raw.ownerId || actorId, 64),
     regNo,
-    admissionNo: truncateStr(raw.admissionNo, 40),
+    regNoPending: !regNo,
+    admissionNo,
     fullName,
     course: truncateStr(raw.course || 'LL.B. (3-Year)', 60),
     batch: truncateStr(raw.batch || '2024–27', 32),
@@ -234,8 +278,9 @@ function sanitizeStudentRecord(raw: Record<string, unknown>, actorId: string): R
     bloodGroup: truncateStr(raw.bloodGroup, 16),
     caste: truncateStr(raw.caste, 32),
     subCaste: truncateStr(raw.subCaste, 60),
-    aadhaarMasked: truncateStr(raw.aadhaarMasked, 32),
+    aadhaarMasked: maskedAadhaarVal,
     aadhaarName: truncateStr(raw.aadhaarName, 120),
+    aadhaarConsentNote: truncateStr(raw.aadhaarConsentNote, 240),
     identificationMarks: truncateStr(raw.identificationMarks, 240),
     apaarId: truncateStr(raw.apaarId, 32),
     fatherName: truncateStr(raw.fatherName, 120),
@@ -329,13 +374,23 @@ function sanitizeResultRecord(raw: Record<string, unknown>, actorId: string): Re
   };
 }
 
-function upsertStudentRow(record: Record<string, unknown>, actorId: string): void {
+function upsertStudentRow(
+  record: Record<string, unknown>,
+  actorId: string,
+  opts?: { rawAadhaar?: string; source?: string },
+): void {
   const now = new Date().toISOString();
+  const cleanRegNo = String(record.regNo || '').trim();
+  const cleanAdmissionNo = String(record.admissionNo || '').trim();
+  record.regNo = cleanRegNo;
+  record.regNoPending = !cleanRegNo;
+
   db.prepare(`
-    INSERT INTO students (id, reg_no, course, batch, status, deleted, data_json, owner_id, created_at, updated_at)
-    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    INSERT INTO students (id, reg_no, admission_no, course, batch, status, deleted, data_json, owner_id, created_at, updated_at)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     ON CONFLICT(id) DO UPDATE SET
       reg_no = excluded.reg_no,
+      admission_no = excluded.admission_no,
       course = excluded.course,
       batch = excluded.batch,
       status = excluded.status,
@@ -344,7 +399,8 @@ function upsertStudentRow(record: Record<string, unknown>, actorId: string): voi
       updated_at = excluded.updated_at
   `).run(
     String(record.id),
-    String(record.regNo),
+    cleanRegNo ? cleanRegNo : null,
+    cleanAdmissionNo,
     String(record.course),
     String(record.batch),
     String(record.status),
@@ -354,6 +410,24 @@ function upsertStudentRow(record: Record<string, unknown>, actorId: string): voi
     now,
     now,
   );
+
+  if (!record.deleted) {
+    const synced = syncStudentIdentifiers({
+      studentId: String(record.id),
+      regNo: cleanRegNo,
+      admissionNo: cleanAdmissionNo,
+      rawAadhaar: opts?.rawAadhaar,
+      aadhaarConsentNote: String(record.aadhaarConsentNote || ''),
+      source: opts?.source || 'student_upsert',
+    });
+    if (synced.aadhaarMasked && record.aadhaarMasked !== synced.aadhaarMasked) {
+      record.aadhaarMasked = synced.aadhaarMasked;
+      db.prepare('UPDATE students SET data_json = ? WHERE id = ?').run(
+        JSON.stringify(record),
+        String(record.id),
+      );
+    }
+  }
 }
 
 function upsertResultRow(record: Record<string, unknown>, actorId: string): void {
@@ -546,6 +620,7 @@ function reconcileCohortDiscontinuations(
     }
 
     if (!cohort || cohort.completedSemester <= 0) continue;
+    if (!regNo && stuPapers.length === 0) continue;
 
     const hasBeenAknuSynced = /synced from aknu|discontinued check/i.test(
       String(s.lastSynced || ''),
@@ -1891,6 +1966,12 @@ async function startServer(): Promise<void> {
 
     const studentsList = stuRows.map((r) => {
       const parsed = JSON.parse(r.data_json) as Record<string, unknown>;
+      const regVal = String(parsed.regNo || '').trim();
+      parsed.regNo = regVal;
+      parsed.regNoPending = !regVal;
+      if (parsed.aadhaarMasked && !isMaskedAadhaarFormat(parsed.aadhaarMasked)) {
+        parsed.aadhaarMasked = maskAadhaar(parsed.aadhaarMasked);
+      }
       const photoVer = photoVersionByStudentId.get(r.id);
       if (photoVer) {
         parsed.passportPhotoUrl = `/api/students/${encodeURIComponent(r.id)}/photo?v=${photoVer}`;
@@ -2191,15 +2272,16 @@ async function startServer(): Promise<void> {
       }
 
       const row = db
-        .prepare('SELECT id, reg_no, data_json FROM students WHERE (id = ? OR reg_no = ?) AND deleted = 0 LIMIT 1')
-        .get(rawId, rawId) as unknown as { id: string; reg_no: string; data_json: string } | undefined;
+        .prepare('SELECT id, reg_no, admission_no, data_json FROM students WHERE (id = ? OR reg_no = ?) AND deleted = 0 LIMIT 1')
+        .get(rawId, rawId) as unknown as { id: string; reg_no: string | null; admission_no: string; data_json: string } | undefined;
       if (!row) {
         res.status(404).json({ ok: false, error: 'Student record not found.' });
         return;
       }
 
+      const photoRegLabel = String(row.reg_no || '').trim();
       const body = (req.body || {}) as { fileName?: string; dataBase64?: string };
-      const fileName = sanitizeUploadFileName(body.fileName) || `${row.reg_no}.jpg`;
+      const fileName = sanitizeUploadFileName(body.fileName) || `${photoRegLabel || row.admission_no || row.id}.jpg`;
       const buf = decodeBase64Image(body.dataBase64);
       if (!buf || buf.length === 0) {
         res.status(400).json({ ok: false, error: 'Empty or invalid image payload.' });
@@ -2233,7 +2315,7 @@ async function startServer(): Promise<void> {
             photo_blob = excluded.photo_blob,
             uploaded_by = excluded.uploaded_by,
             updated_at = excluded.updated_at
-        `).run(row.id, row.reg_no, fileName, verifiedMime, buf.length, sha256, buf, actor.username, now);
+        `).run(row.id, photoRegLabel, fileName, verifiedMime, buf.length, sha256, buf, actor.username, now);
 
         const parsed = JSON.parse(row.data_json) as Record<string, unknown>;
         parsed.passportPhotoUrl = photoUrl;
@@ -2248,13 +2330,13 @@ async function startServer(): Promise<void> {
           actorUsername: actor.username,
           actorRole: actor.role,
           action: 'STUDENT_PHOTO_UPDATED',
-          target: row.reg_no,
+          target: photoRegLabel || row.admission_no || row.id,
           details: `Uploaded passport photograph (${fileName}, ${Math.round(buf.length / 1024)} KB).`,
           ipAddress: extractClientIp(req),
         });
       });
 
-      res.json({ ok: true, studentId: row.id, regNo: row.reg_no, photoUrl });
+      res.json({ ok: true, studentId: row.id, regNo: photoRegLabel, photoUrl });
     },
   );
 
@@ -2329,30 +2411,38 @@ async function startServer(): Promise<void> {
   app.post('/api/students', requireAuth, requirePermission('canAdd'), (req: AuthenticatedRequest, res: Response) => {
     const actor = req.authUser!;
     try {
-      const sanitized = sanitizeStudentRecord(
-        { ...((req.body || {}) as Record<string, unknown>), deleted: false },
-        actor.id,
-      );
+      const rawBody = (req.body || {}) as Record<string, unknown>;
+      const rawAadhaar = extractRawAadhaarInput(rawBody);
+      const sanitized = sanitizeStudentRecord({ ...rawBody, deleted: false }, actor.id);
       runInTransaction(() => {
-        upsertStudentRow(sanitized, actor.id);
+        upsertStudentRow(sanitized, actor.id, { rawAadhaar, source: 'manual_add' });
         writeAuditLog({
           actorId: actor.id,
           actorUsername: actor.username,
           actorRole: actor.role,
           action: 'STUDENT_ADDED',
-          target: String(sanitized.regNo),
+          target: String(sanitized.regNo || sanitized.admissionNo || sanitized.id),
           details: `Added student ${String(sanitized.fullName)} (${String(sanitized.course)} · ${String(sanitized.batch)}).`,
           ipAddress: extractClientIp(req),
         });
       });
       let autoLinkedFees = 0;
       try {
-        if (getAutomationSettings().prefs.autoLinkFeesOnStudentSave) {
-          autoLinkedFees = autoLinkUnmatchedFeesToStudents({
-            triggerSource: 'student_add',
+        const settings = getAutomationSettings();
+        if (settings.prefs.autoLinkFeesOnStudentSave) {
+          if (sanitized.regNo) {
+            autoLinkedFees += autoLinkUnmatchedFeesToStudents({
+              triggerSource: 'student_add',
+              actorUsername: actor.username,
+              onlyRegNos: [String(sanitized.regNo)],
+              ipAddress: extractClientIp(req),
+            }).linkedCount;
+          }
+          autoLinkedFees += reconcileWaitingAadhaarFeeReviews({
+            studentIds: [String(sanitized.id)],
             actorUsername: actor.username,
-            onlyRegNos: [String(sanitized.regNo || '')],
             ipAddress: extractClientIp(req),
+            autoLinkNameThreshold: settings.prefs.autoLinkNameThreshold,
           }).linkedCount;
         }
       } catch {
@@ -2360,7 +2450,10 @@ async function startServer(): Promise<void> {
       }
       res.status(201).json({ ok: true, student: sanitized, autoLinkedFees });
     } catch (err) {
-      res.status(400).json({ ok: false, error: err instanceof Error ? err.message : 'Invalid student payload.' });
+      res.status(400).json({
+        ok: false,
+        error: redactAadhaarInString(err instanceof Error ? err.message : 'Invalid student payload.'),
+      });
     }
   });
 
@@ -2412,8 +2505,10 @@ async function startServer(): Promise<void> {
         .get(targetId) as unknown as { deleted: number; status: string } | undefined;
       // Prevent bypassing canDelete permission by toggling `deleted` via edit route
       const preservedDeleted = existingRow ? existingRow.deleted === 1 : false;
+      const rawBody = (req.body || {}) as Record<string, unknown>;
+      const rawAadhaar = extractRawAadhaarInput(rawBody);
       const payload = {
-        ...((req.body || {}) as Record<string, unknown>),
+        ...rawBody,
         id: targetId,
         deleted: preservedDeleted,
       };
@@ -2426,7 +2521,7 @@ async function startServer(): Promise<void> {
           actorUsername: actor.username,
           actorRole: actor.role,
           action: 'DISCONTINUED_MANUAL_EDIT_BLOCKED',
-          target: String(sanitized.regNo || targetId),
+          target: String(sanitized.regNo || sanitized.admissionNo || targetId),
           details: `Blocked manual attempt to change Discontinued student ${String(sanitized.fullName)} to ${String(sanitized.status)}.`,
           ipAddress: extractClientIp(req),
         });
@@ -2439,25 +2534,34 @@ async function startServer(): Promise<void> {
       }
 
       runInTransaction(() => {
-        upsertStudentRow(sanitized, actor.id);
+        upsertStudentRow(sanitized, actor.id, { rawAadhaar, source: 'manual_edit' });
         writeAuditLog({
           actorId: actor.id,
           actorUsername: actor.username,
           actorRole: actor.role,
           action: 'STUDENT_UPDATED',
-          target: String(sanitized.regNo),
+          target: String(sanitized.regNo || sanitized.admissionNo || targetId),
           details: `Updated student ${String(sanitized.fullName)} (status=${String(sanitized.status)}).`,
           ipAddress: extractClientIp(req),
         });
       });
       let autoLinkedFees = 0;
       try {
-        if (getAutomationSettings().prefs.autoLinkFeesOnStudentSave) {
-          autoLinkedFees = autoLinkUnmatchedFeesToStudents({
-            triggerSource: 'student_update',
+        const settings = getAutomationSettings();
+        if (settings.prefs.autoLinkFeesOnStudentSave) {
+          if (sanitized.regNo) {
+            autoLinkedFees += autoLinkUnmatchedFeesToStudents({
+              triggerSource: 'student_update',
+              actorUsername: actor.username,
+              onlyRegNos: [String(sanitized.regNo)],
+              ipAddress: extractClientIp(req),
+            }).linkedCount;
+          }
+          autoLinkedFees += reconcileWaitingAadhaarFeeReviews({
+            studentIds: [String(sanitized.id)],
             actorUsername: actor.username,
-            onlyRegNos: [String(sanitized.regNo || '')],
             ipAddress: extractClientIp(req),
+            autoLinkNameThreshold: settings.prefs.autoLinkNameThreshold,
           }).linkedCount;
         }
       } catch {
@@ -2465,7 +2569,10 @@ async function startServer(): Promise<void> {
       }
       res.json({ ok: true, student: sanitized, autoLinkedFees });
     } catch (err) {
-      res.status(400).json({ ok: false, error: err instanceof Error ? err.message : 'Invalid student update.' });
+      res.status(400).json({
+        ok: false,
+        error: redactAadhaarInString(err instanceof Error ? err.message : 'Invalid student update.'),
+      });
     }
   });
 
@@ -2511,12 +2618,11 @@ async function startServer(): Promise<void> {
       return;
     }
     try {
-      const sanitizedList = body.students.map((item) =>
+      const rawItems = body.students.map((item) => (item || {}) as Record<string, unknown>);
+      const rawAadhaars = rawItems.map((item) => extractRawAadhaarInput(item));
+      const sanitizedList = rawItems.map((item) =>
         preserveLockedDiscontinuedFields(
-          sanitizeStudentRecord(
-            { ...((item || {}) as Record<string, unknown>), deleted: false },
-            actor.id,
-          ),
+          sanitizeStudentRecord({ ...item, deleted: false }, actor.id),
         ),
       );
       const beforeById = new Map<string, Record<string, unknown>>();
@@ -2533,9 +2639,9 @@ async function startServer(): Promise<void> {
       }
       const batchReason = truncateStr(body.reason || 'Data correction / standardization', 240);
       runInTransaction(() => {
-        for (const s of sanitizedList) {
-          upsertStudentRow(s, actor.id);
-        }
+        sanitizedList.forEach((s, idx) => {
+          upsertStudentRow(s, actor.id, { rawAadhaar: rawAadhaars[idx], source: 'batch_edit' });
+        });
         writeAuditLog({
           actorId: actor.id,
           actorUsername: actor.username,
@@ -2555,7 +2661,7 @@ async function startServer(): Promise<void> {
           journalItems.push({
             entityType: 'student',
             entityId: String(s.id),
-            entityLabel: `${String(s.regNo || '')} · ${String(s.fullName || '')}`,
+            entityLabel: `${String(s.regNo || s.admissionNo || '')} · ${String(s.fullName || '')}`,
             actionLabel: batchReason,
             beforeData: prev,
             afterData: s,
@@ -2578,7 +2684,10 @@ async function startServer(): Promise<void> {
       }
       res.json({ ok: true, count: sanitizedList.length, automationRunId });
     } catch (err) {
-      res.status(400).json({ ok: false, error: err instanceof Error ? err.message : 'Batch edit failed.' });
+      res.status(400).json({
+        ok: false,
+        error: redactAadhaarInString(err instanceof Error ? err.message : 'Batch edit failed.'),
+      });
     }
   });
 
@@ -2594,15 +2703,15 @@ async function startServer(): Promise<void> {
       return;
     }
     try {
-      const sanitizedList = body.students.map((item) =>
-        preserveLockedDiscontinuedFields(
-          sanitizeStudentRecord((item || {}) as Record<string, unknown>, actor.id),
-        ),
+      const rawItems = body.students.map((item) => (item || {}) as Record<string, unknown>);
+      const rawAadhaars = rawItems.map((item) => extractRawAadhaarInput(item));
+      const sanitizedList = rawItems.map((item) =>
+        preserveLockedDiscontinuedFields(sanitizeStudentRecord(item, actor.id)),
       );
       runInTransaction(() => {
-        for (const s of sanitizedList) {
-          upsertStudentRow(s, actor.id);
-        }
+        sanitizedList.forEach((s, idx) => {
+          upsertStudentRow(s, actor.id, { rawAadhaar: rawAadhaars[idx], source: 'bulk_import' });
+        });
         writeAuditLog({
           actorId: actor.id,
           actorUsername: actor.username,
@@ -2615,12 +2724,19 @@ async function startServer(): Promise<void> {
       });
       let autoLinkedFees = 0;
       try {
-        if (getAutomationSettings().prefs.autoLinkFeesOnStudentSave) {
-          autoLinkedFees = autoLinkUnmatchedFeesToStudents({
+        const settings = getAutomationSettings();
+        if (settings.prefs.autoLinkFeesOnStudentSave) {
+          autoLinkedFees += autoLinkUnmatchedFeesToStudents({
             triggerSource: 'student_bulk_import',
             actorUsername: actor.username,
             onlyRegNos: sanitizedList.map((s) => String(s.regNo || '')).filter(Boolean),
             ipAddress: extractClientIp(req),
+          }).linkedCount;
+          autoLinkedFees += reconcileWaitingAadhaarFeeReviews({
+            studentIds: sanitizedList.map((s) => String(s.id)),
+            actorUsername: actor.username,
+            ipAddress: extractClientIp(req),
+            autoLinkNameThreshold: settings.prefs.autoLinkNameThreshold,
           }).linkedCount;
         }
       } catch {
@@ -2628,7 +2744,177 @@ async function startServer(): Promise<void> {
       }
       res.json({ ok: true, count: sanitizedList.length, autoLinkedFees });
     } catch (err) {
-      res.status(400).json({ ok: false, error: err instanceof Error ? err.message : 'Bulk student import failed.' });
+      res.status(400).json({
+        ok: false,
+        error: redactAadhaarInString(err instanceof Error ? err.message : 'Bulk student import failed.'),
+      });
+    }
+  });
+
+  // --- Stage 1 Identity, Aadhaar & First-Year Bulk Upload Routes ---
+
+  app.get('/api/system/aadhaar-key-status', requireAuth, requirePermission('canView'), (_req: Request, res: Response) => {
+    res.json({ ok: true, configured: isAadhaarKeyConfigured() });
+  });
+
+  app.get('/api/students/:id/identifiers', requireAuth, requirePermission('canView'), (req: AuthenticatedRequest, res: Response) => {
+    const rawId = String(req.params.id || '').trim();
+    if (!SAFE_ID_REGEX.test(rawId)) {
+      res.status(400).json({ ok: false, error: 'Invalid student ID.' });
+      return;
+    }
+    const summary = getStudentIdentifiersMasked(rawId);
+    if (!summary) {
+      res.status(404).json({ ok: false, error: 'Student not found.' });
+      return;
+    }
+    res.json({ ok: true, ...summary });
+  });
+
+  app.post('/api/students/:id/aadhaar/reveal', requireAuth, (req: AuthenticatedRequest, res: Response) => {
+    const actor = req.authUser!;
+    const rawId = String(req.params.id || '').trim();
+    if (!SAFE_ID_REGEX.test(rawId)) {
+      res.status(400).json({ ok: false, error: 'Invalid student ID.' });
+      return;
+    }
+    try {
+      const body = (req.body || {}) as { reason?: string };
+      const revealed = revealStudentAadhaar({
+        studentId: rawId,
+        reason: typeof body.reason === 'string' ? body.reason : '',
+        actor,
+        ipAddress: extractClientIp(req),
+      });
+      res.json({ ok: true, ...revealed });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Failed to reveal Aadhaar.';
+      const status = msg.startsWith('FORBIDDEN:')
+        ? 403
+        : msg.startsWith('NOT_FOUND:')
+          ? 404
+          : 400;
+      res.status(status).json({
+        ok: false,
+        error: redactAadhaarInString(msg.replace(/^(FORBIDDEN|NOT_FOUND|BAD_REQUEST):\s*/, '')),
+      });
+    }
+  });
+
+  app.delete('/api/students/:id/aadhaar', requireAuth, requirePermission('canEdit'), (req: AuthenticatedRequest, res: Response) => {
+    const actor = req.authUser!;
+    const rawId = String(req.params.id || '').trim();
+    if (!SAFE_ID_REGEX.test(rawId)) {
+      res.status(400).json({ ok: false, error: 'Invalid student ID.' });
+      return;
+    }
+    try {
+      const body = (req.body || {}) as { reason?: string };
+      const out = deleteStudentAadhaar({
+        studentId: rawId,
+        reason: typeof body.reason === 'string' ? body.reason : '',
+        actor,
+        ipAddress: extractClientIp(req),
+      });
+      res.json(out);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Failed to delete Aadhaar.';
+      const status = msg.startsWith('NOT_FOUND:') ? 404 : 400;
+      res.status(status).json({
+        ok: false,
+        error: redactAadhaarInString(msg.replace(/^(NOT_FOUND|BAD_REQUEST):\s*/, '')),
+      });
+    }
+  });
+
+  app.get('/api/students/first-year/batches', requireAuth, requirePermission('canView'), (_req: Request, res: Response) => {
+    try {
+      const batches = listFirstYearUploadBatches();
+      res.json({ ok: true, batches });
+    } catch (err) {
+      res.status(500).json({
+        ok: false,
+        error: redactAadhaarInString(err instanceof Error ? err.message : 'Failed to load batches.'),
+      });
+    }
+  });
+
+  app.post('/api/students/first-year/preview', requireAuth, requirePermission('canBulkUpload'), (req: AuthenticatedRequest, res: Response) => {
+    try {
+      const body = (req.body || {}) as { rows?: FirstYearRawInputRow[] };
+      if (!Array.isArray(body.rows) || body.rows.length === 0) {
+        res.status(400).json({ ok: false, error: 'No rows provided for preview.' });
+        return;
+      }
+      if (body.rows.length > 5000) {
+        res.status(400).json({ ok: false, error: 'First-year preview limit is 5000 rows per upload.' });
+        return;
+      }
+      const preview = previewFirstYearStudents(body.rows);
+      // Strip transient raw Aadhaar before returning preview payload
+      const safeRows = preview.rows.map((r) => {
+        const { _rawAadhaar: _drop, ...safe } = r as typeof r & { _rawAadhaar?: string };
+        void _drop;
+        return safe;
+      });
+      res.json({ ok: true, preview: { ...preview, rows: safeRows } });
+    } catch (err) {
+      res.status(400).json({
+        ok: false,
+        error: redactAadhaarInString(err instanceof Error ? err.message : 'First-year preview failed.'),
+      });
+    }
+  });
+
+  app.post('/api/students/first-year/import', requireAuth, requirePermission('canBulkUpload'), (req: AuthenticatedRequest, res: Response) => {
+    const actor = req.authUser!;
+    try {
+      const body = (req.body || {}) as {
+        rows?: FirstYearRawInputRow[];
+        fileName?: string;
+        skipInvalidAndDuplicates?: boolean;
+      };
+      if (!Array.isArray(body.rows) || body.rows.length === 0) {
+        res.status(400).json({ ok: false, error: 'No rows provided for first-year import.' });
+        return;
+      }
+      const settings = getAutomationSettings();
+      const result = importFirstYearStudents({
+        rows: body.rows,
+        fileName: body.fileName,
+        skipInvalidAndDuplicates: Boolean(body.skipInvalidAndDuplicates),
+        actor,
+        ipAddress: extractClientIp(req),
+        autoLinkNameThreshold: settings.prefs.autoLinkNameThreshold,
+      });
+      res.status(201).json({ ok: true, ...result });
+    } catch (err) {
+      res.status(400).json({
+        ok: false,
+        error: redactAadhaarInString(err instanceof Error ? err.message : 'First-year import failed.'),
+      });
+    }
+  });
+
+  app.post('/api/students/first-year/undo/:batchId', requireAuth, requirePermission('canBulkUpload'), (req: AuthenticatedRequest, res: Response) => {
+    const actor = req.authUser!;
+    try {
+      const batchId = sanitizeId(req.params.batchId);
+      const body = (req.body || {}) as { reason?: string };
+      const out = undoFirstYearUploadBatch({
+        batchId,
+        reason: typeof body.reason === 'string' ? body.reason : undefined,
+        actor,
+        ipAddress: extractClientIp(req),
+      });
+      res.json(out);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Failed to undo first-year upload batch.';
+      const status = msg.startsWith('NOT_FOUND:') ? 404 : msg.startsWith('CONFLICT:') ? 409 : 400;
+      res.status(status).json({
+        ok: false,
+        error: redactAadhaarInString(msg.replace(/^(NOT_FOUND|CONFLICT|BAD_REQUEST):\s*/, '')),
+      });
     }
   });
 

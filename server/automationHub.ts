@@ -21,10 +21,13 @@ import type {
   SharedScholarshipRulesConfig,
 } from '../src/types/academic.ts';
 
+import { reconcileWaitingAadhaarFeeReviews } from './studentIdentity.ts';
+
 const DEFAULT_AUTOMATION_PREFS: AutomationPrefsConfig = {
   autoLinkFeesOnStudentSave: true,
   autoSyncStaleClassifications: true,
   dailySummaryEnabled: true,
+  autoLinkNameThreshold: 0.85,
 };
 
 const DEFAULT_SHARED_SCHOLARSHIP_RULES: SharedScholarshipRulesConfig = {
@@ -82,6 +85,10 @@ function safeParseJson<T>(raw: string | null | undefined, fallback: T): T {
 /* ─────────────────── Shared Settings (SQLite) ─────────────────── */
 
 function sanitizePrefs(raw: Partial<AutomationPrefsConfig> | undefined): AutomationPrefsConfig {
+  const rawThresh = Number(raw?.autoLinkNameThreshold);
+  const autoLinkNameThreshold = Number.isFinite(rawThresh)
+    ? Math.max(0.65, Math.min(0.98, Number(rawThresh.toFixed(2))))
+    : DEFAULT_AUTOMATION_PREFS.autoLinkNameThreshold ?? 0.85;
   return {
     autoLinkFeesOnStudentSave:
       typeof raw?.autoLinkFeesOnStudentSave === 'boolean'
@@ -95,6 +102,7 @@ function sanitizePrefs(raw: Partial<AutomationPrefsConfig> | undefined): Automat
       typeof raw?.dailySummaryEnabled === 'boolean'
         ? raw.dailySummaryEnabled
         : DEFAULT_AUTOMATION_PREFS.dailySummaryEnabled,
+    autoLinkNameThreshold,
   };
 }
 
@@ -427,7 +435,7 @@ export function undoAutomationRun(params: {
         const prev = item.beforeData;
         if (prev && prev.id) {
           updStudent.run(
-            String(prev.regNo || ''),
+            prev.regNo ? String(prev.regNo) : null,
             String(prev.course || ''),
             String(prev.batch || ''),
             String(prev.status || 'Provisional'),
@@ -650,7 +658,19 @@ export function autoLinkUnmatchedFeesToStudents(params: {
     ipAddress: params.ipAddress,
   });
 
-  return { linkedCount: candidates.length, runId: run?.id ?? null };
+  let aadhaarLinked = 0;
+  try {
+    const threshold = getAutomationSettings().prefs.autoLinkNameThreshold ?? 0.85;
+    aadhaarLinked = reconcileWaitingAadhaarFeeReviews({
+      actorUsername: params.actorUsername,
+      ipAddress: params.ipAddress,
+      autoLinkNameThreshold: threshold,
+    }).linkedCount;
+  } catch {
+    // non-fatal
+  }
+
+  return { linkedCount: candidates.length + aadhaarLinked, runId: run?.id ?? null };
 }
 
 /**

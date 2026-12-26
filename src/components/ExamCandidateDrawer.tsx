@@ -177,7 +177,7 @@ export const ExamCandidateDrawer: React.FC<ExamCandidateDrawerProps> = ({
               </span>
             </div>
             <div className="mt-1 font-mono text-label-sm opacity-90 flex flex-wrap items-center gap-x-2 gap-y-0.5">
-              <span>{regNo}</span>
+              <span>{regNo || 'Register No pending'}</span>
               <span>·</span>
               <span>{course}</span>
               <span>·</span>

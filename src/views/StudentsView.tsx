@@ -224,7 +224,7 @@ export const StudentsView: React.FC = () => {
     const minC = minCgpa ? Number(minCgpa) : 0;
     return activeStudents.filter((st) => {
       if (q) {
-        const hay = `${st.fullName} ${st.regNo} ${st.mobile} ${st.fatherName}`.toLowerCase();
+        const hay = `${st.fullName} ${st.regNo} ${st.admissionNo} ${st.mobile} ${st.fatherName}`.toLowerCase();
         if (!hay.includes(q)) return false;
       }
       if (course !== 'All courses' && st.course !== course) return false;
@@ -402,7 +402,7 @@ export const StudentsView: React.FC = () => {
                   setSearchInput(val);
                   commitQuery({ q: val.trim() || undefined, page: undefined });
                 }}
-                placeholder="Name, register no., mobile, father's name"
+                placeholder="Name, register no., admission no., mobile, father's name"
                 className="w-full pl-9 pr-3 py-2 rounded-sm bg-light-surface-container-lowest border border-light-outline-variant text-light-on-surface font-body text-body-md focus:border-light-primary focus:ring-1 focus:ring-light-primary"
               />
             </div>
@@ -799,7 +799,16 @@ export const StudentsView: React.FC = () => {
                     className="hover:bg-light-surface-container-low cursor-pointer transition-colors duration-state-change"
                   >
                     <td className="px-4 py-3 font-mono text-mono-md text-light-primary tabular-nums">
-                      {st.regNo}
+                      {st.regNo ? (
+                        st.regNo
+                      ) : (
+                        <div className="flex flex-col items-start gap-1">
+                          <span>{st.admissionNo || '—'}</span>
+                          <span className="inline-flex items-center px-2 py-0.5 rounded-xs bg-warning-container text-on-warning-container font-label text-[11px]">
+                            Register No pending
+                          </span>
+                        </div>
+                      )}
                     </td>
                     <td className="px-4 py-3 font-body text-body-md text-light-on-surface font-semibold">
                       <div className="flex items-center gap-3">

@@ -18,6 +18,7 @@ import type {
   PaperResultRecord,
   ReadmissionHistoryRecord,
   SavedReadmissionOrder,
+  StudentIdentifierSummary,
   StudentStatus,
 } from '../types/academic';
 import {
@@ -249,6 +250,10 @@ export const StudentDetailsView: React.FC = () => {
     examFeesLastSynced,
     examFeesError,
     refreshExamFees,
+    fetchAadhaarKeyStatus,
+    fetchStudentIdentifiers,
+    revealStudentAadhaar,
+    deleteStudentAadhaar,
     hasPermission,
     showToast,
   } = useRecords();
@@ -279,6 +284,28 @@ export const StudentDetailsView: React.FC = () => {
   const [trackedStudentId, setTrackedStudentId] = useState<string>('');
 
   const [editingStatus, setEditingStatus] = useState(false);
+  const [aadhaarKeyConfigured, setAadhaarKeyConfigured] = useState(true);
+  const [identifierPayload, setIdentifierPayload] = useState<{
+    regNoPending: boolean;
+    admissionNo: string;
+    aadhaarMasked: string;
+    aadhaarConsentNote: string;
+    hasStoredAadhaar: boolean;
+    identifiers: StudentIdentifierSummary[];
+  } | null>(null);
+  const [identifiersLoading, setIdentifiersLoading] = useState(false);
+  const [revealModalOpen, setRevealModalOpen] = useState(false);
+  const [revealReason, setRevealReason] = useState('');
+  const [revealLoading, setRevealLoading] = useState(false);
+  const [revealError, setRevealError] = useState('');
+  const [revealedAadhaar, setRevealedAadhaar] = useState<{
+    formatted: string;
+    consentNote: string;
+  } | null>(null);
+  const [deleteAadhaarModalOpen, setDeleteAadhaarModalOpen] = useState(false);
+  const [deleteAadhaarReason, setDeleteAadhaarReason] = useState('');
+  const [deleteAadhaarLoading, setDeleteAadhaarLoading] = useState(false);
+  const [deleteAadhaarError, setDeleteAadhaarError] = useState('');
 
   const viewingOrder = useMemo(() => {
     if (!orderIdFromUrl) return null;
@@ -364,12 +391,40 @@ export const StudentDetailsView: React.FC = () => {
     };
   }, [fetchStudentReadmissionHistory, selectedStudent?.id, selectedStudent?.readmissionOrderId]);
 
+  useEffect(() => {
+    let active = true;
+    const stuId = selectedStudent?.id || '';
+    setRevealedAadhaar(null);
+    setRevealModalOpen(false);
+    setDeleteAadhaarModalOpen(false);
+    if (!stuId) {
+      setIdentifierPayload(null);
+      return;
+    }
+    setIdentifiersLoading(true);
+    void Promise.all([
+      fetchStudentIdentifiers(stuId).catch(() => null),
+      fetchAadhaarKeyStatus().catch(() => true),
+    ]).then(([ident, keyOk]) => {
+      if (!active) return;
+      if (ident) setIdentifierPayload(ident);
+      setAadhaarKeyConfigured(Boolean(keyOk));
+      setIdentifiersLoading(false);
+    });
+    return () => {
+      active = false;
+    };
+  }, [fetchAadhaarKeyStatus, fetchStudentIdentifiers, selectedStudent?.id, selectedStudent?.aadhaarMasked, selectedStudent?.regNo]);
+
   if (selectedStudent && selectedStudent.id !== trackedStudentId) {
     setTrackedStudentId(selectedStudent.id);
     setEditingStatus(false);
     setPhotoFailedUrl(null);
     setPhotoLightboxOpen(false);
     setPrintMemoOpen(false);
+    setRevealedAadhaar(null);
+    setRevealModalOpen(false);
+    setDeleteAadhaarModalOpen(false);
   }
 
   // Esc closes nested preview or returns to parent list; Left/Right cycles prev/next student
@@ -796,13 +851,19 @@ export const StudentDetailsView: React.FC = () => {
                   {selectedStudent.status}
                 </span>
               </div>
-              <p className="font-body text-body-md text-light-on-surface-variant text-pretty">
-                Reg. {selectedStudent.regNo} · Adm. {selectedStudent.admissionNo} · {selectedStudent.course} · Batch{' '}
-                {selectedStudent.batch}
+              <p className="font-body text-body-md text-light-on-surface-variant text-pretty flex flex-wrap items-center gap-x-1.5 gap-y-1">
+                {selectedStudent.regNo ? (
+                  <span>Reg. {selectedStudent.regNo}</span>
+                ) : (
+                  <span className="inline-flex items-center px-2 py-0.5 rounded-xs bg-warning-container text-on-warning-container font-label text-label-sm">
+                    Register No pending
+                  </span>
+                )}
+                <span>· Adm. {selectedStudent.admissionNo || '—'} · {selectedStudent.course} · Batch {selectedStudent.batch}</span>
                 {selectedStudent.originalBatch && selectedStudent.originalBatch !== selectedStudent.batch
-                  ? ` (Orig. ${selectedStudent.originalBatch})`
-                  : ''}{' '}
-                · {selectedStudent.caste}
+                  ? <span>(Orig. {selectedStudent.originalBatch})</span>
+                  : null}
+                <span>· {selectedStudent.caste || '—'}</span>
               </p>
             </div>
           </div>
@@ -1466,7 +1527,13 @@ export const StudentDetailsView: React.FC = () => {
               <div className="flex flex-col gap-gutter-xs">
                 <dt className="font-label text-label-md text-light-on-surface-variant">Register number</dt>
                 <dd className="font-mono text-mono-md text-light-primary tabular-nums">
-                  {displayText(selectedStudent.regNo)}
+                  {selectedStudent.regNo ? (
+                    selectedStudent.regNo
+                  ) : (
+                    <span className="inline-flex items-center px-2 py-0.5 rounded-xs bg-warning-container text-on-warning-container font-label text-label-sm">
+                      Register No pending
+                    </span>
+                  )}
                 </dd>
               </div>
               <div className="flex flex-col gap-gutter-xs">
@@ -1726,6 +1793,135 @@ export const StudentDetailsView: React.FC = () => {
                 </dd>
               </div>
             </dl>
+          </section>
+
+          {/* Identifiers & Aadhaar Privacy */}
+          <section
+            aria-labelledby="sec-identifiers-aadhaar"
+            className="bg-light-surface-container-lowest border border-light-outline-variant rounded p-gutter-md flex flex-col gap-gutter-sm"
+          >
+            <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-gutter-sm pb-gutter-sm border-b border-light-outline-variant">
+              <div>
+                <h2 id="sec-identifiers-aadhaar" className="font-title text-title-md text-light-on-surface">
+                  Identifiers &amp; Aadhaar Privacy
+                </h2>
+                <p className="font-body text-body-md text-light-on-surface-variant">
+                  Masked student identifiers used for matching fee counter receipts and university records.
+                </p>
+              </div>
+              <div className="flex flex-wrap items-center gap-gutter-xs shrink-0">
+                {identifierPayload?.hasStoredAadhaar && (
+                  <>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setRevealReason('');
+                        setRevealError('');
+                        setRevealedAadhaar(null);
+                        setRevealModalOpen(true);
+                      }}
+                      className="inline-flex items-center gap-1 px-3 py-1.5 rounded-sm bg-light-surface-container-low border border-light-outline-variant text-light-primary hover:bg-light-surface-container font-label text-label-md cursor-pointer"
+                    >
+                      <span className="material-symbols-outlined text-[16px]" aria-hidden="true">
+                        visibility
+                      </span>
+                      <span>View Full Aadhaar</span>
+                    </button>
+                    {canEdit && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setDeleteAadhaarReason('');
+                          setDeleteAadhaarError('');
+                          setDeleteAadhaarModalOpen(true);
+                        }}
+                        className="inline-flex items-center gap-1 px-3 py-1.5 rounded-sm border border-red-300 bg-red-50 text-red-900 hover:bg-red-100 font-label text-label-md cursor-pointer"
+                      >
+                        <span className="material-symbols-outlined text-[16px]" aria-hidden="true">
+                          delete_forever
+                        </span>
+                        <span>Delete Aadhaar</span>
+                      </button>
+                    )}
+                  </>
+                )}
+              </div>
+            </div>
+
+            {!aadhaarKeyConfigured && (
+              <div className="px-3 py-2 rounded-sm bg-warning-container border border-warning/40 text-on-warning-container font-body text-body-sm">
+                <strong>AADHAAR_KEY not set in .env:</strong> Full Aadhaar encryption &amp; reveal require a 32-byte key in <code className="font-mono">.env</code>.
+              </div>
+            )}
+
+            <dl className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-gutter-md">
+              <div className="flex flex-col gap-gutter-xs">
+                <dt className="font-label text-label-sm text-light-on-surface-variant">Admission Number</dt>
+                <dd className="font-mono text-mono-md text-light-on-surface">
+                  {displayText(identifierPayload?.admissionNo || selectedStudent.admissionNo)}
+                </dd>
+              </div>
+              <div className="flex flex-col gap-gutter-xs">
+                <dt className="font-label text-label-sm text-light-on-surface-variant">University Register No.</dt>
+                <dd className="font-mono text-mono-md text-light-primary">
+                  {selectedStudent.regNo ? (
+                    selectedStudent.regNo
+                  ) : (
+                    <span className="inline-flex items-center px-2 py-0.5 rounded-xs bg-warning-container text-on-warning-container font-label text-[11px]">
+                      Register No pending
+                    </span>
+                  )}
+                </dd>
+              </div>
+              <div className="flex flex-col gap-gutter-xs">
+                <dt className="font-label text-label-sm text-light-on-surface-variant">Primary Aadhaar</dt>
+                <dd className="font-mono text-mono-md text-light-on-surface tabular-nums">
+                  {identifierPayload?.aadhaarMasked || selectedStudent.aadhaarMasked || 'Not stored'}
+                </dd>
+              </div>
+              <div className="flex flex-col gap-gutter-xs">
+                <dt className="font-label text-label-sm text-light-on-surface-variant">Consent / Verification Note</dt>
+                <dd className="font-body text-body-sm text-light-on-surface">
+                  {displayText(identifierPayload?.aadhaarConsentNote || selectedStudent.aadhaarConsentNote)}
+                </dd>
+              </div>
+            </dl>
+
+            {identifiersLoading ? (
+              <div className="font-body text-body-sm text-light-on-surface-variant">Loading linked identifiers...</div>
+            ) : identifierPayload && identifierPayload.identifiers.length > 0 ? (
+              <div className="overflow-x-auto border border-light-outline-variant rounded-xs">
+                <table className="w-full text-left border-collapse font-body text-body-sm">
+                  <thead className="bg-light-surface-container-low border-b border-light-outline-variant font-label text-label-sm text-light-on-surface-variant uppercase">
+                    <tr>
+                      <th className="px-3 py-1.5">Type</th>
+                      <th className="px-3 py-1.5">Masked Value</th>
+                      <th className="px-3 py-1.5">Source</th>
+                      <th className="px-3 py-1.5">Added</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-light-outline-variant">
+                    {identifierPayload.identifiers.map((ident) => (
+                      <tr key={ident.id}>
+                        <td className="px-3 py-1.5 font-label text-label-sm text-light-primary">
+                          {ident.type}
+                          {ident.isPrimary ? (
+                            <span className="ml-1.5 px-1.5 py-0.5 rounded-xs bg-light-surface-container-low border border-light-outline-variant text-[10px]">
+                              Primary
+                            </span>
+                          ) : null}
+                        </td>
+                        <td className="px-3 py-1.5 font-mono text-mono-sm tabular-nums">{ident.maskedValue}</td>
+                        <td className="px-3 py-1.5 text-light-on-surface-variant">{ident.source || '—'}</td>
+                        <td className="px-3 py-1.5 font-mono text-[11px] text-light-on-surface-variant tabular-nums">
+                          {ident.createdAt ? new Date(ident.createdAt).toLocaleDateString('en-IN') : '—'}
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            ) : null}
           </section>
 
           {/* Parent & Contact Details + Complete Address */}
@@ -2448,7 +2644,9 @@ export const StudentDetailsView: React.FC = () => {
                     {selectedStudent.fullName}
                   </p>
                   <p className="font-mono text-mono-md text-light-on-surface-variant">
-                    Reg. {selectedStudent.regNo}
+                    {selectedStudent.regNo
+                      ? `Reg. ${selectedStudent.regNo}`
+                      : `Adm. ${selectedStudent.admissionNo || 'Register No pending'}`}
                   </p>
                 </div>
                 <button
@@ -2470,6 +2668,198 @@ export const StudentDetailsView: React.FC = () => {
             </div>
           </div>
         )}
+
+      {/* Audited Full Aadhaar Reveal Modal */}
+      {revealModalOpen && (
+        <div
+          role="dialog"
+          aria-modal="true"
+          aria-label="View Full Aadhaar Number"
+          className="no-print fixed inset-0 z-50 bg-black/55 flex items-center justify-center p-4"
+        >
+          <div className="w-full max-w-md rounded-sm bg-light-surface-container-lowest border border-light-outline-variant p-5 flex flex-col gap-3">
+            <div className="flex items-start justify-between border-b border-light-outline-variant pb-2">
+              <div>
+                <h3 className="font-title text-title-md text-light-primary">View Full Aadhaar Number</h3>
+                <p className="font-body text-body-sm text-light-on-surface-variant">
+                  {selectedStudent.fullName} · Every full reveal is permanently recorded in the admin audit log.
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => {
+                  setRevealedAadhaar(null);
+                  setRevealModalOpen(false);
+                }}
+                className="text-light-on-surface-variant hover:text-light-on-surface cursor-pointer"
+              >
+                <span className="material-symbols-outlined">close</span>
+              </button>
+            </div>
+
+            {revealedAadhaar ? (
+              <div className="flex flex-col gap-3">
+                <div className="p-3.5 rounded-sm bg-light-surface-container-low border border-light-primary/30 text-center">
+                  <div className="font-label text-label-sm text-light-on-surface-variant mb-1">
+                    Full Aadhaar Number (Plaintext clears on close)
+                  </div>
+                  <div className="font-mono text-headline-sm text-light-primary tracking-wider tabular-nums select-all">
+                    {revealedAadhaar.formatted}
+                  </div>
+                  {revealedAadhaar.consentNote && (
+                    <div className="mt-1.5 font-body text-body-sm text-light-on-surface-variant">
+                      Consent note: {revealedAadhaar.consentNote}
+                    </div>
+                  )}
+                </div>
+                <div className="flex justify-end">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setRevealedAadhaar(null);
+                      setRevealModalOpen(false);
+                    }}
+                    className="px-4 py-1.5 rounded-sm bg-light-primary text-light-on-primary font-label text-label-md cursor-pointer"
+                  >
+                    Close &amp; Clear
+                  </button>
+                </div>
+              </div>
+            ) : (
+              <form
+                onSubmit={async (e) => {
+                  e.preventDefault();
+                  const reasonClean = revealReason.trim();
+                  if (!reasonClean) {
+                    setRevealError('Enter a mandatory reason before viewing the full Aadhaar number.');
+                    return;
+                  }
+                  setRevealError('');
+                  setRevealLoading(true);
+                  try {
+                    const res = await revealStudentAadhaar(selectedStudent.id, reasonClean);
+                    setRevealedAadhaar({ formatted: res.formatted, consentNote: res.consentNote });
+                  } catch (err) {
+                    setRevealError(err instanceof Error ? err.message : 'Unable to reveal Aadhaar number.');
+                  } finally {
+                    setRevealLoading(false);
+                  }
+                }}
+                className="flex flex-col gap-3"
+              >
+                <label className="flex flex-col gap-1">
+                  <span className="font-label text-label-md">Mandatory Reason *</span>
+                  <input
+                    type="text"
+                    required
+                    value={revealReason}
+                    onChange={(e) => setRevealReason(e.target.value)}
+                    placeholder="e.g. Verifying scholarship application / exam counter mismatch"
+                    className="px-3 py-2 rounded-sm border border-light-outline-variant bg-white font-body text-body-sm"
+                  />
+                </label>
+                {revealError && (
+                  <div className="font-body text-body-sm text-light-error">{revealError}</div>
+                )}
+                <div className="flex justify-end gap-2">
+                  <button
+                    type="button"
+                    onClick={() => setRevealModalOpen(false)}
+                    className="px-3.5 py-1.5 rounded-sm border border-light-outline-variant font-label text-label-md cursor-pointer"
+                  >
+                    Cancel
+                  </button>
+                  <button
+                    type="submit"
+                    disabled={revealLoading || !revealReason.trim()}
+                    className="px-4 py-1.5 rounded-sm bg-light-primary text-light-on-primary font-label text-label-md cursor-pointer disabled:opacity-50"
+                  >
+                    {revealLoading ? 'Verifying...' : 'Reveal Aadhaar'}
+                  </button>
+                </div>
+              </form>
+            )}
+          </div>
+        </div>
+      )}
+
+      {/* Audited Delete Aadhaar Modal */}
+      {deleteAadhaarModalOpen && (
+        <div
+          role="dialog"
+          aria-modal="true"
+          aria-label="Delete Stored Aadhaar Data"
+          className="no-print fixed inset-0 z-50 bg-black/55 flex items-center justify-center p-4"
+        >
+          <form
+            onSubmit={async (e) => {
+              e.preventDefault();
+              const reasonClean = deleteAadhaarReason.trim();
+              if (!reasonClean) {
+                setDeleteAadhaarError('Enter a mandatory reason before deleting Aadhaar data.');
+                return;
+              }
+              setDeleteAadhaarError('');
+              setDeleteAadhaarLoading(true);
+              try {
+                await deleteStudentAadhaar(selectedStudent.id, reasonClean);
+                const refreshed = await fetchStudentIdentifiers(selectedStudent.id).catch(() => null);
+                if (refreshed) setIdentifierPayload(refreshed);
+                setDeleteAadhaarModalOpen(false);
+              } catch (err) {
+                setDeleteAadhaarError(err instanceof Error ? err.message : 'Unable to delete Aadhaar data.');
+              } finally {
+                setDeleteAadhaarLoading(false);
+              }
+            }}
+            className="w-full max-w-md rounded-sm bg-light-surface-container-lowest border border-red-400 p-5 flex flex-col gap-3"
+          >
+            <div className="flex items-start justify-between border-b border-light-outline-variant pb-2">
+              <h3 className="font-title text-title-md text-red-900">Delete Stored Aadhaar Data</h3>
+              <button
+                type="button"
+                onClick={() => setDeleteAadhaarModalOpen(false)}
+                className="text-light-on-surface-variant hover:text-light-on-surface cursor-pointer"
+              >
+                <span className="material-symbols-outlined">close</span>
+              </button>
+            </div>
+            <p className="font-body text-body-sm text-light-on-surface-variant">
+              This permanently erases the encrypted Aadhaar ciphertext, HMAC lookup hashes, and Aadhaar identifier entries for <strong>{selectedStudent.fullName}</strong>.
+            </p>
+            <label className="flex flex-col gap-1">
+              <span className="font-label text-label-md">Mandatory Reason *</span>
+              <input
+                type="text"
+                required
+                value={deleteAadhaarReason}
+                onChange={(e) => setDeleteAadhaarReason(e.target.value)}
+                placeholder="e.g. Wrong Aadhaar entered / student privacy request"
+                className="px-3 py-2 rounded-sm border border-red-300 bg-white font-body text-body-sm"
+              />
+            </label>
+            {deleteAadhaarError && (
+              <div className="font-body text-body-sm text-light-error">{deleteAadhaarError}</div>
+            )}
+            <div className="flex justify-end gap-2">
+              <button
+                type="button"
+                onClick={() => setDeleteAadhaarModalOpen(false)}
+                className="px-3.5 py-1.5 rounded-sm border border-light-outline-variant font-label text-label-md cursor-pointer"
+              >
+                Cancel
+              </button>
+              <button
+                type="submit"
+                disabled={deleteAadhaarLoading || !deleteAadhaarReason.trim()}
+                className="px-4 py-1.5 rounded-sm bg-red-700 text-white font-label text-label-md cursor-pointer disabled:opacity-50"
+              >
+                {deleteAadhaarLoading ? 'Deleting...' : 'Delete Aadhaar'}
+              </button>
+            </div>
+          </form>
+        </div>
+      )}
     </div>
   );
 };

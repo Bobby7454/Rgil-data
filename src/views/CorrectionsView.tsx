@@ -291,7 +291,7 @@ export const CorrectionsView: React.FC = () => {
                         }
                         className="hover:underline cursor-pointer"
                       >
-                        {s.regNo}
+                        {s.regNo || s.admissionNo || 'Register No pending'}
                       </button>
                     </td>
                     <td className="px-4 py-2.5 min-w-44">

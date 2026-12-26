@@ -624,7 +624,9 @@ export const ExamCandidatesPanel: React.FC<ExamCandidatesPanelProps> = ({
             .sort(([a], [b]) => a - b)
             .map(([sem, semItems]) => {
               const semCounts = paidNotPaidCounts(semItems);
-              const sortedItems = [...semItems].sort((x, y) => x.regNo.localeCompare(y.regNo));
+              const sortedItems = [...semItems].sort((x, y) =>
+                String(x.regNo || x.studentId || '').localeCompare(String(y.regNo || y.studentId || '')),
+              );
               return {
                 key: `sem:${progKey}:${batchName}:${sem}`,
                 semester: sem,
@@ -913,7 +915,8 @@ export const ExamCandidatesPanel: React.FC<ExamCandidatesPanelProps> = ({
         selectedPaperCodes,
         untickedReasons,
         reason:
-          untickReasonText || `Updated supplementary paper selection for ${candidate.regNo}`,
+          untickReasonText ||
+          `Updated supplementary paper selection for ${candidate.regNo || candidate.fullName}`,
       });
       if (resp) {
         setPayload(resp);
@@ -1243,7 +1246,7 @@ export const ExamCandidatesPanel: React.FC<ExamCandidatesPanelProps> = ({
         (s) =>
           s.status !== 'Discontinued' &&
           s.transferStatus !== 'Transferred Out' &&
-          `${s.regNo} ${s.fullName}`.toLowerCase().includes(q),
+          `${s.regNo} ${s.admissionNo} ${s.fullName}`.toLowerCase().includes(q),
       )
       .slice(0, 6);
   }, [activeStudents, extraStuQuery]);
@@ -1605,7 +1608,7 @@ export const ExamCandidatesPanel: React.FC<ExamCandidatesPanelProps> = ({
                 }}
                 className="px-2.5 py-1 rounded-xs bg-light-surface-container-low border border-light-outline-variant font-label text-label-sm text-light-primary hover:bg-light-tertiary-container/30 cursor-pointer"
               >
-                + {stu.regNo} · {stu.fullName}
+                + {stu.regNo || stu.admissionNo || 'Register No pending'} · {stu.fullName}
               </button>
             ))}
           </div>
@@ -1706,7 +1709,7 @@ export const ExamCandidatesPanel: React.FC<ExamCandidatesPanelProps> = ({
                     onClick={() => handleOpenDrawer(c.studentId, 'details')}
                     className="px-2.5 py-1 rounded-xs bg-white border border-red-300 text-red-950 hover:bg-red-100 font-label text-label-sm cursor-pointer"
                   >
-                    {c.regNo} · {c.fullName}
+                    {c.regNo || 'Register No pending'} · {c.fullName}
                     {c.acknowledgement ? ` (${c.acknowledgement.acknowledgementNo})` : ''}
                   </button>
                 ))}
@@ -1957,7 +1960,13 @@ export const ExamCandidatesPanel: React.FC<ExamCandidatesPanelProps> = ({
                                                       )}
                                                     </div>
                                                     <div className="font-mono text-label-sm text-light-on-surface-variant">
-                                                      {c.regNo}
+                                                      {c.regNo ? (
+                                                        c.regNo
+                                                      ) : (
+                                                        <span className="inline-flex items-center px-1.5 py-0.5 rounded-xs bg-warning-container text-on-warning-container font-label text-[11px]">
+                                                          Register No pending
+                                                        </span>
+                                                      )}
                                                     </div>
                                                     <div className="text-label-sm text-light-on-surface-variant">
                                                       {c.studentStatus}
@@ -2545,7 +2554,7 @@ export const ExamCandidatesPanel: React.FC<ExamCandidatesPanelProps> = ({
               Manual Student Semester Override
             </h3>
             <p className="font-body text-body-sm text-light-on-surface-variant">
-              {overrideModal.fullName} ({overrideModal.regNo}) · Auto-detected semester:{' '}
+              {overrideModal.fullName} ({overrideModal.regNo || 'Register No pending'}) · Auto-detected semester:{' '}
               <strong>{overrideModal.batchCurrentSemester ?? 'Not mapped'}</strong>
             </p>
             <label className="flex flex-col gap-1">
@@ -2636,7 +2645,7 @@ export const ExamCandidatesPanel: React.FC<ExamCandidatesPanelProps> = ({
               Add Manual Arrear Paper
             </h3>
             <p className="font-body text-body-sm text-light-on-surface-variant">
-              {addArrearModal.studentName} ({addArrearModal.regNo})
+              {addArrearModal.studentName} ({addArrearModal.regNo || 'Register No pending'})
             </p>
             <label className="flex flex-col gap-1">
               <span className="font-label text-label-md">Semester</span>
@@ -2716,7 +2725,7 @@ export const ExamCandidatesPanel: React.FC<ExamCandidatesPanelProps> = ({
             </h3>
             <p className="font-body text-body-sm text-light-on-surface-variant">
               Exclude <strong>{removeArrearModal.paperCode}</strong> (
-              {removeArrearModal.paperName}) for {removeArrearModal.candidate.regNo}?
+              {removeArrearModal.paperName}) for {removeArrearModal.candidate.regNo || removeArrearModal.candidate.fullName}?
             </p>
             <label className="flex flex-col gap-1">
               <span className="font-label text-label-md">Reason *</span>
@@ -2764,7 +2773,7 @@ export const ExamCandidatesPanel: React.FC<ExamCandidatesPanelProps> = ({
             </h3>
             <p className="font-body text-body-sm text-light-on-surface-variant">
               Unticking <strong>{untickModal.paperCode}</strong> ({untickModal.paperName}) for{' '}
-              <strong>{untickModal.candidate.regNo}</strong> will recalculate supplementary fee
+              <strong>{untickModal.candidate.regNo || untickModal.candidate.fullName}</strong> will recalculate supplementary fee
               dues immediately.
             </p>
             <label className="flex flex-col gap-1">
@@ -2814,7 +2823,7 @@ export const ExamCandidatesPanel: React.FC<ExamCandidatesPanelProps> = ({
             <p className="font-body text-body-sm text-light-on-surface-variant">
               Override session optional paper for{' '}
               <strong>
-                {exceptionModal.candidate.fullName} ({exceptionModal.candidate.regNo})
+                {exceptionModal.candidate.fullName} ({exceptionModal.candidate.regNo || 'Register No pending'})
               </strong>{' '}
               in Semester {exceptionModal.semester}. Other students in this semester remain
               unaffected.
@@ -2880,7 +2889,7 @@ export const ExamCandidatesPanel: React.FC<ExamCandidatesPanelProps> = ({
             </h3>
             <p className="font-body text-body-sm text-light-on-surface-variant">
               <strong>
-                {partialAckModal.fullName} ({partialAckModal.regNo})
+                {partialAckModal.fullName} ({partialAckModal.regNo || 'Register No pending'})
               </strong>{' '}
               still has an unpaid balance of{' '}
               <strong>{formatInr(partialAckModal.balance)}</strong>{' '}

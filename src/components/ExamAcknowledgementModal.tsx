@@ -18,6 +18,7 @@ import {
   markAckAsPrinted,
   sortAckPapers,
 } from '../utils/acknowledgementFormat';
+import { isPendingRegNoDisplay } from '../utils/aadhaar';
 
 export interface ExamAcknowledgementStudentMeta {
   fullName?: string;
@@ -355,7 +356,9 @@ export const ExamAcknowledgementModal: React.FC<ExamAcknowledgementModalProps> =
                 </div>
                 <div className="grid grid-cols-[78px_1fr] items-baseline gap-2">
                   <span className="text-neutral-600 text-[10.5px]">Roll No</span>
-                  <span className="font-bold text-black tabular-nums">{activeAck.rollNo}</span>
+                  <span className="font-bold text-black tabular-nums">
+                    {isPendingRegNoDisplay(activeAck.rollNo) ? 'Register No: pending' : activeAck.rollNo}
+                  </span>
                 </div>
                 <div className="grid grid-cols-[78px_1fr] items-baseline gap-2">
                   <span className="text-neutral-600 text-[10.5px]">Course</span>

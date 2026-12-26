@@ -3,6 +3,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import express, { type Express, type NextFunction, type Request, type RequestHandler, type Response } from 'express';
 import { DB_PATH_RESOLVED, db, runInTransaction, writeAuditLog } from './db.ts';
+import { redactAadhaarInString } from './aadhaarCrypto.ts';
 import { parseNotificationPdfBuffer } from './examNotificationParser.ts';
 import {
   courseKeyOf,
@@ -1295,7 +1296,7 @@ export function serializeAcknowledgementRow(row: Record<string, unknown>): ExamA
     id: String(row.id),
     notificationId: String(row.notification_id),
     studentId: String(row.student_id),
-    rollNo: String(row.roll_no || ''),
+    rollNo: redactAadhaarInString(String(row.roll_no || '')),
     acknowledgementNo: String(row.acknowledgement_no || ''),
     verificationToken: String(row.verification_token || ''),
     isPartial: Number(row.is_partial) === 1,
@@ -7219,7 +7220,8 @@ function renderPublicVerifyHtml(codeInput: string): { statusCode: number; html: 
       }
       const course = String(rvRow.student_course || '');
       const batch = String(rvRow.student_batch || '');
-      const rollNo = String(rvRow.student_reg_no || rvAck.rollNo || '');
+      const rollNo = redactAadhaarInString(String(rvRow.student_reg_no || rvAck.rollNo || ''));
+      const rollDisplay = rollNo || 'Register No: pending';
       const isVoided = rvAck.status === 'Voided';
 
       const rvReplacement = isVoided
@@ -7277,7 +7279,7 @@ function renderPublicVerifyHtml(codeInput: string): { statusCode: number; html: 
             <div><div class="lbl">Verification Token</div><div class="val mono">${escapeHtml(rvAck.verificationToken || '—')}</div></div>
             <div><div class="lbl">Issued At</div><div class="val mono">${escapeHtml(rvAck.issuedAt || '—')}</div></div>
             <div><div class="lbl">Student Name</div><div class="val">${escapeHtml(rvStuName || '—')}</div></div>
-            <div><div class="lbl">Roll No</div><div class="val mono">${escapeHtml(rollNo)}</div></div>
+            <div><div class="lbl">Roll No</div><div class="val mono">${escapeHtml(rollDisplay)}</div></div>
             <div><div class="lbl">Programme / Batch</div><div class="val">${escapeHtml(course)}${batch ? ` · ${escapeHtml(batch)}` : ''}</div></div>
             <div><div class="lbl">Examination</div><div class="val">${escapeHtml(rvHeading)}</div></div>
             <div><div class="lbl">Total Revaluation Fee / Paid</div><div class="val">Rs ${escapeHtml(rvAck.totalFeeDue)} / Rs ${escapeHtml(rvAck.totalFeePaid)}</div></div>
@@ -7329,7 +7331,8 @@ function renderPublicVerifyHtml(codeInput: string): { statusCode: number; html: 
 
   const course = String(row.student_course || '');
   const batch = String(row.student_batch || '');
-  const rollNo = String(row.student_reg_no || ack.rollNo || '');
+  const rollNo = redactAadhaarInString(String(row.student_reg_no || ack.rollNo || ''));
+  const rollDisplay = rollNo || 'Register No: pending';
   const isVoided = ack.status === 'Voided';
 
   const regularSems = ack.regularSummary
@@ -7400,7 +7403,7 @@ function renderPublicVerifyHtml(codeInput: string): { statusCode: number; html: 
         <div><div class="lbl">Verification Token</div><div class="val mono">${escapeHtml(ack.verificationToken || '—')}</div></div>
         <div><div class="lbl">Issued At</div><div class="val mono">${escapeHtml(ack.issuedAt || '—')}</div></div>
         <div><div class="lbl">Student Name</div><div class="val">${escapeHtml(studentName || '—')}</div></div>
-        <div><div class="lbl">Roll No</div><div class="val mono">${escapeHtml(rollNo)}</div></div>
+        <div><div class="lbl">Roll No</div><div class="val mono">${escapeHtml(rollDisplay)}</div></div>
         <div><div class="lbl">Programme / Batch</div><div class="val">${escapeHtml(course)}${batch ? ` · ${escapeHtml(batch)}` : ''}</div></div>
         <div><div class="lbl">Examination</div><div class="val">${escapeHtml(notifHeading)}</div></div>
         <div><div class="lbl">Total Fee Due / Paid</div><div class="val">Rs ${escapeHtml(ack.totalFeeDue)} / Rs ${escapeHtml(ack.totalFeePaid)}</div></div>
@@ -10081,7 +10084,7 @@ function serializeRevaluationAckRow(row: Record<string, unknown>): RevaluationAc
     notificationId: String(row.notification_id || ''),
     applicationId: String(row.application_id || ''),
     studentId: String(row.student_id || ''),
-    rollNo: String(row.roll_no || ''),
+    rollNo: redactAadhaarInString(String(row.roll_no || '')),
     semesters,
     selectedPapers,
     semesterSummary,

@@ -15,9 +15,11 @@ import type {
   ExamFeeRecord,
   ExamFeeType,
   FeeAllocationTargetOption,
+  FeeMatchReviewRecord,
 } from '../types/academic';
 import { exportExamFeesCsv, exportExamFeesExcel } from '../utils/spreadsheet';
 import { stripBbaFromText } from '../utils/acknowledgementFormat';
+import { defaultBatchForCourse, generateBatchOptionsForCourse } from '../data/aknuCatalog';
 
 const PAGE_SIZE = 15;
 const VALID_FEE_TYPES = ['All', 'Regular', 'Supplementary'] as const;
@@ -105,6 +107,7 @@ const FEE_TYPE_OPTIONS: ExamFeeType[] = ['Regular', 'Supplementary'];
 
 export const ExamFeesView: React.FC<{ embedded?: boolean }> = () => {
   const {
+    activeStudents,
     examFees,
     examFeesLastSynced,
     examFeesError,
@@ -120,6 +123,11 @@ export const ExamFeesView: React.FC<{ embedded?: boolean }> = () => {
     attachExamFeeAllocation,
     moveExamFeeAllocation,
     unlinkExamFeeAllocation,
+    fetchFeeMatchReviews,
+    confirmFeeMatchReview,
+    rejectFeeMatchReview,
+    createStudentFromFeeReview,
+    unlinkFeeMatch,
     isLoadingRecords,
     currentRoute,
     historyState,
@@ -215,6 +223,50 @@ export const ExamFeesView: React.FC<{ embedded?: boolean }> = () => {
   const [confirmClosedAdj, setConfirmClosedAdj] = useState(false);
   const [savingAlloc, setSavingAlloc] = useState(false);
 
+  // Aadhaar / Student Match Review Queue state
+  const [activeSubTab, setActiveSubTab] = useState<'ledger' | 'reviews'>('ledger');
+  const [reviewsList, setReviewsList] = useState<FeeMatchReviewRecord[]>([]);
+  const [reviewCounts, setReviewCounts] = useState<Record<string, number>>({});
+  const [loadingReviews, setLoadingReviews] = useState(false);
+  const [reviewStatusFilter, setReviewStatusFilter] = useState<string>('attention');
+  const [saveVariantByReview, setSaveVariantByReview] = useState<Record<string, boolean>>({});
+  const [manualSearchByReview, setManualSearchByReview] = useState<Record<string, string>>({});
+  const [manualStudentByReview, setManualStudentByReview] = useState<Record<string, string>>({});
+  const [reviewActionBusyId, setReviewActionBusyId] = useState<string | null>(null);
+
+  const [rejectModalReview, setRejectModalReview] = useState<FeeMatchReviewRecord | null>(null);
+  const [rejectReason, setRejectReason] = useState('');
+
+  const [createStudentReview, setCreateStudentReview] = useState<FeeMatchReviewRecord | null>(null);
+  const [newStuForm, setNewStuForm] = useState({
+    admissionNo: '',
+    fullName: '',
+    fatherName: '',
+    dob: '',
+    gender: '',
+    course: 'LL.B. (3-Year)',
+    batch: defaultBatchForCourse('LL.B. (3-Year)'),
+    mobile: '',
+    aadhaarConsentNote: '',
+  });
+
+  const [unlinkMatchFee, setUnlinkMatchFee] = useState<ExamFeeRecord | null>(null);
+  const [unlinkMatchReason, setUnlinkMatchReason] = useState('');
+  const [unlinkingMatch, setUnlinkingMatch] = useState(false);
+
+  const loadReviews = useCallback(async () => {
+    setLoadingReviews(true);
+    try {
+      const res = await fetchFeeMatchReviews();
+      setReviewsList(res.items || []);
+      setReviewCounts(res.counts || {});
+    } catch {
+      // handled quietly
+    } finally {
+      setLoadingReviews(false);
+    }
+  }, [fetchFeeMatchReviews]);
+
   const updateLedgerQuery = useCallback(
     (patch: Record<string, string | number | boolean | null | undefined>) => {
       if (!isLedgerRoute) return;
@@ -232,9 +284,10 @@ export const ExamFeesView: React.FC<{ embedded?: boolean }> = () => {
       } else {
         setDeletedInclusiveFees(null);
       }
+      void loadReviews();
       return res;
     },
-    [fetchExamFeesLedger, showDeleted],
+    [fetchExamFeesLedger, loadReviews, showDeleted],
   );
 
   useEffect(() => {
@@ -248,10 +301,11 @@ export const ExamFeesView: React.FC<{ embedded?: boolean }> = () => {
       .catch(() => {
         // handled quietly if unauthenticated/loading
       });
+    void loadReviews();
     return () => {
       cancelled = true;
     };
-  }, [fetchExamFeesLedger, showDeleted]);
+  }, [fetchExamFeesLedger, loadReviews, showDeleted]);
 
   const activeLedgerItems = useMemo(() => {
     if (showDeleted && deletedInclusiveFees) {
@@ -806,6 +860,130 @@ export const ExamFeesView: React.FC<{ embedded?: boolean }> = () => {
     }
   };
 
+  const reviewAttentionCount =
+    Number(reviewCounts.conflict || 0) +
+    Number(reviewCounts.pending_review || 0) +
+    Number(reviewCounts.unmatched || 0);
+
+  const filteredReviews = useMemo(() => {
+    return reviewsList.filter((r) => {
+      if (reviewStatusFilter === 'attention') {
+        return r.status === 'conflict' || r.status === 'pending_review' || r.status === 'unmatched';
+      }
+      if (reviewStatusFilter === 'all') return true;
+      return r.status === reviewStatusFilter;
+    });
+  }, [reviewStatusFilter, reviewsList]);
+
+  const handleConfirmReviewCandidate = async (
+    review: FeeMatchReviewRecord,
+    studentId: string,
+    defaultSaveVariant: boolean,
+  ) => {
+    if (!studentId) return;
+    setReviewActionBusyId(review.id);
+    try {
+      const saveVariant =
+        saveVariantByReview[review.id] !== undefined
+          ? saveVariantByReview[review.id]
+          : defaultSaveVariant;
+      await confirmFeeMatchReview(review.id, {
+        studentId,
+        saveAadhaarVariant: review.enteredKind === 'aadhaar' ? saveVariant : false,
+      });
+      await reloadLedgerState(showDeleted);
+    } catch {
+      // toast handled in context
+    } finally {
+      setReviewActionBusyId(null);
+    }
+  };
+
+  const handleConfirmRejectReview = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!rejectModalReview) return;
+    const clean = rejectReason.trim();
+    if (!clean) {
+      showToast('Enter a mandatory reason before rejecting this match.');
+      return;
+    }
+    setReviewActionBusyId(rejectModalReview.id);
+    try {
+      await rejectFeeMatchReview(rejectModalReview.id, clean);
+      setRejectModalReview(null);
+      setRejectReason('');
+      await loadReviews();
+    } catch {
+      // toast handled in context
+    } finally {
+      setReviewActionBusyId(null);
+    }
+  };
+
+  const openCreateStudentModal = (review: FeeMatchReviewRecord) => {
+    const inferredCourse = review.course?.includes('5') ? 'B.A. LL.B. (5-Year)' : 'LL.B. (3-Year)';
+    setNewStuForm({
+      admissionNo: '',
+      fullName: review.studentName || '',
+      fatherName: review.fatherName || '',
+      dob: '',
+      gender: '',
+      course: inferredCourse,
+      batch: review.batch || defaultBatchForCourse(inferredCourse),
+      mobile: '',
+      aadhaarConsentNote: 'Created from Aadhaar fee receipt review',
+    });
+    setCreateStudentReview(review);
+  };
+
+  const handleCreateStudentSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!createStudentReview) return;
+    if (!newStuForm.admissionNo.trim() || !newStuForm.fullName.trim()) {
+      showToast('Admission Number and Full Name are required.');
+      return;
+    }
+    setReviewActionBusyId(createStudentReview.id);
+    try {
+      await createStudentFromFeeReview(createStudentReview.id, {
+        admissionNo: newStuForm.admissionNo.trim(),
+        fullName: newStuForm.fullName.trim(),
+        fatherName: newStuForm.fatherName.trim(),
+        dob: newStuForm.dob.trim(),
+        gender: newStuForm.gender,
+        course: newStuForm.course,
+        batch: newStuForm.batch,
+        mobile: newStuForm.mobile.trim(),
+        aadhaarConsentNote: newStuForm.aadhaarConsentNote.trim(),
+      });
+      setCreateStudentReview(null);
+      await reloadLedgerState(showDeleted);
+    } catch {
+      // toast handled in context
+    } finally {
+      setReviewActionBusyId(null);
+    }
+  };
+
+  const handleConfirmUnlinkMatch = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!unlinkMatchFee) return;
+    setUnlinkingMatch(true);
+    try {
+      await unlinkFeeMatch(
+        unlinkMatchFee.id,
+        unlinkMatchReason.trim() || 'Unlinked from Exam Fees ledger',
+      );
+      setUnlinkMatchFee(null);
+      setUnlinkMatchReason('');
+      await reloadLedgerState(showDeleted);
+    } catch {
+      // toast handled in context
+    } finally {
+      setUnlinkingMatch(false);
+    }
+  };
+
   const handleRowOpen = (item: ExamFeeRecord) => {
     if (item.matched && item.matchedStudentId) {
       navigate('student-details', {
@@ -973,6 +1151,372 @@ export const ExamFeesView: React.FC<{ embedded?: boolean }> = () => {
           </div>
         </div>
       )}
+
+      {/* Sub-Tab Switcher: Receipts Ledger | Review Matches */}
+      <div
+        role="tablist"
+        aria-label="Exam fee sections"
+        className="flex flex-wrap items-center gap-gutter-xs border-b border-light-outline-variant"
+      >
+        <button
+          type="button"
+          role="tab"
+          aria-selected={activeSubTab === 'ledger'}
+          onClick={() => setActiveSubTab('ledger')}
+          className={`inline-flex items-center gap-1.5 px-4 py-2 border-b-2 font-label text-label-md cursor-pointer transition-colors ${
+            activeSubTab === 'ledger'
+              ? 'border-light-primary text-light-primary bg-light-surface-container-lowest'
+              : 'border-transparent text-light-on-surface-variant hover:text-light-on-surface'
+          }`}
+        >
+          <span className="material-symbols-outlined text-[18px]" aria-hidden="true">
+            receipt_long
+          </span>
+          <span>Receipts Ledger</span>
+        </button>
+        <button
+          type="button"
+          role="tab"
+          aria-selected={activeSubTab === 'reviews'}
+          onClick={() => {
+            setActiveSubTab('reviews');
+            void loadReviews();
+          }}
+          className={`inline-flex items-center gap-1.5 px-4 py-2 border-b-2 font-label text-label-md cursor-pointer transition-colors ${
+            activeSubTab === 'reviews'
+              ? 'border-light-primary text-light-primary bg-light-surface-container-lowest'
+              : 'border-transparent text-light-on-surface-variant hover:text-light-on-surface'
+          }`}
+        >
+          <span className="material-symbols-outlined text-[18px]" aria-hidden="true">
+            rule_folder
+          </span>
+          <span>Review Matches</span>
+          {reviewAttentionCount > 0 && (
+            <span className="inline-flex items-center px-1.5 py-0.5 rounded-xs bg-warning-container text-on-warning-container font-mono text-[11px] tabular-nums">
+              {reviewAttentionCount}
+            </span>
+          )}
+        </button>
+      </div>
+
+      {activeSubTab === 'reviews' ? (
+        <section aria-label="Aadhaar and Roll No Match Reviews" className="flex flex-col gap-gutter-md">
+          <div className="bg-light-surface-container-lowest border border-light-outline-variant rounded p-gutter-md flex flex-wrap items-center justify-between gap-2">
+            <div className="flex flex-wrap items-center gap-1.5">
+              {(
+                [
+                  { key: 'attention', label: `Needs Attention (${reviewAttentionCount})` },
+                  { key: 'conflict', label: `Conflicts (${reviewCounts.conflict || 0})` },
+                  { key: 'pending_review', label: `Pending Review (${reviewCounts.pending_review || 0})` },
+                  { key: 'unmatched', label: `Unmatched (${reviewCounts.unmatched || 0})` },
+                  { key: 'confirmed', label: `Confirmed (${reviewCounts.confirmed || 0})` },
+                  { key: 'rejected', label: `Rejected (${reviewCounts.rejected || 0})` },
+                  { key: 'all', label: 'All' },
+                ] as const
+              ).map((tab) => (
+                <button
+                  key={tab.key}
+                  type="button"
+                  onClick={() => setReviewStatusFilter(tab.key)}
+                  className={`px-3 py-1.5 rounded-sm font-label text-label-sm cursor-pointer ${
+                    reviewStatusFilter === tab.key
+                      ? 'bg-light-primary text-light-on-primary'
+                      : 'bg-light-surface-container-low border border-light-outline-variant text-light-on-surface hover:bg-light-surface-container'
+                  }`}
+                >
+                  {tab.label}
+                </button>
+              ))}
+            </div>
+            <button
+              type="button"
+              disabled={loadingReviews}
+              onClick={() => void loadReviews()}
+              className="inline-flex items-center gap-1 px-3 py-1.5 rounded-sm border border-light-outline-variant bg-white text-light-primary font-label text-label-sm cursor-pointer disabled:opacity-60"
+            >
+              <span className={`material-symbols-outlined text-[16px] ${loadingReviews ? 'animate-spin' : ''}`}>
+                refresh
+              </span>
+              <span>{loadingReviews ? 'Refreshing...' : 'Refresh Queue'}</span>
+            </button>
+          </div>
+
+          {loadingReviews && reviewsList.length === 0 ? (
+            <div className="p-8 rounded-sm bg-light-surface-container-lowest border border-light-outline-variant text-center font-body text-body-md text-light-on-surface-variant">
+              Loading fee receipt match reviews...
+            </div>
+          ) : filteredReviews.length === 0 ? (
+            <div className="p-8 rounded-sm bg-light-surface-container-lowest border border-light-outline-variant text-center font-body text-body-md text-emerald-800">
+              No fee match reviews in this filter.
+            </div>
+          ) : (
+            <div className="flex flex-col gap-gutter-md">
+              {filteredReviews.map((rev) => {
+                const topCandidate = rev.candidates[0] || null;
+                const defaultSaveVariant = Boolean(
+                  topCandidate && topCandidate.aadhaarDistance === 1,
+                );
+                const saveVariantChecked =
+                  saveVariantByReview[rev.id] !== undefined
+                    ? saveVariantByReview[rev.id]
+                    : defaultSaveVariant;
+                const manualQ = (manualSearchByReview[rev.id] || '').trim().toLowerCase();
+                const manualMatches =
+                  manualQ.length >= 2
+                    ? activeStudents
+                        .filter((st) =>
+                          `${st.fullName} ${st.fatherName} ${st.admissionNo} ${st.regNo}`
+                            .toLowerCase()
+                            .includes(manualQ),
+                        )
+                        .slice(0, 8)
+                    : [];
+                const selectedManualId = manualStudentByReview[rev.id] || '';
+                const isBusy = reviewActionBusyId === rev.id;
+
+                return (
+                  <article
+                    key={rev.id}
+                    className="bg-light-surface-container-lowest border border-light-outline-variant rounded p-gutter-md flex flex-col gap-3"
+                  >
+                    <div className="flex flex-wrap items-start justify-between gap-3 pb-2.5 border-b border-light-outline-variant">
+                      <div className="flex flex-col gap-1">
+                        <div className="flex flex-wrap items-center gap-2">
+                          <span className="font-mono text-title-sm text-light-primary font-semibold">
+                            {rev.enteredMasked || '—'}
+                          </span>
+                          <span className="px-2 py-0.5 rounded-xs bg-light-surface-container-low border border-light-outline-variant font-label text-[11px] text-light-on-surface">
+                            {rev.enteredKind === 'aadhaar' ? 'Aadhaar' : rev.enteredKind === 'register_no' ? 'Register No' : 'Identifier'}
+                          </span>
+                          {rev.enteredKind === 'aadhaar' && rev.verhoeffValid !== null && (
+                            <span
+                              className={`px-2 py-0.5 rounded-xs font-label text-[11px] ${
+                                rev.verhoeffValid
+                                  ? 'bg-success-container text-on-success-container'
+                                  : 'bg-light-error-container text-light-on-error-container'
+                              }`}
+                            >
+                              {rev.verhoeffValid ? 'Verhoeff Valid' : 'Checksum Typo'}
+                            </span>
+                          )}
+                          <span
+                            className={`px-2 py-0.5 rounded-xs font-label text-[11px] ${
+                              rev.status === 'conflict'
+                                ? 'bg-light-error-container text-light-on-error-container'
+                                : rev.status === 'confirmed' || rev.status === 'auto_linked'
+                                  ? 'bg-success-container text-on-success-container'
+                                  : 'bg-warning-container text-on-warning-container'
+                            }`}
+                          >
+                            {rev.status.replace('_', ' ')}
+                          </span>
+                        </div>
+                        <div className="font-body text-body-md text-light-on-surface">
+                          <strong>{rev.studentName || 'Unknown'}</strong>
+                          {rev.fatherName ? ` · S/o / D/o ${rev.fatherName}` : ''}
+                          {rev.course ? ` · ${rev.course}` : ''}
+                          {rev.batch ? ` · ${rev.batch}` : ''}
+                        </div>
+                        <div className="font-mono text-label-sm text-light-on-surface-variant tabular-nums">
+                          Receipt {rev.receiptNo || rev.receiptId} · {rev.receiptDate || 'No date'} · {rev.feeHead} ({rev.feeType}) · {formatInr(rev.amount)}
+                        </div>
+                        {rev.conflictReason && (
+                          <div className="mt-1 px-2.5 py-1.5 rounded-xs bg-red-50 border border-red-300 font-body text-body-sm text-red-900">
+                            {rev.conflictReason}
+                          </div>
+                        )}
+                        {rev.matchedStudentId && (rev.status === 'confirmed' || rev.status === 'auto_linked') && (
+                          <div className="mt-1 font-body text-body-sm text-emerald-800">
+                            Linked to <strong>{rev.matchedStudentName}</strong> ({rev.matchedStudentRegNo || rev.matchedStudentAdmissionNo || 'Pending RegNo'}) · Method: {rev.matchMethod}
+                          </div>
+                        )}
+                      </div>
+
+                      {canEdit && (rev.status === 'conflict' || rev.status === 'pending_review' || rev.status === 'unmatched') && (
+                        <div className="flex flex-wrap items-center gap-2 shrink-0">
+                          <button
+                            type="button"
+                            disabled={isBusy}
+                            onClick={() => openCreateStudentModal(rev)}
+                            className="px-3 py-1.5 rounded-sm bg-light-surface-container-low border border-light-outline-variant text-light-primary hover:bg-light-surface-container font-label text-label-sm cursor-pointer disabled:opacity-50"
+                          >
+                            + Create New Student
+                          </button>
+                          <button
+                            type="button"
+                            disabled={isBusy}
+                            onClick={() => {
+                              setRejectReason('');
+                              setRejectModalReview(rev);
+                            }}
+                            className="px-3 py-1.5 rounded-sm border border-red-300 bg-red-50 text-red-900 hover:bg-red-100 font-label text-label-sm cursor-pointer disabled:opacity-50"
+                          >
+                            Reject Match
+                          </button>
+                        </div>
+                      )}
+                    </div>
+
+                    {rev.enteredKind === 'aadhaar' &&
+                      canEdit &&
+                      (rev.status === 'conflict' || rev.status === 'pending_review' || rev.status === 'unmatched') && (
+                        <label className="inline-flex items-center gap-2 font-body text-body-sm text-light-on-surface cursor-pointer">
+                          <input
+                            type="checkbox"
+                            checked={saveVariantChecked}
+                            onChange={(e) =>
+                              setSaveVariantByReview((prev) => ({
+                                ...prev,
+                                [rev.id]: e.target.checked,
+                              }))
+                            }
+                          />
+                          <span>
+                            Save fee counter Aadhaar as an alias (<code className="font-mono">aadhaar_variant</code>) on the confirmed student so future receipts with the same entry auto-link
+                          </span>
+                        </label>
+                      )}
+
+                    {rev.candidates.length > 0 && (
+                      <div className="flex flex-col gap-2">
+                        <div className="font-label text-label-sm text-light-on-surface-variant uppercase">
+                          Suggested Student Candidates ({rev.candidates.length})
+                        </div>
+                        <div className="grid grid-cols-1 md:grid-cols-2 gap-2">
+                          {rev.candidates.map((cand) => (
+                            <div
+                              key={cand.studentId}
+                              className="p-3 rounded-sm border border-light-outline-variant bg-light-surface-container-low flex flex-col justify-between gap-2"
+                            >
+                              <div className="flex flex-col gap-1">
+                                <div className="flex items-center justify-between gap-2">
+                                  <span className="font-title text-title-sm text-light-on-surface">
+                                    {cand.fullName}
+                                  </span>
+                                  <span className="font-mono text-label-sm text-light-primary">
+                                    {cand.regNo || cand.admissionNo || 'Pending RegNo'}
+                                  </span>
+                                </div>
+                                <div className="font-body text-body-sm text-light-on-surface-variant">
+                                  {cand.fatherName ? `Father: ${cand.fatherName} · ` : ''}
+                                  {cand.course} · {cand.batch}
+                                  {cand.aadhaarMasked ? ` · Aadhaar ${cand.aadhaarMasked}` : ''}
+                                </div>
+                                <div className="flex flex-wrap items-center gap-1.5 mt-1">
+                                  {cand.aadhaarDistance !== null && (
+                                    <span className="px-1.5 py-0.5 rounded-xs bg-white border border-light-outline-variant font-mono text-[11px]">
+                                      Aadhaar Dist: {cand.aadhaarDistance}
+                                    </span>
+                                  )}
+                                  <span className="px-1.5 py-0.5 rounded-xs bg-white border border-light-outline-variant font-mono text-[11px]">
+                                    Name: {Math.round(cand.nameScore * 100)}%
+                                  </span>
+                                  <span className="px-1.5 py-0.5 rounded-xs bg-white border border-light-outline-variant font-mono text-[11px]">
+                                    Father: {Math.round(cand.fatherScore * 100)}%
+                                  </span>
+                                  <span
+                                    className={`px-1.5 py-0.5 rounded-xs font-label text-[11px] ${
+                                      cand.courseBatchMatch
+                                        ? 'bg-success-container text-on-success-container'
+                                        : 'bg-warning-container text-on-warning-container'
+                                    }`}
+                                  >
+                                    {cand.courseBatchMatch ? 'Course & Batch Match' : 'Course/Batch Differs'}
+                                  </span>
+                                </div>
+                                <div className="font-body text-[11px] text-light-on-surface-variant">
+                                  {cand.reason}
+                                </div>
+                              </div>
+
+                              {canEdit &&
+                                (rev.status === 'conflict' || rev.status === 'pending_review' || rev.status === 'unmatched') && (
+                                  <button
+                                    type="button"
+                                    disabled={isBusy}
+                                    onClick={() =>
+                                      void handleConfirmReviewCandidate(
+                                        rev,
+                                        cand.studentId,
+                                        cand.aadhaarDistance === 1,
+                                      )
+                                    }
+                                    className="w-full px-3 py-1.5 rounded-sm bg-light-primary text-light-on-primary hover:bg-light-primary-container font-label text-label-sm cursor-pointer disabled:opacity-50"
+                                  >
+                                    {isBusy ? 'Confirming...' : 'Confirm Match'}
+                                  </button>
+                                )}
+                            </div>
+                          ))}
+                        </div>
+                      </div>
+                    )}
+
+                    {canEdit &&
+                      (rev.status === 'conflict' || rev.status === 'pending_review' || rev.status === 'unmatched') && (
+                        <div className="pt-2 border-t border-light-outline-variant flex flex-col sm:flex-row sm:items-end gap-2">
+                          <label className="flex-1 flex flex-col gap-1">
+                            <span className="font-label text-label-sm text-light-on-surface-variant">
+                              Manual Student Lookup (if not listed above)
+                            </span>
+                            <input
+                              type="search"
+                              value={manualSearchByReview[rev.id] || ''}
+                              onChange={(e) =>
+                                setManualSearchByReview((prev) => ({
+                                  ...prev,
+                                  [rev.id]: e.target.value,
+                                }))
+                              }
+                              placeholder="Type name, admission no., or register no. (min 2 chars)"
+                              className="px-3 py-1.5 rounded-sm border border-light-outline-variant bg-white font-body text-body-sm"
+                            />
+                          </label>
+                          {manualMatches.length > 0 && (
+                            <select
+                              value={selectedManualId || manualMatches[0].id}
+                              onChange={(e) =>
+                                setManualStudentByReview((prev) => ({
+                                  ...prev,
+                                  [rev.id]: e.target.value,
+                                }))
+                              }
+                              className="flex-1 px-3 py-1.5 rounded-sm border border-light-outline-variant bg-white font-body text-body-sm"
+                            >
+                              {manualMatches.map((st) => (
+                                <option key={st.id} value={st.id}>
+                                  {st.fullName} ({st.regNo || st.admissionNo || 'Pending'}) · {st.course} · {st.batch}
+                                </option>
+                              ))}
+                            </select>
+                          )}
+                          {manualMatches.length > 0 && (
+                            <button
+                              type="button"
+                              disabled={isBusy}
+                              onClick={() =>
+                                void handleConfirmReviewCandidate(
+                                  rev,
+                                  selectedManualId || manualMatches[0].id,
+                                  false,
+                                )
+                              }
+                              className="px-3 py-1.5 rounded-sm bg-emerald-700 text-white hover:bg-emerald-800 font-label text-label-sm cursor-pointer disabled:opacity-50 shrink-0"
+                            >
+                              Link Selected Student
+                            </button>
+                          )}
+                        </div>
+                      )}
+                  </article>
+                );
+              })}
+            </div>
+          )}
+        </section>
+      ) : (
+        <>
 
       {/* Server Error Alert */}
       {examFeesError && (
@@ -1564,10 +2108,30 @@ export const ExamFeesView: React.FC<{ embedded?: boolean }> = () => {
                         </td>
                       )}
                       <td className="px-3 py-2.5 font-mono text-mono-md text-light-primary tabular-nums whitespace-nowrap">
-                        <div className="flex items-center gap-1.5">
+                        <div className="flex flex-wrap items-center gap-1.5">
                           <span className={isDeleted ? 'line-through text-slate-500' : ''}>
                             {item.rollNo || '—'}
                           </span>
+                          {item.enteredIdentifierKind === 'aadhaar' && (
+                            <span className="inline-flex items-center px-1.5 py-0.5 rounded-xs bg-light-surface-container-low border border-light-outline-variant text-light-primary font-label text-[11px]">
+                              Aadhaar
+                            </span>
+                          )}
+                          {!isDeleted && item.matchStatus === 'conflict' && (
+                            <span className="inline-flex items-center px-1.5 py-0.5 rounded-xs bg-light-error-container border border-light-error/30 text-light-on-error-container font-label text-[11px]">
+                              Conflict
+                            </span>
+                          )}
+                          {!isDeleted && item.matchStatus === 'pending_review' && (
+                            <span className="inline-flex items-center px-1.5 py-0.5 rounded-xs bg-warning-container border border-warning/40 text-on-warning-container font-label text-[11px]">
+                              Pending Review
+                            </span>
+                          )}
+                          {!isDeleted && item.matchStatus === 'auto_linked' && item.enteredIdentifierKind === 'aadhaar' && (
+                            <span className="inline-flex items-center px-1.5 py-0.5 rounded-xs bg-success-container text-on-success-container font-label text-[11px]">
+                              Auto-linked
+                            </span>
+                          )}
                           {isDeleted && (
                             <span className="inline-flex items-center px-1.5 py-0.5 rounded-xs bg-red-100 border border-red-300 text-red-900 font-label text-label-sm">
                               Deleted
@@ -1765,6 +2329,20 @@ export const ExamFeesView: React.FC<{ embedded?: boolean }> = () => {
                                   </button>
                                 </div>
                               ))}
+                            {canEdit &&
+                              item.matched &&
+                              (item.enteredIdentifierKind === 'aadhaar' || Boolean(item.matchReviewId)) && (
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    setUnlinkMatchReason('');
+                                    setUnlinkMatchFee(item);
+                                  }}
+                                  className="px-2 py-0.5 rounded-xs border border-amber-400 bg-amber-50 text-amber-950 hover:bg-amber-100 font-label text-[11px] cursor-pointer"
+                                >
+                                  Unlink Match
+                                </button>
+                              )}
                             {canManageFees && (
                               <button
                                 type="button"
@@ -1822,6 +2400,8 @@ export const ExamFeesView: React.FC<{ embedded?: boolean }> = () => {
           </div>
         </footer>
       </section>
+        </>
+      )}
 
       {/* Attach / Move / Unlink Allocation Modal */}
       {allocModal && (
@@ -2294,6 +2874,272 @@ export const ExamFeesView: React.FC<{ embedded?: boolean }> = () => {
                 className="px-4 py-1.5 rounded-sm bg-emerald-700 text-white font-label text-label-md cursor-pointer disabled:opacity-50"
               >
                 {restoringFee ? 'Restoring...' : 'Confirm Restore'}
+              </button>
+            </div>
+          </form>
+        </div>
+      )}
+      {/* Reject Fee Match Review Modal */}
+      {rejectModalReview && (
+        <div
+          role="dialog"
+          aria-modal="true"
+          aria-label="Reject Match Suggestion"
+          className="fixed inset-0 z-50 bg-black/50 flex items-center justify-center p-4"
+        >
+          <form
+            onSubmit={handleConfirmRejectReview}
+            className="w-full max-w-md rounded-sm bg-light-surface-container-lowest border border-red-400 p-5 flex flex-col gap-3"
+          >
+            <div className="flex items-start justify-between border-b border-light-outline-variant pb-2">
+              <h3 className="font-title text-title-md text-red-900">Reject Suggested Match</h3>
+              <button
+                type="button"
+                onClick={() => setRejectModalReview(null)}
+                className="text-light-on-surface-variant hover:text-light-on-surface cursor-pointer"
+              >
+                <span className="material-symbols-outlined">close</span>
+              </button>
+            </div>
+            <p className="font-body text-body-sm text-light-on-surface-variant">
+              Mark receipt <strong className="font-mono">{rejectModalReview.receiptNo || rejectModalReview.receiptId}</strong> ({rejectModalReview.enteredMasked}) as rejected so it is excluded from suggested candidates.
+            </p>
+            <label className="flex flex-col gap-1">
+              <span className="font-label text-label-md">Mandatory Reason *</span>
+              <input
+                type="text"
+                required
+                value={rejectReason}
+                onChange={(e) => setRejectReason(e.target.value)}
+                placeholder="e.g. Receipt belongs to a different person / fee counter error"
+                className="px-3 py-2 rounded-sm border border-red-300 bg-white font-body text-body-sm"
+              />
+            </label>
+            <div className="flex justify-end gap-2 pt-2">
+              <button
+                type="button"
+                onClick={() => setRejectModalReview(null)}
+                className="px-3.5 py-1.5 rounded-sm border border-light-outline-variant font-label text-label-md cursor-pointer"
+              >
+                Cancel
+              </button>
+              <button
+                type="submit"
+                disabled={reviewActionBusyId === rejectModalReview.id || !rejectReason.trim()}
+                className="px-4 py-1.5 rounded-sm bg-red-700 text-white font-label text-label-md cursor-pointer disabled:opacity-50"
+              >
+                {reviewActionBusyId === rejectModalReview.id ? 'Rejecting...' : 'Confirm Reject'}
+              </button>
+            </div>
+          </form>
+        </div>
+      )}
+
+      {/* Create New Student From Aadhaar Fee Review Modal */}
+      {createStudentReview && (
+        <div
+          role="dialog"
+          aria-modal="true"
+          aria-label="Create Student from Fee Receipt"
+          className="fixed inset-0 z-50 bg-black/50 flex items-center justify-center p-4"
+        >
+          <form
+            onSubmit={handleCreateStudentSubmit}
+            className="w-full max-w-lg rounded-sm bg-light-surface-container-lowest border border-light-outline-variant p-5 flex flex-col gap-3"
+          >
+            <div className="flex items-start justify-between border-b border-light-outline-variant pb-2">
+              <div>
+                <h3 className="font-title text-title-md text-light-primary">
+                  Create Student from Fee Receipt
+                </h3>
+                <p className="font-body text-body-sm text-light-on-surface-variant">
+                  Links Aadhaar <span className="font-mono">{createStudentReview.enteredMasked}</span> to a new first-year profile (Register No pending).
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setCreateStudentReview(null)}
+                className="text-light-on-surface-variant hover:text-light-on-surface cursor-pointer"
+              >
+                <span className="material-symbols-outlined">close</span>
+              </button>
+            </div>
+
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+              <label className="flex flex-col gap-1">
+                <span className="font-label text-label-sm">Admission Number *</span>
+                <input
+                  type="text"
+                  required
+                  value={newStuForm.admissionNo}
+                  onChange={(e) => setNewStuForm((p) => ({ ...p, admissionNo: e.target.value }))}
+                  placeholder="e.g. RGIL/2025/001"
+                  className="px-3 py-1.5 rounded-sm border border-light-outline-variant bg-white font-mono text-body-sm"
+                />
+              </label>
+              <label className="flex flex-col gap-1">
+                <span className="font-label text-label-sm">Full Name *</span>
+                <input
+                  type="text"
+                  required
+                  value={newStuForm.fullName}
+                  onChange={(e) => setNewStuForm((p) => ({ ...p, fullName: e.target.value }))}
+                  className="px-3 py-1.5 rounded-sm border border-light-outline-variant bg-white font-body text-body-sm"
+                />
+              </label>
+              <label className="flex flex-col gap-1">
+                <span className="font-label text-label-sm">Father&apos;s Name</span>
+                <input
+                  type="text"
+                  value={newStuForm.fatherName}
+                  onChange={(e) => setNewStuForm((p) => ({ ...p, fatherName: e.target.value }))}
+                  className="px-3 py-1.5 rounded-sm border border-light-outline-variant bg-white font-body text-body-sm"
+                />
+              </label>
+              <label className="flex flex-col gap-1">
+                <span className="font-label text-label-sm">Mobile</span>
+                <input
+                  type="text"
+                  value={newStuForm.mobile}
+                  onChange={(e) => setNewStuForm((p) => ({ ...p, mobile: e.target.value }))}
+                  className="px-3 py-1.5 rounded-sm border border-light-outline-variant bg-white font-mono text-body-sm"
+                />
+              </label>
+              <label className="flex flex-col gap-1">
+                <span className="font-label text-label-sm">Course</span>
+                <select
+                  value={newStuForm.course}
+                  onChange={(e) => {
+                    const nextCourse = e.target.value;
+                    setNewStuForm((p) => ({
+                      ...p,
+                      course: nextCourse,
+                      batch: defaultBatchForCourse(nextCourse),
+                    }));
+                  }}
+                  className="px-3 py-1.5 rounded-sm border border-light-outline-variant bg-white font-body text-body-sm"
+                >
+                  <option value="LL.B. (3-Year)">LL.B. (3-Year)</option>
+                  <option value="B.A. LL.B. (5-Year)">B.A. LL.B. (5-Year)</option>
+                </select>
+              </label>
+              <label className="flex flex-col gap-1">
+                <span className="font-label text-label-sm">Batch</span>
+                <select
+                  value={newStuForm.batch}
+                  onChange={(e) => setNewStuForm((p) => ({ ...p, batch: e.target.value }))}
+                  className="px-3 py-1.5 rounded-sm border border-light-outline-variant bg-white font-body text-body-sm"
+                >
+                  {generateBatchOptionsForCourse(newStuForm.course, newStuForm.batch ? [newStuForm.batch] : []).map((b) => (
+                    <option key={b} value={b}>
+                      {b}
+                    </option>
+                  ))}
+                </select>
+              </label>
+              <label className="flex flex-col gap-1">
+                <span className="font-label text-label-sm">Date of Birth</span>
+                <input
+                  type="text"
+                  value={newStuForm.dob}
+                  onChange={(e) => setNewStuForm((p) => ({ ...p, dob: e.target.value }))}
+                  placeholder="DD/MM/YYYY"
+                  className="px-3 py-1.5 rounded-sm border border-light-outline-variant bg-white font-body text-body-sm"
+                />
+              </label>
+              <label className="flex flex-col gap-1">
+                <span className="font-label text-label-sm">Gender</span>
+                <select
+                  value={newStuForm.gender}
+                  onChange={(e) => setNewStuForm((p) => ({ ...p, gender: e.target.value }))}
+                  className="px-3 py-1.5 rounded-sm border border-light-outline-variant bg-white font-body text-body-sm"
+                >
+                  <option value="">Not specified</option>
+                  <option value="Male">Male</option>
+                  <option value="Female">Female</option>
+                  <option value="Other">Other</option>
+                </select>
+              </label>
+              <label className="flex flex-col gap-1 sm:col-span-2">
+                <span className="font-label text-label-sm">Aadhaar Consent Note</span>
+                <input
+                  type="text"
+                  value={newStuForm.aadhaarConsentNote}
+                  onChange={(e) => setNewStuForm((p) => ({ ...p, aadhaarConsentNote: e.target.value }))}
+                  className="px-3 py-1.5 rounded-sm border border-light-outline-variant bg-white font-body text-body-sm"
+                />
+              </label>
+            </div>
+
+            <div className="flex justify-end gap-2 pt-2 border-t border-light-outline-variant">
+              <button
+                type="button"
+                onClick={() => setCreateStudentReview(null)}
+                className="px-3.5 py-1.5 rounded-sm border border-light-outline-variant font-label text-label-md cursor-pointer"
+              >
+                Cancel
+              </button>
+              <button
+                type="submit"
+                disabled={reviewActionBusyId === createStudentReview.id}
+                className="px-4 py-1.5 rounded-sm bg-light-primary text-light-on-primary font-label text-label-md cursor-pointer disabled:opacity-50"
+              >
+                {reviewActionBusyId === createStudentReview.id ? 'Creating...' : 'Create & Link Student'}
+              </button>
+            </div>
+          </form>
+        </div>
+      )}
+
+      {/* 1-Click Unlink Student Match Modal */}
+      {unlinkMatchFee && (
+        <div
+          role="dialog"
+          aria-modal="true"
+          aria-label="Unlink Student Match"
+          className="fixed inset-0 z-50 bg-black/50 flex items-center justify-center p-4"
+        >
+          <form
+            onSubmit={handleConfirmUnlinkMatch}
+            className="w-full max-w-md rounded-sm bg-light-surface-container-lowest border border-amber-400 p-5 flex flex-col gap-3"
+          >
+            <div className="flex items-start justify-between border-b border-light-outline-variant pb-2">
+              <h3 className="font-title text-title-md text-light-primary">Unlink Student Match</h3>
+              <button
+                type="button"
+                onClick={() => setUnlinkMatchFee(null)}
+                className="text-light-on-surface-variant hover:text-light-on-surface cursor-pointer"
+              >
+                <span className="material-symbols-outlined">close</span>
+              </button>
+            </div>
+            <p className="font-body text-body-sm text-light-on-surface-variant">
+              Unlinking receipt <strong className="font-mono">{unlinkMatchFee.receiptNo || unlinkMatchFee.receiptId}</strong> ({unlinkMatchFee.rollNo}) removes any active notification allocations and moves the receipt back to the <strong>Review Matches</strong> queue.
+            </p>
+            <label className="flex flex-col gap-1">
+              <span className="font-label text-label-md">Reason (optional)</span>
+              <input
+                type="text"
+                value={unlinkMatchReason}
+                onChange={(e) => setUnlinkMatchReason(e.target.value)}
+                placeholder="e.g. Linked to wrong student due to counter typo"
+                className="px-3 py-2 rounded-sm border border-light-outline-variant bg-white font-body text-body-sm"
+              />
+            </label>
+            <div className="flex justify-end gap-2 pt-2">
+              <button
+                type="button"
+                onClick={() => setUnlinkMatchFee(null)}
+                className="px-3.5 py-1.5 rounded-sm border border-light-outline-variant font-label text-label-md cursor-pointer"
+              >
+                Cancel
+              </button>
+              <button
+                type="submit"
+                disabled={unlinkingMatch}
+                className="px-4 py-1.5 rounded-sm bg-amber-700 text-white font-label text-label-md cursor-pointer disabled:opacity-50"
+              >
+                {unlinkingMatch ? 'Unlinking...' : 'Confirm Unlink'}
               </button>
             </div>
           </form>

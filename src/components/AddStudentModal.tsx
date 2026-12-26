@@ -11,6 +11,11 @@ import {
   parseBatchSpan,
 } from '../data/aknuCatalog';
 import type { StudentRecord, StudentStatus } from '../types/academic';
+import {
+  extractDigitsClient,
+  isMaskedAadhaarFormatClient,
+  isValidVerhoeffAadhaarClient,
+} from '../utils/aadhaar';
 
 const DEFAULT_ADMISSION_QUOTAS = ['Convener', 'Management', 'Spot'];
 const DEFAULT_SPECIAL_CATEGORIES = [
@@ -142,6 +147,7 @@ interface StudentFormState {
   dob: string;
   aadhaarMasked: string;
   aadhaarName: string;
+  aadhaarConsentNote: string;
   identificationMarks: string;
   apaarId: string;
   bloodGroup: string;
@@ -204,6 +210,7 @@ function emptyFormState(): StudentFormState {
     dob: '',
     aadhaarMasked: '',
     aadhaarName: '',
+    aadhaarConsentNote: '',
     identificationMarks: '',
     apaarId: '',
     bloodGroup: '',
@@ -266,6 +273,7 @@ function formStateFromStudent(s: StudentRecord): StudentFormState {
     dob: s.dob || '',
     aadhaarMasked: s.aadhaarMasked || '',
     aadhaarName: s.aadhaarName || '',
+    aadhaarConsentNote: s.aadhaarConsentNote || '',
     identificationMarks: s.identificationMarks || '',
     apaarId: s.apaarId || '',
     bloodGroup: s.bloodGroup || '',
@@ -471,11 +479,15 @@ export const AddStudentModal: React.FC<AddStudentModalProps> = ({
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
-    const cleanReg = form.regNo.trim() || form.lawcetHallTicket.trim();
+    const cleanReg = form.regNo.trim();
+    const cleanAdm = form.admissionNo.trim();
+    const cleanLawcet = form.lawcetHallTicket.trim();
     const cleanName = form.fullName.trim();
-    if (!cleanReg || !cleanName) {
+    if ((!cleanReg && !cleanAdm && !cleanLawcet) || !cleanName) {
       setActiveTab('identity');
-      setErrorMsg('Register Number (or AP LAWCET Hall Ticket) and Full Name as per SSC are required.');
+      setErrorMsg(
+        'Register Number (or Admission Number for first-year students) and Full Name as per SSC are required.',
+      );
       return;
     }
     if (!isBatchValidForCourse(form.batch, form.course)) {
@@ -534,6 +546,7 @@ export const AddStudentModal: React.FC<AddStudentModalProps> = ({
         dob: form.dob.trim(),
         aadhaarMasked: form.aadhaarMasked.trim(),
         aadhaarName: form.aadhaarName.trim(),
+        aadhaarConsentNote: form.aadhaarConsentNote.trim(),
         identificationMarks: form.identificationMarks.trim(),
         apaarId: form.apaarId.trim(),
         bloodGroup: form.bloodGroup,
@@ -593,12 +606,13 @@ export const AddStudentModal: React.FC<AddStudentModalProps> = ({
           cleanDiscSem !== (editingStudent.discontinuedSemester || 0);
         await updateStudent(editingStudent.id, {
           ...sharedPayload,
+          ...(!editingStudent.regNo && cleanReg ? { regNo: cleanReg } : {}),
           statusManuallyEdited: statusChanged ? true : Boolean(editingStudent.statusManuallyEdited),
         });
       } else {
         await addStudent({
           ...sharedPayload,
-          regNo: cleanReg,
+          regNo: cleanReg || (!cleanAdm ? cleanLawcet : ''),
           fullName: cleanName,
           course: form.course,
           batch: form.batch,
@@ -629,7 +643,9 @@ export const AddStudentModal: React.FC<AddStudentModalProps> = ({
             </h2>
             <p className="font-body text-body-md text-light-on-surface-variant">
               {editingStudent
-                ? `Updating register no. ${editingStudent.regNo}`
+                ? editingStudent.regNo
+                  ? `Updating register no. ${editingStudent.regNo}`
+                  : `Updating admission no. ${editingStudent.admissionNo || 'Register No pending'}`
                 : 'Complete RGIL admission profile (identity, LAWCET, address, degree, inter & SSC)'}
             </p>
           </div>
@@ -695,17 +711,19 @@ export const AddStudentModal: React.FC<AddStudentModalProps> = ({
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-gutter-md">
                 <label className="flex flex-col gap-gutter-xs">
                   <span className="font-label text-label-md text-light-on-surface-variant">
-                    Register Number *
+                    Register Number
                   </span>
                   <input
                     type="text"
-                    required
-                    disabled={Boolean(editingStudent)}
+                    disabled={Boolean(editingStudent?.regNo)}
                     value={form.regNo}
                     onChange={(e) => setField('regNo', e.target.value)}
-                    placeholder="e.g. 249029700001"
+                    placeholder="Leave blank if pending (1st year)"
                     className={MONO_INPUT_CLASS}
                   />
+                  <span className="font-body text-[11px] text-light-on-surface-variant">
+                    Optional for first-year students until AKNU issues Register No.
+                  </span>
                 </label>
 
                 <label className="flex flex-col gap-gutter-xs">
@@ -1006,6 +1024,30 @@ export const AddStudentModal: React.FC<AddStudentModalProps> = ({
                     placeholder="e.g. 1234 5678 9012"
                     className={MONO_INPUT_CLASS}
                   />
+                  {(() => {
+                    const rawVal = form.aadhaarMasked.trim();
+                    if (!rawVal) return null;
+                    if (isMaskedAadhaarFormatClient(rawVal)) {
+                      return (
+                        <span className="font-body text-[11px] text-light-on-surface-variant">
+                          Stored Aadhaar is encrypted. Type a new 12-digit number only to replace it.
+                        </span>
+                      );
+                    }
+                    const digits = extractDigitsClient(rawVal);
+                    if (digits.length === 12 && isValidVerhoeffAadhaarClient(digits)) {
+                      return (
+                        <span className="font-body text-[11px] text-emerald-800">
+                          Valid 12-digit Aadhaar checksum (will be encrypted &amp; masked on save).
+                        </span>
+                      );
+                    }
+                    return (
+                      <span className="font-body text-[11px] text-amber-800">
+                        Enter a valid 12-digit Aadhaar number (UIDAI Verhoeff check failed).
+                      </span>
+                    );
+                  })()}
                 </label>
 
                 <label className="flex flex-col gap-gutter-xs">
@@ -1017,6 +1059,19 @@ export const AddStudentModal: React.FC<AddStudentModalProps> = ({
                     value={form.aadhaarName}
                     onChange={(e) => setField('aadhaarName', e.target.value)}
                     placeholder="Name printed on Aadhaar"
+                    className={INPUT_CLASS}
+                  />
+                </label>
+
+                <label className="flex flex-col gap-gutter-xs sm:col-span-2">
+                  <span className="font-label text-label-md text-light-on-surface-variant">
+                    Aadhaar Consent / Verification Note
+                  </span>
+                  <input
+                    type="text"
+                    value={form.aadhaarConsentNote}
+                    onChange={(e) => setField('aadhaarConsentNote', e.target.value)}
+                    placeholder="e.g. Obtained student consent form at admission desk"
                     className={INPUT_CLASS}
                   />
                 </label>

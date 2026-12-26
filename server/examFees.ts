@@ -2,6 +2,23 @@ import crypto from 'node:crypto';
 import type { Express, NextFunction, Request, Response } from 'express';
 import { db, runInTransaction, writeAuditLog } from './db.ts';
 import {
+  isMaskedAadhaarFormat,
+  isRawTwelveDigitAadhaarCandidate,
+  redactAadhaarInString,
+} from './aadhaarCrypto.ts';
+import { getAutomationSettings } from './automationHub.ts';
+import {
+  confirmFeeMatchReview,
+  createStudentFromFeeReview,
+  DEFAULT_AUTO_LINK_NAME_THRESHOLD,
+  listFeeMatchReviews,
+  rejectFeeMatchReview,
+  resolveIncomingRollNo,
+  unlinkFeeMatch,
+  upsertFeeMatchReviewForReceipt,
+  type RollResolutionResult,
+} from './studentIdentity.ts';
+import {
   recalculateRevaluationApplicationFromAllocations,
   reconcileOpenNotificationsForFeePush,
   reconcileRevaluationPaymentsForPush,
@@ -30,6 +47,7 @@ import type {
   ExamFeesSummaryResponse,
   ExamFeeTimingClassification,
   ExamFeeType,
+  FeeMatchReviewStatus,
 } from '../src/types/academic.ts';
 
 const NUMERIC_REG = /^\d{8,14}$/;
@@ -120,18 +138,93 @@ export function normalizeFeeDateIso(raw: unknown): string {
   return '';
 }
 
-function loadActiveStudentMatchMap(): Map<string, { id: string; regNo: string; course: string; batch: string }> {
+interface ActiveStudentMatchEntry {
+  id: string;
+  regNo: string;
+  admissionNo: string;
+  course: string;
+  batch: string;
+}
+
+function loadActiveStudentMatchMaps(): {
+  byRegNo: Map<string, ActiveStudentMatchEntry>;
+  byId: Map<string, ActiveStudentMatchEntry>;
+} {
   const rows = db
-    .prepare('SELECT id, reg_no, course, batch FROM students WHERE deleted = 0')
-    .all() as unknown as Array<{ id: string; reg_no: string; course: string; batch: string }>;
-  const map = new Map<string, { id: string; regNo: string; course: string; batch: string }>();
+    .prepare('SELECT id, reg_no, admission_no, course, batch FROM students WHERE deleted = 0')
+    .all() as unknown as Array<{
+    id: string;
+    reg_no: string | null;
+    admission_no: string;
+    course: string;
+    batch: string;
+  }>;
+  const byRegNo = new Map<string, ActiveStudentMatchEntry>();
+  const byId = new Map<string, ActiveStudentMatchEntry>();
   for (const r of rows) {
-    const key = cleanFeeRollNo(r.reg_no);
-    if (key) {
-      map.set(key, { id: r.id, regNo: r.reg_no, course: r.course, batch: r.batch });
+    const entry: ActiveStudentMatchEntry = {
+      id: r.id,
+      regNo: String(r.reg_no || '').trim(),
+      admissionNo: String(r.admission_no || '').trim(),
+      course: r.course,
+      batch: r.batch,
+    };
+    byId.set(r.id, entry);
+    if (entry.regNo) {
+      const key = cleanFeeRollNo(entry.regNo);
+      if (key) byRegNo.set(key, entry);
     }
   }
-  return map;
+  return { byRegNo, byId };
+}
+
+function loadFeeMatchReviewMetaMap(): Map<
+  string,
+  {
+    id: string;
+    status: FeeMatchReviewStatus;
+    enteredKind: 'register_no' | 'aadhaar' | 'unknown';
+    conflictReason: string;
+    matchMethod: string;
+  }
+> {
+  try {
+    const rows = db
+      .prepare(
+        `SELECT id, exam_fee_id, status, entered_kind, conflict_reason, match_method
+         FROM fee_match_reviews`,
+      )
+      .all() as unknown as Array<{
+      id: string;
+      exam_fee_id: string;
+      status: FeeMatchReviewStatus;
+      entered_kind: 'register_no' | 'aadhaar' | 'unknown';
+      conflict_reason: string;
+      match_method: string;
+    }>;
+    const map = new Map<
+      string,
+      {
+        id: string;
+        status: FeeMatchReviewStatus;
+        enteredKind: 'register_no' | 'aadhaar' | 'unknown';
+        conflictReason: string;
+        matchMethod: string;
+      }
+    >();
+    for (const r of rows) {
+      map.set(String(r.exam_fee_id), {
+        id: String(r.id),
+        status: r.status,
+        enteredKind: r.entered_kind || 'unknown',
+        conflictReason: redactAadhaarInString(r.conflict_reason || ''),
+        matchMethod: String(r.match_method || ''),
+      });
+    }
+    return map;
+  } catch {
+    return new Map();
+  }
 }
 
 function loadActiveAllocationsByFeeId(): Map<string, ExamFeeAllocationSummary[]> {
@@ -360,20 +453,42 @@ function resolveFeeSemesters(params: {
 
 function mapDbExamFeeRow(
   row: DbExamFeeRow,
-  studentMap: Map<string, { id: string; regNo: string; course: string; batch: string }>,
+  studentMaps: {
+    byRegNo: Map<string, ActiveStudentMatchEntry>;
+    byId: Map<string, ActiveStudentMatchEntry>;
+  },
   allocMap: Map<string, ExamFeeAllocationSummary[]>,
   schedules: ScheduleWindowRow[],
+  reviewMap: Map<
+    string,
+    {
+      id: string;
+      status: FeeMatchReviewStatus;
+      enteredKind: 'register_no' | 'aadhaar' | 'unknown';
+      conflictReason: string;
+      matchMethod: string;
+    }
+  >,
 ): ExamFeeRecord {
-  const stuMatch = studentMap.get(cleanFeeRollNo(row.roll_no));
+  const reviewMeta = reviewMap.get(row.id);
+  const stuMatch =
+    (row.matched_student_id ? studentMaps.byId.get(row.matched_student_id) : undefined) ||
+    studentMaps.byRegNo.get(cleanFeeRollNo(row.roll_no));
   const isMatched = Boolean(stuMatch);
+  const safeRollNo = redactAadhaarInString(row.roll_no);
+  const isAadhaarRoll =
+    reviewMeta?.enteredKind === 'aadhaar' ||
+    isMaskedAadhaarFormat(safeRollNo) ||
+    isRawTwelveDigitAadhaarCandidate(row.roll_no);
+  const rollHintForCourse = isAadhaarRoll ? '' : safeRollNo;
   const normCourse = stuMatch?.course
-    ? normProgramme(stuMatch.course, stuMatch.regNo)
+    ? normProgramme(stuMatch.course, stuMatch.regNo || undefined)
     : row.course
-      ? normProgramme(row.course, row.roll_no)
+      ? normProgramme(row.course, rollHintForCourse || undefined)
       : '';
   const normBatch = stuMatch?.batch
-    ? normalizeBatchLabel(stuMatch.batch, normCourse, stuMatch.regNo)
-    : normalizeBatchLabel(row.batch, normCourse, row.roll_no);
+    ? normalizeBatchLabel(stuMatch.batch, normCourse, stuMatch.regNo || undefined)
+    : normalizeBatchLabel(row.batch, normCourse, rollHintForCourse || undefined);
 
   const amount = Number(row.amount) || 0;
   const allocations = row.deleted_at ? [] : allocMap.get(row.id) || [];
@@ -386,13 +501,27 @@ function mapDbExamFeeRow(
     String(row.capture || '').toLowerCase() === 'resync' ? 'resync' : 'live';
   const academicYear = normalizeAcademicYear(row.academic_year, row.receipt_date);
   const semMeta = resolveFeeSemesters({
-    row,
+    row: { ...row, roll_no: rollHintForCourse },
     normCourse,
     normBatch,
     academicYear,
     allocations,
     schedules,
   });
+
+  const enteredIdentifierKind: 'register_no' | 'aadhaar' | 'unknown' = reviewMeta
+    ? reviewMeta.enteredKind
+    : isAadhaarRoll
+      ? 'aadhaar'
+      : safeRollNo
+        ? 'register_no'
+        : 'unknown';
+
+  const matchStatus: FeeMatchReviewStatus | undefined = reviewMeta
+    ? reviewMeta.status
+    : isMatched
+      ? 'auto_linked'
+      : 'unmatched';
 
   return {
     id: row.id,
@@ -406,7 +535,7 @@ function mapDbExamFeeRow(
     paymentMode: row.payment_mode,
     paymentRef: row.payment_ref,
     counter: row.counter,
-    rollNo: row.roll_no,
+    rollNo: safeRollNo,
     studentName: row.student_name,
     fatherName: row.father_name,
     course: normCourse,
@@ -434,6 +563,11 @@ function mapDbExamFeeRow(
     deleteReason: row.delete_reason || '',
     restoredAt: row.restored_at || '',
     restoredBy: row.restored_by || '',
+    matchStatus,
+    enteredIdentifierKind,
+    matchConflictReason: reviewMeta?.conflictReason || '',
+    matchReviewId: reviewMeta?.id || '',
+    matchMethod: reviewMeta?.matchMethod || '',
     syncedAt: row.synced_at,
     createdAt: row.created_at,
     updatedAt: row.updated_at,
@@ -465,10 +599,13 @@ export function listExamFeeRecords(opts?: {
     .get() as unknown as { cnt: number };
   const deletedCount = Number(delCntRow?.cnt || 0);
 
-  const studentMap = loadActiveStudentMatchMap();
+  const studentMaps = loadActiveStudentMatchMaps();
   const allocMap = loadActiveAllocationsByFeeId();
   const schedules = loadScheduleWindows();
-  const items = rows.map((row) => mapDbExamFeeRow(row, studentMap, allocMap, schedules));
+  const reviewMap = loadFeeMatchReviewMetaMap();
+  const items = rows.map((row) =>
+    mapDbExamFeeRow(row, studentMaps, allocMap, schedules, reviewMap),
+  );
   let lastSynced: string | null = null;
   for (const item of items) {
     const candidate = item.syncedAt || item.updatedAt;
@@ -661,21 +798,32 @@ function buildDeletePreviewInternal(rawIds: string[]): {
   >();
 
   const studentRows = db
-    .prepare('SELECT id, reg_no, data_json FROM students WHERE deleted = 0')
-    .all() as unknown as Array<{ id: string; reg_no: string; data_json: string }>;
-  const studentMetaById = new Map<string, { regNo: string; fullName: string }>();
+    .prepare('SELECT id, reg_no, admission_no, data_json FROM students WHERE deleted = 0')
+    .all() as unknown as Array<{
+    id: string;
+    reg_no: string | null;
+    admission_no: string;
+    data_json: string;
+  }>;
+  const studentMetaById = new Map<string, { regNo: string; admissionNo: string; fullName: string }>();
   const studentIdByRoll = new Map<string, string>();
   for (const sr of studentRows) {
     let fullName = '';
+    let admFallback = '';
     try {
-      const parsed = JSON.parse(sr.data_json) as { fullName?: string };
+      const parsed = JSON.parse(sr.data_json) as { fullName?: string; admissionNo?: string };
       fullName = String(parsed.fullName || '');
+      admFallback = String(parsed.admissionNo || '');
     } catch {
       fullName = '';
     }
-    studentMetaById.set(String(sr.id), { regNo: String(sr.reg_no || ''), fullName });
-    const cr = cleanFeeRollNo(sr.reg_no);
-    if (cr) studentIdByRoll.set(cr, String(sr.id));
+    const regNo = String(sr.reg_no || '').trim();
+    const admissionNo = String(sr.admission_no || admFallback).trim();
+    studentMetaById.set(String(sr.id), { regNo, admissionNo, fullName });
+    if (regNo) {
+      const cr = cleanFeeRollNo(regNo);
+      if (cr) studentIdByRoll.set(cr, String(sr.id));
+    }
   }
 
   for (const a of activeAllocRows) {
@@ -686,7 +834,7 @@ function buildDeletePreviewInternal(rawIds: string[]): {
       notificationId: nid,
       notificationTitle: String(a.notification_title || nid),
       studentId: sid,
-      rollNo: meta?.regNo || '',
+      rollNo: meta?.regNo || (meta?.admissionNo ? `${meta.admissionNo} (pending)` : ''),
       fullName: meta?.fullName || '',
     });
   }
@@ -1262,7 +1410,10 @@ export function restoreExamFee(params: {
   });
 
   try {
-    const stuMatch = loadActiveStudentMatchMap().get(cleanFeeRollNo(row.roll_no));
+    const studentMaps = loadActiveStudentMatchMaps();
+    const stuMatch =
+      (row.matched_student_id ? studentMaps.byId.get(row.matched_student_id) : undefined) ||
+      studentMaps.byRegNo.get(cleanFeeRollNo(row.roll_no));
     const matchedStudentIds = stuMatch
       ? [stuMatch.id]
       : row.matched_student_id
@@ -1379,13 +1530,17 @@ export function registerExamFeeRoutes({
     }
 
     try {
-      const studentMap = loadActiveStudentMatchMap();
       const tombstones = loadActiveTombstoneLookup();
+      const autoLinkNameThreshold =
+        getAutomationSettings().prefs.autoLinkNameThreshold ?? DEFAULT_AUTO_LINK_NAME_THRESHOLD;
       const nowIso = new Date().toISOString();
       let ignored = 0;
       let tombstoneIgnored = 0;
       let invalid = 0;
       let unmatched = 0;
+      let autoLinkedAadhaar = 0;
+      let pendingReviewCount = 0;
+      let conflictCount = 0;
 
       interface PreparedFeeRow {
         id: string;
@@ -1408,6 +1563,7 @@ export function registerExamFeeRoutes({
         matchedStudentId: string;
         matched: number;
         capture: ExamFeeCaptureMode;
+        resolution: RollResolutionResult;
       }
 
       const toUpsert = new Map<string, PreparedFeeRow>();
@@ -1428,8 +1584,8 @@ export function registerExamFeeRoutes({
         const rawReceiptId = truncateStr(item.receipt_id, 64);
         const receiptNo = truncateStr(item.receipt_no, 64);
         const receiptId = rawReceiptId || (receiptNo ? `rno_${receiptNo}` : '');
-        const rollNo = truncateStr(item.roll_no, 32).replace(/\s+/g, '');
-        if (!receiptId || !rollNo) {
+        const rawRollInput = truncateStr(item.roll_no, 32).replace(/\s+/g, '');
+        if (!receiptId || !rawRollInput) {
           invalid++;
           continue;
         }
@@ -1471,22 +1627,29 @@ export function registerExamFeeRoutes({
               ? 'live'
               : defaultCapture;
 
-        const stuMatch = studentMap.get(cleanFeeRollNo(rollNo));
+        const studentName = truncateStr(item.student_name, 120);
+        const fatherName = truncateStr(item.father_name, 120);
         const rawCourse = truncateStr(item.course, 80);
         const rawBatch = truncateStr(item.batch, 32);
-        const normCourse = stuMatch?.course
-          ? normProgramme(stuMatch.course, stuMatch.regNo)
-          : rawCourse || NUMERIC_REG.test(rollNo)
-            ? normProgramme(rawCourse, rollNo)
-            : '';
-        const normBatch = stuMatch?.batch
-          ? normalizeBatchLabel(stuMatch.batch, normCourse, stuMatch.regNo)
-          : normalizeBatchLabel(rawBatch, normCourse, rollNo);
+
+        const resolution = resolveIncomingRollNo({
+          rollNo: rawRollInput,
+          studentName,
+          fatherName,
+          course: rawCourse,
+          batch: rawBatch,
+          autoLinkNameThreshold,
+        });
 
         const compositeKey = `${receiptId}::${headSpec.head}`;
         const rowId = `ef_${crypto.createHash('sha256').update(compositeKey).digest('hex').slice(0, 24)}`;
 
-        if (!stuMatch) unmatched++;
+        if (!resolution.matched) unmatched++;
+        if (resolution.enteredKind === 'aadhaar') {
+          if (resolution.matched) autoLinkedAadhaar++;
+          else if (resolution.reviewStatus === 'conflict') conflictCount++;
+          else if (resolution.reviewStatus === 'pending_review') pendingReviewCount++;
+        }
 
         toUpsert.set(compositeKey, {
           id: rowId,
@@ -1500,15 +1663,16 @@ export function registerExamFeeRoutes({
           paymentMode: truncateStr(item.payment_mode, 40),
           paymentRef,
           counter: truncateStr(item.counter, 60),
-          rollNo,
-          studentName: truncateStr(item.student_name, 120),
-          fatherName: truncateStr(item.father_name, 120),
-          course: normCourse,
-          batch: normBatch,
+          rollNo: resolution.storedRollNo,
+          studentName,
+          fatherName,
+          course: resolution.resolvedCourse,
+          batch: resolution.resolvedBatch,
           feeStudentId: truncateStr(item.fee_student_id, 40),
-          matchedStudentId: stuMatch ? stuMatch.id : '',
-          matched: stuMatch ? 1 : 0,
+          matchedStudentId: resolution.matchedStudentId,
+          matched: resolution.matched ? 1 : 0,
           capture,
+          resolution,
         });
       }
 
@@ -1536,8 +1700,14 @@ export function registerExamFeeRoutes({
             course = excluded.course,
             batch = excluded.batch,
             fee_student_id = excluded.fee_student_id,
-            matched_student_id = excluded.matched_student_id,
-            matched = excluded.matched,
+            matched_student_id = CASE
+              WHEN exam_fees.matched = 1 AND exam_fees.matched_student_id != '' AND excluded.matched = 0 THEN exam_fees.matched_student_id
+              ELSE excluded.matched_student_id
+            END,
+            matched = CASE
+              WHEN exam_fees.matched = 1 AND exam_fees.matched_student_id != '' AND excluded.matched = 0 THEN 1
+              ELSE excluded.matched
+            END,
             source = excluded.source,
             capture = CASE
               WHEN excluded.capture = 'resync' THEN 'resync'
@@ -1580,6 +1750,23 @@ export function registerExamFeeRoutes({
               nowIso,
               nowIso,
             );
+
+            if (row.resolution.reviewNeeded || row.resolution.enteredKind === 'aadhaar') {
+              upsertFeeMatchReviewForReceipt({
+                examFeeId: row.id,
+                receiptId: row.receiptId,
+                receiptNo: row.receiptNo,
+                receiptDate: row.receiptDate,
+                feeHead: row.feeHead,
+                feeType: row.feeType,
+                amount: row.amount,
+                studentName: row.studentName,
+                fatherName: row.fatherName,
+                course: row.course,
+                batch: row.batch,
+                resolution: row.resolution,
+              });
+            }
           }
 
           writeAuditLog({
@@ -1588,7 +1775,7 @@ export function registerExamFeeRoutes({
             actorRole: 'integration',
             action: 'EXAM_FEES_SYNCED',
             target: `${toUpsert.size} receipt item(s)`,
-            details: `Synced ${toUpsert.size} exam fee item(s) [capture=${defaultCapture}] from ${source} (${unmatched} unmatched, ${ignored} ignored, ${tombstoneIgnored} tombstoned).`,
+            details: `Synced ${toUpsert.size} exam fee item(s) [capture=${defaultCapture}] from ${source} (${unmatched} unmatched, ${autoLinkedAadhaar} auto-linked by Aadhaar, ${pendingReviewCount} pending review, ${conflictCount} conflict, ${ignored} ignored, ${tombstoneIgnored} tombstoned).`,
             ipAddress: extractClientIp(req),
           });
         });
@@ -1637,6 +1824,9 @@ export function registerExamFeeRoutes({
         tombstoneIgnored,
         invalid,
         unmatched,
+        autoLinkedAadhaar,
+        pendingReviewCount,
+        conflictCount,
         reconciledNotifications,
         capture: defaultCapture,
         lastSynced: nowIso,
@@ -1644,7 +1834,9 @@ export function registerExamFeeRoutes({
     } catch (err) {
       res.status(500).json({
         ok: false,
-        error: err instanceof Error ? err.message : 'Failed to store exam fee records.',
+        error: redactAadhaarInString(
+          err instanceof Error ? err.message : 'Failed to store exam fee records.',
+        ),
       });
     }
   });
@@ -1903,5 +2095,141 @@ export function registerExamFeeRoutes({
       }
     },
   );
+
+  // --- Fee Match Review Queue & 1-Click Unlink ---
+
+  app.get('/api/fee-matches/reviews', requireAuth, requirePermission('canView'), (req: Request, res: Response) => {
+    try {
+      const statusFilter = truncateStr(req.query.status, 32);
+      const result = listFeeMatchReviews(statusFilter);
+      res.json({ ok: true, ...result });
+    } catch (err) {
+      res.status(500).json({
+        ok: false,
+        error: redactAadhaarInString(err instanceof Error ? err.message : 'Failed to load fee match reviews.'),
+      });
+    }
+  });
+
+  app.post(
+    '/api/fee-matches/reviews/:id/confirm',
+    requireAuth,
+    requirePermission('canEdit'),
+    (req: Request, res: Response) => {
+      const actor = (req as FeeAuthRequest).authUser!;
+      try {
+        const reviewId = truncateStr(req.params.id, 120);
+        const body = (req.body || {}) as Record<string, unknown>;
+        const studentId = truncateStr(body.studentId, 120);
+        if (!studentId) {
+          res.status(400).json({ ok: false, error: 'studentId is required to confirm match.' });
+          return;
+        }
+        const out = confirmFeeMatchReview({
+          reviewId,
+          studentId,
+          note: typeof body.note === 'string' ? body.note : undefined,
+          saveAadhaarVariant: body.saveAadhaarVariant !== false,
+          actor,
+          ipAddress: extractClientIp(req),
+        });
+        res.json({ ok: true, ...out });
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : 'Failed to confirm fee match.';
+        const status = msg.startsWith('NOT_FOUND:') ? 404 : 400;
+        res.status(status).json({
+          ok: false,
+          error: redactAadhaarInString(msg.replace(/^(NOT_FOUND|CONFLICT|BAD_REQUEST):\s*/, '')),
+        });
+      }
+    },
+  );
+
+  app.post(
+    '/api/fee-matches/reviews/:id/reject',
+    requireAuth,
+    requirePermission('canEdit'),
+    (req: Request, res: Response) => {
+      const actor = (req as FeeAuthRequest).authUser!;
+      try {
+        const reviewId = truncateStr(req.params.id, 120);
+        const body = (req.body || {}) as Record<string, unknown>;
+        const out = rejectFeeMatchReview({
+          reviewId,
+          reason: typeof body.reason === 'string' ? body.reason : 'Rejected by staff',
+          actor,
+          ipAddress: extractClientIp(req),
+        });
+        res.json({ ok: true, ...out });
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : 'Failed to reject fee match.';
+        const status = msg.startsWith('NOT_FOUND:') ? 404 : 400;
+        res.status(status).json({
+          ok: false,
+          error: redactAadhaarInString(msg.replace(/^(NOT_FOUND|CONFLICT|BAD_REQUEST):\s*/, '')),
+        });
+      }
+    },
+  );
+
+  app.post(
+    '/api/fee-matches/reviews/:id/create-student',
+    requireAuth,
+    requirePermission('canAdd'),
+    (req: Request, res: Response) => {
+      const actor = (req as FeeAuthRequest).authUser!;
+      try {
+        const reviewId = truncateStr(req.params.id, 120);
+        const body = (req.body || {}) as Record<string, unknown>;
+        const out = createStudentFromFeeReview({
+          reviewId,
+          admissionNo: truncateStr(body.admissionNo, 40),
+          fullName: typeof body.fullName === 'string' ? body.fullName : undefined,
+          fatherName: typeof body.fatherName === 'string' ? body.fatherName : undefined,
+          dob: typeof body.dob === 'string' ? body.dob : undefined,
+          gender: typeof body.gender === 'string' ? body.gender : undefined,
+          course: typeof body.course === 'string' ? body.course : undefined,
+          batch: typeof body.batch === 'string' ? body.batch : undefined,
+          mobile: typeof body.mobile === 'string' ? body.mobile : undefined,
+          aadhaarConsentNote: typeof body.aadhaarConsentNote === 'string' ? body.aadhaarConsentNote : undefined,
+          actor,
+          ipAddress: extractClientIp(req),
+        });
+        res.status(201).json({ ok: true, ...out });
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : 'Failed to create student from fee review.';
+        const status = msg.startsWith('NOT_FOUND:') ? 404 : 400;
+        res.status(status).json({
+          ok: false,
+          error: redactAadhaarInString(msg.replace(/^(NOT_FOUND|CONFLICT|BAD_REQUEST):\s*/, '')),
+        });
+      }
+    },
+  );
+
+  const handleUnlink = (req: Request, res: Response): void => {
+    const actor = (req as FeeAuthRequest).authUser!;
+    try {
+      const id = truncateStr(req.params.id, 120);
+      const body = (req.body || {}) as Record<string, unknown>;
+      const out = unlinkFeeMatch({
+        idOrReviewId: id,
+        reason: typeof body.reason === 'string' ? body.reason : undefined,
+        actor,
+        ipAddress: extractClientIp(req),
+      });
+      res.json({ ok: true, ...out });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Failed to unlink fee match.';
+      const status = msg.startsWith('NOT_FOUND:') ? 404 : 400;
+      res.status(status).json({
+        ok: false,
+        error: redactAadhaarInString(msg.replace(/^(NOT_FOUND|CONFLICT|BAD_REQUEST):\s*/, '')),
+      });
+    }
+  };
+
+  app.post('/api/fee-matches/reviews/:id/unlink', requireAuth, requirePermission('canEdit'), handleUnlink);
+  app.post('/api/exam-fees/:id/unlink', requireAuth, requirePermission('canEdit'), handleUnlink);
 }
 

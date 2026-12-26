@@ -6,6 +6,7 @@ import {
   STUDENT_HEADER_RULES,
 } from '../data/aknuCatalog';
 import type { ExamFeeRecord, PaperResultRecord, RevaluationApplicationRecord, StudentRecord } from '../types/academic';
+import { isMaskedAadhaarFormatClient, maskAadhaarValue } from './aadhaar';
 
 function formatCellText(v: unknown): string {
   if (v instanceof Date) {
@@ -252,6 +253,90 @@ export function downloadReadmissionTemplate(): void {
   XLSX.writeFile(wb, 'aknu-readmission-order-template.xlsx');
 }
 
+export function downloadFirstYearTemplate(): void {
+  const sampleRows = [
+    {
+      admission_no: 'RGIL/2026/LLB/001',
+      name: 'ANANYA SRI DEVI',
+      father_name: 'RAMESH BABU',
+      dob: '14/08/2004',
+      gender: 'Female',
+      aadhaar: '234567890124',
+      course: 'LL.B. (3-Year)',
+      batch: '2026–29',
+      mobile: '9848011223',
+      email: 'ananya@example.com',
+      caste: 'OC',
+      admissionCategory: 'Convener',
+    },
+    {
+      admission_no: 'RGIL/2026/BALLB/001',
+      name: 'KIRAN KUMAR REDDY',
+      father_name: 'SUBBA RAO',
+      dob: '21/03/2008',
+      gender: 'Male',
+      aadhaar: '345678901238',
+      course: 'B.A. LL.B. (5-Year)',
+      batch: '2026–31',
+      mobile: '9848044556',
+      email: 'kiran@example.com',
+      caste: 'BC-B',
+      admissionCategory: 'Management',
+    },
+  ];
+  const headers = [
+    'admission_no',
+    'name',
+    'father_name',
+    'dob',
+    'gender',
+    'aadhaar',
+    'course',
+    'batch',
+    'mobile',
+    'email',
+    'caste',
+    'admissionCategory',
+  ];
+  const wb = XLSX.utils.book_new();
+  const ws = XLSX.utils.json_to_sheet(sampleRows, { header: headers });
+  ws['!cols'] = headers.map((h) => ({ wch: Math.max(16, h.length + 6) }));
+  XLSX.utils.book_append_sheet(wb, ws, 'FirstYearStudents');
+
+  const guide = [
+    {
+      Column: 'admission_no',
+      Requirement: 'Required (unique)',
+      Notes: 'College admission number used until AKNU issues Register Numbers.',
+    },
+    {
+      Column: 'name, father_name',
+      Requirement: 'Required',
+      Notes: 'Student name and father name as per SSC / admission form.',
+    },
+    {
+      Column: 'dob, gender',
+      Requirement: 'Recommended (DD/MM/YYYY)',
+      Notes: 'Used for duplicate detection and admission records.',
+    },
+    {
+      Column: 'aadhaar',
+      Requirement: '12-digit Aadhaar (Verhoeff validated)',
+      Notes: 'Encrypted with AES-256-GCM at rest on the server; masked everywhere in the UI and exports.',
+    },
+    {
+      Column: 'course, batch',
+      Requirement: 'Required',
+      Notes: 'Course: LL.B. (3-Year) or B.A. LL.B. (5-Year). Batch: e.g. 2026–29 or 2026–31.',
+    },
+  ];
+  const wsGuide = XLSX.utils.json_to_sheet(guide);
+  wsGuide['!cols'] = [{ wch: 24 }, { wch: 36 }, { wch: 64 }];
+  XLSX.utils.book_append_sheet(wb, wsGuide, 'Guide');
+
+  XLSX.writeFile(wb, 'rgil-first-year-template.xlsx');
+}
+
 export function exportFullWorkbook(
   students: StudentRecord[],
   results: PaperResultRecord[],
@@ -269,7 +354,7 @@ export function exportFullWorkbook(
     'FULL NAME AS PER SSC (IN CAPITAL LETTERS)': s.fullName,
     GENDER: s.gender,
     'DATE OF BIRTH (DD/MM/YYYY)': s.dob,
-    'AADHAAR NUMBER': s.aadhaarMasked,
+    'AADHAAR NUMBER': maskAadhaarValue(s.aadhaarMasked),
     'NAME AS PER AADHAAR CARD': s.aadhaarName || '',
     'IDENTIFICATION MARKS (Moles as per SSC)': s.identificationMarks || '',
     'APAAR ID': s.apaarId,
@@ -368,7 +453,8 @@ export function exportFullWorkbook(
 
 export function exportFilteredStudents(students: StudentRecord[]): void {
   const rows = students.map((s) => ({
-    'Register No.': s.regNo,
+    'Register No.': s.regNo || 'Pending',
+    'Admission No.': s.admissionNo || '',
     'Student Name': s.fullName,
     Course: s.course,
     Batch: s.batch,
@@ -415,8 +501,12 @@ function examFeeExportRows(items: ExamFeeRecord[], includeDeleted = false) {
         : f.semester
           ? `Sem ${f.semester}`
           : '';
+    const safeRoll =
+      f.enteredIdentifierKind === 'aadhaar' || isMaskedAadhaarFormatClient(f.rollNo)
+        ? maskAadhaarValue(f.rollNo)
+        : f.rollNo;
     const base: Record<string, string | number> = {
-      'Roll No': f.rollNo,
+      'Roll No': safeRoll,
       'Student Name': f.studentName,
       Course: f.course,
       Batch: f.batch,
