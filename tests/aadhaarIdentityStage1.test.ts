@@ -817,3 +817,75 @@ test('Stage 1 Bulk First-Year Upload: Verhoeff/duplicate preview, atomic import 
     fs.rmSync(workDir, { recursive: true, force: true });
   }
 });
+
+test('Deleted student Aadhaar number can be reused when re-adding a student, while active duplicates remain blocked', () => {
+  const workDir = fs.mkdtempSync(path.join(os.tmpdir(), 'rgil-del-readd-'));
+  const dbFile = path.join(workDir, 'rgil.sqlite');
+
+  try {
+    const probeCode = `
+      import { db } from './server/db.ts';
+      import { makeVerhoeffAadhaar } from './server/aadhaarCrypto.ts';
+      import { syncStudentIdentifiers } from './server/studentIdentity.ts';
+
+      const aad = makeVerhoeffAadhaar('41234567890');
+      const now = new Date().toISOString();
+
+      const insertStu = (id, deleted) => {
+        db.prepare(\`
+          INSERT INTO students (
+            id, reg_no, admission_no, aadhaar_enc, aadhaar_last4, aadhaar_hmac, aadhaar_consent_note,
+            course, batch, status, deleted, data_json, owner_id, created_at, updated_at
+          ) VALUES (?, NULL, ?, '', '', '', '', 'LL.B. (3-Year)', '2026-29', 'Provisional', ?, ?, 'usr_admin', ?, ?)
+        \`).run(id, 'ADM-' + id, deleted, JSON.stringify({ id, fullName: 'TEST ' + id }), now, now);
+      };
+
+      // 1. Active student saves Aadhaar
+      insertStu('stu_active_1', 0);
+      syncStudentIdentifiers({
+        studentId: 'stu_active_1',
+        admissionNo: 'ADM-stu_active_1',
+        rawAadhaar: aad,
+        source: 'manual_add',
+      });
+
+      // 2. Second active student attempting same Aadhaar MUST fail
+      insertStu('stu_active_2', 0);
+      let activeConflictErr = '';
+      try {
+        syncStudentIdentifiers({
+          studentId: 'stu_active_2',
+          admissionNo: 'ADM-stu_active_2',
+          rawAadhaar: aad,
+          source: 'manual_add',
+        });
+      } catch (e) {
+        activeConflictErr = e.message;
+      }
+
+      // 3. Mark stu_active_1 soft-deleted while leaving its stale row in identifiers (simulating pre-fix DB)
+      db.prepare('UPDATE students SET deleted = 1 WHERE id = ?').run('stu_active_1');
+
+      // 4. Re-adding with stu_active_2 succeeds and reassigns the identifier row cleanly
+      const synced = syncStudentIdentifiers({
+        studentId: 'stu_active_2',
+        admissionNo: 'ADM-stu_active_2',
+        rawAadhaar: aad,
+        source: 'manual_add',
+      });
+      const ownerAfterReadd = db
+        .prepare("SELECT student_id FROM identifiers WHERE type = 'aadhaar' AND lookup_hash = ?")
+        .get(synced.aadhaarHmac);
+
+      console.log(JSON.stringify({ activeConflictErr, syncedLast4: synced.aadhaarLast4, ownerAfterReadd }));
+    `;
+
+    const res = runProbe(dbFile, probeCode);
+    assert.equal(res.activeConflictErr, 'Another active student already uses this Aadhaar number.');
+    assert.equal(res.syncedLast4.length, 4);
+    assert.equal(res.ownerAfterReadd.student_id, 'stu_active_2');
+  } finally {
+    fs.rmSync(workDir, { recursive: true, force: true });
+  }
+});
+

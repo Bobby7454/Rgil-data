@@ -434,6 +434,8 @@ function upsertStudentRow(
         String(record.id),
       );
     }
+  } else {
+    db.prepare('DELETE FROM identifiers WHERE student_id = ?').run(String(record.id));
   }
 }
 

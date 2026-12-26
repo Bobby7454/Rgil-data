@@ -451,8 +451,10 @@ export function syncStudentIdentifiers(params: {
     const nextHmac = computeIdentifierLookupHash('aadhaar', digits);
     const conflict = db
       .prepare(
-        `SELECT student_id FROM identifiers
-         WHERE type = 'aadhaar' AND lookup_hash = ? AND student_id != ?
+        `SELECT i.student_id
+         FROM identifiers i
+         INNER JOIN students s ON s.id = i.student_id
+         WHERE i.type = 'aadhaar' AND i.lookup_hash = ? AND i.student_id != ? AND s.deleted = 0
          LIMIT 1`,
       )
       .get(nextHmac, studentId) as unknown as { student_id: string } | undefined;
@@ -554,7 +556,9 @@ export function syncStudentIdentifiers(params: {
       ON CONFLICT(type, lookup_hash) DO UPDATE SET
         student_id = excluded.student_id,
         value_enc = excluded.value_enc,
-        last4 = excluded.last4
+        last4 = excluded.last4,
+        source = excluded.source,
+        created_at = excluded.created_at
     `).run(
       `id_${crypto.randomUUID()}`,
       studentId,

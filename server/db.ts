@@ -1708,9 +1708,9 @@ db.exec(`
     CREATE INDEX IF NOT EXISTS idx_first_year_batches_created ON first_year_upload_batches(created_at DESC);
   `);
 
-  // Idempotent backfill of existing students into identifiers & encrypted Aadhaar (never fails startup if AADHAAR_KEY is unset)
+  // Idempotent backfill of active students into identifiers & encrypted Aadhaar (never fails startup if AADHAAR_KEY is unset)
   const existingStudents = db
-    .prepare('SELECT id, reg_no, admission_no, aadhaar_enc, aadhaar_last4, aadhaar_hmac, data_json, created_at FROM students')
+    .prepare('SELECT id, reg_no, admission_no, aadhaar_enc, aadhaar_last4, aadhaar_hmac, data_json, created_at FROM students WHERE deleted = 0')
     .all() as unknown as Array<{
     id: string;
     reg_no: string | null;
@@ -1737,6 +1737,7 @@ db.exec(`
   const nowIso = new Date().toISOString();
   db.exec('BEGIN IMMEDIATE');
   try {
+    db.prepare('DELETE FROM identifiers WHERE student_id IN (SELECT id FROM students WHERE deleted = 1)').run();
     for (const s of existingStudents) {
       let parsed: Record<string, unknown> = {};
       try {
