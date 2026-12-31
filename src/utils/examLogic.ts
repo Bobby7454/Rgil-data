@@ -17,6 +17,7 @@ import type {
   CandidateSupplementarySemesterComponent,
   CombinedExamCandidate,
   ComponentPendingBadge,
+  CrossTypeSurplusSuggestion,
   DetectedBatchOutlier,
   DetectedBatchSemesterSummary,
   ExamAcknowledgementRecord,
@@ -808,8 +809,22 @@ export function filterCandidatesByAttention(
         Boolean(c.hasAckConflict) ||
         Boolean(c.hasVoidedAckMissingPayment) ||
         Boolean(c.hasOutOfWindowMatch) ||
+        Boolean(c.hasAllocationConfirmationNeeded) ||
+        (c.crossTypeSurplusSuggestions && c.crossTypeSurplusSuggestions.length > 0) ||
+        Boolean(c.autoIssueBlockedReason) ||
         (c.needsAttentionReasons && c.needsAttentionReasons.length > 0),
     );
+  }
+  if (attentionFilter === 'ALLOCATION_NEEDS_CONFIRMATION') {
+    return items.filter((c) => Boolean(c.hasAllocationConfirmationNeeded));
+  }
+  if (attentionFilter === 'SURPLUS_SUGGESTION') {
+    return items.filter(
+      (c) => (c.crossTypeSurplusSuggestions && c.crossTypeSurplusSuggestions.length > 0),
+    );
+  }
+  if (attentionFilter === 'AUTO_ISSUE_BLOCKED') {
+    return items.filter((c) => Boolean(c.autoIssueBlockedReason));
   }
   if (attentionFilter === 'REGULAR_PAID_SUPP_PENDING') {
     return items.filter((c) => c.pendingBadge === 'Supplementary pending');
@@ -1984,6 +1999,11 @@ export interface StudentAttentionMeta {
   hasAckConflict: boolean;
   ackConflictReason: string;
   hasOutOfWindowMatch: boolean;
+  hasAllocationConfirmationNeeded?: boolean;
+  allocationMismatchReason?: string;
+  crossTypeSurplusSuggestions?: CrossTypeSurplusSuggestion[];
+  autoIssueBlockedReason?: string;
+  readyToIssueReason?: string;
 }
 
 export function assembleCombinedCandidates(params: {
@@ -2210,6 +2230,11 @@ export function assembleCombinedCandidates(params: {
     const hasAckConflict = Boolean(attMeta?.hasAckConflict);
     const ackConflictReason = attMeta?.ackConflictReason || '';
     const hasOutOfWindowMatch = Boolean(attMeta?.hasOutOfWindowMatch);
+    const hasAllocationConfirmationNeeded = Boolean(attMeta?.hasAllocationConfirmationNeeded);
+    const allocationMismatchReason = attMeta?.allocationMismatchReason || '';
+    const crossTypeSurplusSuggestions = attMeta?.crossTypeSurplusSuggestions || [];
+    const autoIssueBlockedReason = attMeta?.autoIssueBlockedReason || '';
+    const readyToIssueReason = attMeta?.readyToIssueReason || '';
     const hasVoidedAckMissingPayment = Boolean(!ack && voidedAck && !everyActiveCompPaid);
 
     const needsAttentionReasons: string[] = [];
@@ -2217,6 +2242,17 @@ export function assembleCombinedCandidates(params: {
     if (needsVerification) needsAttentionReasons.push('Verify optional paper');
     if (regularComponents.some((rc) => rc.missingOptionalGroups.length > 0)) {
       needsAttentionReasons.push('Missing optional paper choice');
+    }
+    if (hasAllocationConfirmationNeeded) {
+      needsAttentionReasons.push('Allocation needs confirmation');
+    }
+    if (crossTypeSurplusSuggestions.length > 0) {
+      needsAttentionReasons.push(
+        crossTypeSurplusSuggestions[0].message || 'Cross-type surplus available',
+      );
+    }
+    if (autoIssueBlockedReason && !ack && !readyToIssueReason) {
+      needsAttentionReasons.push(`Not issued automatically: ${autoIssueBlockedReason}`);
     }
     if (hasOverpaymentWarning) {
       needsAttentionReasons.push('Unallocated / Overpaid');
@@ -2264,6 +2300,11 @@ export function assembleCombinedCandidates(params: {
       ackConflictReason,
       hasVoidedAckMissingPayment,
       hasOutOfWindowMatch,
+      hasAllocationConfirmationNeeded,
+      allocationMismatchReason,
+      crossTypeSurplusSuggestions,
+      autoIssueBlockedReason,
+      readyToIssueReason,
       needsAttentionReasons,
       acknowledgement: ack,
       voidedAcknowledgement: voidedAck,
@@ -2311,6 +2352,11 @@ export function assembleCombinedCandidates(params: {
       ackConflictReason: comb.ackConflictReason,
       hasVoidedAckMissingPayment: comb.hasVoidedAckMissingPayment,
       hasOutOfWindowMatch: comb.hasOutOfWindowMatch,
+      hasAllocationConfirmationNeeded: comb.hasAllocationConfirmationNeeded,
+      allocationMismatchReason: comb.allocationMismatchReason,
+      crossTypeSurplusSuggestions: comb.crossTypeSurplusSuggestions,
+      autoIssueBlockedReason: comb.autoIssueBlockedReason,
+      readyToIssueReason: comb.readyToIssueReason,
       needsAttentionReasons: comb.needsAttentionReasons,
     };
   });
@@ -2366,6 +2412,11 @@ export function assembleCombinedCandidates(params: {
       ackConflictReason: comb.ackConflictReason,
       hasVoidedAckMissingPayment: comb.hasVoidedAckMissingPayment,
       hasOutOfWindowMatch: comb.hasOutOfWindowMatch,
+      hasAllocationConfirmationNeeded: comb.hasAllocationConfirmationNeeded,
+      allocationMismatchReason: comb.allocationMismatchReason,
+      crossTypeSurplusSuggestions: comb.crossTypeSurplusSuggestions,
+      autoIssueBlockedReason: comb.autoIssueBlockedReason,
+      readyToIssueReason: comb.readyToIssueReason,
       needsAttentionReasons: comb.needsAttentionReasons,
     };
   });

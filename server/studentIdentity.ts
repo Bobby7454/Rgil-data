@@ -738,7 +738,7 @@ export interface RollResolutionResult {
   candidates: FeeMatchCandidateSuggestion[];
 }
 
-interface ActiveCandidateMeta {
+export interface ActiveCandidateMeta {
   id: string;
   regNo: string;
   admissionNo: string;
@@ -749,7 +749,7 @@ interface ActiveCandidateMeta {
   aadhaarLast4: string;
 }
 
-function loadActiveStudentMetaMap(): Map<string, ActiveCandidateMeta> {
+export function loadActiveStudentMetaMap(): Map<string, ActiveCandidateMeta> {
   const rows = db
     .prepare(
       `SELECT id, reg_no, admission_no, aadhaar_last4, course, batch, data_json
@@ -781,6 +781,93 @@ function loadActiveStudentMetaMap(): Map<string, ActiveCandidateMeta> {
     });
   }
   return map;
+}
+
+function hydrateSingleActiveStudentMeta(r: {
+  id: string;
+  reg_no: string | null;
+  admission_no: string;
+  aadhaar_last4: string;
+  course: string;
+  batch: string;
+  data_json: string;
+}): ActiveCandidateMeta {
+  const parsed = safeJsonParse<Record<string, unknown>>(r.data_json, {});
+  return {
+    id: r.id,
+    regNo: String(r.reg_no || '').trim(),
+    admissionNo: String(r.admission_no || parsed.admissionNo || '').trim(),
+    fullName: String(parsed.fullName || '').trim(),
+    fatherName: String(parsed.fatherName || '').trim(),
+    course: String(r.course || parsed.course || '').trim(),
+    batch: String(r.batch || parsed.batch || '').trim(),
+    aadhaarLast4: String(r.aadhaar_last4 || '').trim(),
+  };
+}
+
+function loadSingleActiveStudentMetaById(studentId: string): ActiveCandidateMeta | undefined {
+  const row = db
+    .prepare(
+      `SELECT id, reg_no, admission_no, aadhaar_last4, course, batch, data_json
+       FROM students
+       WHERE deleted = 0 AND id = ?
+       LIMIT 1`,
+    )
+    .get(studentId) as unknown as
+    | {
+        id: string;
+        reg_no: string | null;
+        admission_no: string;
+        aadhaar_last4: string;
+        course: string;
+        batch: string;
+        data_json: string;
+      }
+    | undefined;
+  return row ? hydrateSingleActiveStudentMeta(row) : undefined;
+}
+
+function loadSingleActiveStudentMetaByRegNo(cleanRoll: string): ActiveCandidateMeta | undefined {
+  if (!cleanRoll) return undefined;
+  const exactRow = db
+    .prepare(
+      `SELECT id, reg_no, admission_no, aadhaar_last4, course, batch, data_json
+       FROM students
+       WHERE deleted = 0 AND reg_no = ?
+       LIMIT 1`,
+    )
+    .get(cleanRoll) as unknown as
+    | {
+        id: string;
+        reg_no: string | null;
+        admission_no: string;
+        aadhaar_last4: string;
+        course: string;
+        batch: string;
+        data_json: string;
+      }
+    | undefined;
+  if (exactRow) return hydrateSingleActiveStudentMeta(exactRow);
+
+  const normRow = db
+    .prepare(
+      `SELECT id, reg_no, admission_no, aadhaar_last4, course, batch, data_json
+       FROM students
+       WHERE deleted = 0 AND reg_no IS NOT NULL AND UPPER(REPLACE(reg_no, ' ', '')) = ?
+       LIMIT 1`,
+    )
+    .get(cleanRoll) as unknown as
+    | {
+        id: string;
+        reg_no: string | null;
+        admission_no: string;
+        aadhaar_last4: string;
+        course: string;
+        batch: string;
+        data_json: string;
+      }
+    | undefined;
+  return normRow ? hydrateSingleActiveStudentMeta(normRow) : undefined;
 }
 
 function buildSuggestion(params: {
@@ -831,6 +918,7 @@ export function resolveIncomingRollNo(params: {
   walkinConflictNameThreshold?: number;
   walkinTypoNameThreshold?: number;
   activeStudentsById?: Map<string, ActiveCandidateMeta>;
+  getActiveStudentsById?: () => Map<string, ActiveCandidateMeta>;
 }): RollResolutionResult {
   const cleanRoll = cleanRollMatch(params.rollNo);
   const cleanAadhaar = cleanRollMatch(params.aadhaarNo);
@@ -864,7 +952,15 @@ export function resolveIncomingRollNo(params: {
       )
     : exactThreshold;
 
-  const stuById = params.activeStudentsById || loadActiveStudentMetaMap();
+  const getStuById = (sid: string): ActiveCandidateMeta | undefined => {
+    if (params.activeStudentsById) return params.activeStudentsById.get(sid);
+    return loadSingleActiveStudentMetaById(sid);
+  };
+  const getFullStuMap = (): Map<string, ActiveCandidateMeta> => {
+    if (params.activeStudentsById) return params.activeStudentsById;
+    if (params.getActiveStudentsById) return params.getActiveStudentsById();
+    return loadActiveStudentMetaMap();
+  };
 
   // 1. Exact register_no check when roll_no is supplied (identifiers table first, then students.reg_no)
   if (cleanRoll) {
@@ -879,14 +975,18 @@ export function resolveIncomingRollNo(params: {
       )
       .get(regHash) as unknown as { student_id: string } | undefined;
 
-    let regMatchedStu: ActiveCandidateMeta | undefined = idMatch ? stuById.get(idMatch.student_id) : undefined;
+    let regMatchedStu: ActiveCandidateMeta | undefined = idMatch
+      ? getStuById(idMatch.student_id)
+      : undefined;
     if (!regMatchedStu) {
-      for (const s of stuById.values()) {
-        if (s.regNo && cleanRollMatch(s.regNo) === cleanRoll) {
-          regMatchedStu = s;
-          break;
-        }
-      }
+      regMatchedStu = params.activeStudentsById
+        ? (() => {
+            for (const s of params.activeStudentsById.values()) {
+              if (s.regNo && cleanRollMatch(s.regNo) === cleanRoll) return s;
+            }
+            return undefined;
+          })()
+        : loadSingleActiveStudentMetaByRegNo(cleanRoll);
     }
 
     if (regMatchedStu) {
@@ -1038,7 +1138,7 @@ export function resolveIncomingRollNo(params: {
     if (matchedIds.size > 0) {
       const suggestions: FeeMatchCandidateSuggestion[] = [];
       for (const [sid, idType] of matchedIds.entries()) {
-        const stu = stuById.get(sid);
+        const stu = getStuById(sid);
         if (!stu) continue;
         suggestions.push(
           buildSuggestion({
@@ -1198,7 +1298,7 @@ export function resolveIncomingRollNo(params: {
       if (uniqueStuIds.length > 0) {
         const suggestions: FeeMatchCandidateSuggestion[] = [];
         for (const sid of uniqueStuIds) {
-          const stu = stuById.get(sid);
+          const stu = getStuById(sid);
           if (!stu) continue;
           suggestions.push(
             buildSuggestion({
@@ -1277,6 +1377,7 @@ export function resolveIncomingRollNo(params: {
   // 5. Name + Cohort suggestions ONLY (NEVER auto-link)
   const nameSuggestions: FeeMatchCandidateSuggestion[] = [];
   if (normalizePersonName(params.studentName)) {
+    const stuById = getFullStuMap();
     const feeCourseKey = feeCourseNorm ? courseKeyOf(feeCourseNorm) : '';
     for (const stu of stuById.values()) {
       const stuCourseKey = courseKeyOf(normProgramme(stu.course, stu.regNo), stu.regNo);

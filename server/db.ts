@@ -36,7 +36,7 @@ db.exec(`
   PRAGMA journal_mode = WAL;
   PRAGMA synchronous = NORMAL;
   PRAGMA foreign_keys = ON;
-  PRAGMA busy_timeout = 5000;
+  PRAGMA busy_timeout = 10000;
 `);
 
 // Create an atomic pre-migration backup once if Stage A tables do not yet exist on an existing database
@@ -1899,6 +1899,210 @@ db.exec(`
 
     CREATE INDEX IF NOT EXISTS idx_reg_no_mapping_batches_created ON reg_no_mapping_batches(created_at DESC);
   `);
+}
+
+// Idempotent Migration: Exact-fit allocation confirmation columns, exam_fees.semester_hint, and auto-ack prefs seed
+{
+  const allocCols = db
+    .prepare('PRAGMA table_info(exam_fee_allocations)')
+    .all() as unknown as Array<{ name: string }>;
+  const allocColSet = new Set(allocCols.map((c) => c.name));
+  const efCols2 = db
+    .prepare('PRAGMA table_info(exam_fees)')
+    .all() as unknown as Array<{ name: string }>;
+  const efColSet2 = new Set(efCols2.map((c) => c.name));
+
+  const needsAllocOrFeeCols =
+    !allocColSet.has('needs_confirmation') ||
+    !allocColSet.has('confirmation_reason') ||
+    !allocColSet.has('confirmed_by') ||
+    !allocColSet.has('confirmed_at') ||
+    !efColSet2.has('semester_hint');
+
+  if (DB_EXISTED_BEFORE_OPEN && DB_FILE !== ':memory:' && needsAllocOrFeeCols) {
+    try {
+      const backupDir = path.join(path.dirname(DB_FILE), 'backups');
+      fs.mkdirSync(backupDir, { recursive: true });
+      const stamp = new Date().toISOString().replace(/[:.]/g, '-');
+      const backupPath = path
+        .join(backupDir, `rgil-pre-exact-alloc-autoack-${stamp}.sqlite`)
+        .replace(/'/g, "''");
+      db.exec(`VACUUM INTO '${backupPath}'`);
+    } catch (err) {
+      console.warn(
+        'Pre-exact-alloc-autoack DB backup skipped:',
+        err instanceof Error ? err.message : err,
+      );
+    }
+  }
+
+  if (!allocColSet.has('needs_confirmation')) {
+    db.exec(
+      'ALTER TABLE exam_fee_allocations ADD COLUMN needs_confirmation INTEGER NOT NULL DEFAULT 0;',
+    );
+  }
+  if (!allocColSet.has('confirmation_reason')) {
+    db.exec(
+      "ALTER TABLE exam_fee_allocations ADD COLUMN confirmation_reason TEXT NOT NULL DEFAULT '';",
+    );
+  }
+  if (!allocColSet.has('confirmed_by')) {
+    db.exec(
+      "ALTER TABLE exam_fee_allocations ADD COLUMN confirmed_by TEXT NOT NULL DEFAULT '';",
+    );
+  }
+  if (!allocColSet.has('confirmed_at')) {
+    db.exec(
+      "ALTER TABLE exam_fee_allocations ADD COLUMN confirmed_at TEXT NOT NULL DEFAULT '';",
+    );
+  }
+  if (!efColSet2.has('semester_hint')) {
+    db.exec('ALTER TABLE exam_fees ADD COLUMN semester_hint INTEGER DEFAULT NULL;');
+  }
+
+  db.exec(
+    'CREATE INDEX IF NOT EXISTS idx_exam_alloc_needs_conf ON exam_fee_allocations(notification_id, status, needs_confirmation);',
+  );
+
+  // Idempotently seed autoIssueAckWhenPaid + autoIssueAckEnabledSince in automation_settings
+  const prefsRow = db
+    .prepare("SELECT value_json FROM automation_settings WHERE key = 'prefs'")
+    .get() as unknown as { value_json?: string } | undefined;
+  let parsedPrefs: Record<string, unknown> = {};
+  if (prefsRow?.value_json) {
+    try {
+      parsedPrefs = JSON.parse(prefsRow.value_json) as Record<string, unknown>;
+    } catch {
+      parsedPrefs = {};
+    }
+  }
+  const hasAutoFlag = typeof parsedPrefs.autoIssueAckWhenPaid === 'boolean';
+  const hasEnabledSince =
+    typeof parsedPrefs.autoIssueAckEnabledSince === 'string' &&
+    parsedPrefs.autoIssueAckEnabledSince.trim().length > 0;
+  if (!prefsRow || !hasAutoFlag || !hasEnabledSince) {
+    const nowIso = new Date().toISOString();
+    const seededPrefs: Record<string, unknown> = {
+      autoLinkFeesOnStudentSave: true,
+      autoSyncStaleClassifications: true,
+      dailySummaryEnabled: true,
+      autoLinkNameThreshold: 0.85,
+      walkinExactNameThreshold: 0.7,
+      walkinConflictNameThreshold: 0.5,
+      walkinTypoNameThreshold: 0.9,
+      pendingRegNoMaxDays: 30,
+      unmatchedWalkinMaxDays: 3,
+      ...parsedPrefs,
+      autoIssueAckWhenPaid: hasAutoFlag ? parsedPrefs.autoIssueAckWhenPaid : true,
+      autoIssueAckEnabledSince: hasEnabledSince
+        ? parsedPrefs.autoIssueAckEnabledSince
+        : nowIso,
+    };
+    db.prepare(
+      `INSERT INTO automation_settings (key, value_json, updated_by, updated_at)
+       VALUES ('prefs', ?, 'system', ?)
+       ON CONFLICT(key) DO UPDATE SET
+         value_json = excluded.value_json,
+         updated_at = excluded.updated_at`,
+    ).run(JSON.stringify(seededPrefs), nowIso);
+  }
+
+  // Idempotent Stage 2 Migration: fee_head as strict source-of-truth (fee_type_note) + speed/concurrency indexes
+  if (!efColSet2.has('fee_type_note')) {
+    if (DB_EXISTED_BEFORE_OPEN && DB_FILE !== ':memory:') {
+      try {
+        const backupDir = path.join(path.dirname(DB_FILE), 'backups');
+        fs.mkdirSync(backupDir, { recursive: true });
+        const stamp = new Date().toISOString().replace(/[:.]/g, '-');
+        const backupPath = path
+          .join(backupDir, `rgil-pre-stage2-feehead-${stamp}.sqlite`)
+          .replace(/'/g, "''");
+        db.exec(`VACUUM INTO '${backupPath}'`);
+      } catch (err) {
+        console.warn(
+          'Pre-Stage-2 feehead DB backup skipped:',
+          err instanceof Error ? err.message : err,
+        );
+      }
+    }
+    db.exec("ALTER TABLE exam_fees ADD COLUMN fee_type_note TEXT NOT NULL DEFAULT '';");
+  }
+
+  // Idempotently repair any historical rows where fee_type disagrees with fee_head
+  db.exec(`
+    UPDATE exam_fees
+    SET
+      fee_type_note = CASE
+        WHEN TRIM(COALESCE(fee_type_note, '')) != '' THEN fee_type_note
+        ELSE 'Fee type corrected from "' || fee_type || '" to "Regular" based on fee head "' || fee_head || '" during startup migration.'
+      END,
+      fee_type = 'Regular'
+    WHERE fee_head IN ('Exam Fee', 'UG Exam Fee') AND fee_type != 'Regular';
+
+    UPDATE exam_fees
+    SET
+      fee_type_note = CASE
+        WHEN TRIM(COALESCE(fee_type_note, '')) != '' THEN fee_type_note
+        ELSE 'Fee type corrected from "' || fee_type || '" to "Supplementary" based on fee head "' || fee_head || '" during startup migration.'
+      END,
+      fee_type = 'Supplementary'
+    WHERE fee_head = 'UG Supply Fee' AND fee_type != 'Supplementary';
+
+    UPDATE exam_fees
+    SET
+      fee_type_note = CASE
+        WHEN TRIM(COALESCE(fee_type_note, '')) != '' THEN fee_type_note
+        ELSE 'Fee type corrected from "' || fee_type || '" to "Revaluation" based on fee head "' || fee_head || '" during startup migration.'
+      END,
+      fee_type = 'Revaluation'
+    WHERE fee_head = 'Revaluation Fee' AND fee_type != 'Revaluation';
+  `);
+
+  // Performance indexes for O(1)/indexed fee push, eligibility, counter status, and registration lookups
+  db.exec(`
+    CREATE INDEX IF NOT EXISTS idx_exam_fees_deleted_receipt_head
+      ON exam_fees(deleted_at, receipt_id, fee_head);
+    CREATE INDEX IF NOT EXISTS idx_exam_fees_deleted_rno_head_counter
+      ON exam_fees(deleted_at, receipt_no, fee_head, counter);
+    CREATE INDEX IF NOT EXISTS idx_exam_fees_matched_stu_date
+      ON exam_fees(matched_student_id, deleted_at, receipt_date);
+    CREATE INDEX IF NOT EXISTS idx_exam_fees_deleted_type_date
+      ON exam_fees(deleted_at, fee_type, receipt_date DESC);
+    CREATE INDEX IF NOT EXISTS idx_exam_fee_tombstones_active
+      ON exam_fee_tombstones(active, receipt_no);
+    CREATE INDEX IF NOT EXISTS idx_exam_registrations_notif_stu
+      ON exam_registrations(notification_id, student_id);
+    CREATE INDEX IF NOT EXISTS idx_exam_registrations_stu_notif
+      ON exam_registrations(student_id, notification_id, status);
+    CREATE INDEX IF NOT EXISTS idx_exam_ack_notif_stu_status
+      ON exam_acknowledgements(notification_id, student_id, status);
+    CREATE INDEX IF NOT EXISTS idx_results_student_sem
+      ON results(student_id, semester);
+    CREATE INDEX IF NOT EXISTS idx_results_reg_no
+      ON results(reg_no);
+  `);
+
+  // Guard against duplicate Issued acknowledgements under concurrent pushes if table already has no duplicates
+  try {
+    const dupIssuedAck = db
+      .prepare(
+        `SELECT 1 FROM exam_acknowledgements
+         WHERE status = 'Issued'
+         GROUP BY notification_id, student_id
+         HAVING COUNT(*) > 1
+         LIMIT 1`,
+      )
+      .get();
+    if (!dupIssuedAck) {
+      db.exec(`
+        CREATE UNIQUE INDEX IF NOT EXISTS idx_exam_ack_issued_uniq
+          ON exam_acknowledgements(notification_id, student_id)
+          WHERE status = 'Issued';
+      `);
+    }
+  } catch (err) {
+    console.warn('Unique Issued ack index skipped:', err instanceof Error ? err.message : err);
+  }
 }
 
 // Idempotent paper_catalog seed (preserves existing staff configuration such as counts_for_fee)

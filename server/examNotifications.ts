@@ -3,8 +3,26 @@ import fs from 'node:fs';
 import path from 'node:path';
 import express, { type Express, type NextFunction, type Request, type RequestHandler, type Response } from 'express';
 import { DB_PATH_RESOLVED, db, runInTransaction, writeAuditLog } from './db.ts';
-import { isMaskedAadhaarFormat, maskAadhaar, redactAadhaarInString } from './aadhaarCrypto.ts';
+import {
+  computeIdentifierLookupHash,
+  extractTwelveDigits,
+  isMaskedAadhaarFormat,
+  looksLikeAknuRegisterNo,
+  maskAadhaar,
+  redactAadhaarInString,
+} from './aadhaarCrypto.ts';
+import {
+  detectCrossTypeSurplusSuggestions,
+  fromPaise,
+  resolveReceiptAllocationKind,
+  solveStudentKindAllocations,
+  toPaise,
+  type AllocationFeeKind,
+  type SolverComponentInput,
+  type SolverReceiptInput,
+} from './examAllocationsEngine.ts';
 import { parseNotificationPdfBuffer } from './examNotificationParser.ts';
+import { publishExamLiveEvent } from './liveEvents.ts';
 import {
   courseKeyOf,
   normalizeResultDateIso,
@@ -26,6 +44,7 @@ import type {
   CandidatePaymentExplanationPayload,
   CandidateReceiptExplanationItem,
   CombinedExamCandidate,
+  CrossTypeSurplusSuggestion,
   EligibilityApiResponse,
   ExamAcknowledgementRecord,
   ExamCandidateItem,
@@ -51,6 +70,8 @@ import type {
   PaymentCleanupAckConflict,
   PaymentCleanupAffectedStudent,
   PaymentCleanupReport,
+  ReadyAckPreviewItem,
+  ReadyAckPreviewResult,
   ReconcileAffectedReceiptItem,
   ReconcileAffectedStudentItem,
   ReconcileBatchSummary,
@@ -90,6 +111,7 @@ import {
   isDateInPaymentWindow,
   parseNotificationReferenceDate,
   type ReadmissionChainInput,
+  type StudentAttentionMeta,
 } from '../src/utils/examLogic.ts';
 
 export interface NotificationAuthUser {
@@ -225,15 +247,16 @@ export function computeCandidatesStateParts(
          (SELECT COUNT(*) || '|' || COALESCE(MAX(updated_at), '') FROM batch_semester_progress) AS bsp,
          (SELECT COUNT(*) || '|' || COALESCE(MAX(updated_at), '') FROM exam_registrations WHERE notification_id = ?) AS reg_cur,
          (SELECT COUNT(*) || '|' || COALESCE(MAX(updated_at), '') FROM exam_registrations WHERE notification_id != ?) AS reg_oth,
-         (SELECT COUNT(*) || '|' || COALESCE(MAX(updated_at), '') || '|' || COALESCE(MAX(deleted_at), '') FROM exam_fees) AS fees,
-         (SELECT COUNT(*) || '|' || COALESCE(MAX(updated_at), '') FROM exam_fee_allocations) AS allocs,
+         (SELECT COUNT(*) || '|' || COALESCE(MAX(updated_at), '') || '|' || COALESCE(MAX(deleted_at), '') || '|' || COALESCE(SUM(COALESCE(semester_hint, 0)), 0) FROM exam_fees) AS fees,
+         (SELECT COUNT(*) || '|' || COALESCE(MAX(updated_at), '') || '|' || COALESCE(SUM(COALESCE(needs_confirmation, 0)), 0) FROM exam_fee_allocations) AS allocs,
          (SELECT COUNT(*) || '|' || COALESCE(MAX(issued_at), '') || '|' || COALESCE(MAX(voided_at), '') || '|' || COALESCE(MAX(hidden_at), '') FROM exam_acknowledgements WHERE notification_id = ?) AS acks,
          (SELECT COUNT(*) || '|' || COALESCE(MAX(updated_at), '') FROM student_optional_choices) AS opt,
          (SELECT COUNT(*) || '|' || COALESCE(MAX(updated_at), '') FROM student_semester_overrides) AS ovr,
          (SELECT COUNT(*) || '|' || COALESCE(MAX(created_at), '') FROM student_arrear_adjustments WHERE notification_id = ? OR notification_id = '') AS adj,
          (SELECT COUNT(*) || '|' || COALESCE(MAX(updated_at), '') FROM student_supplementary_selections WHERE notification_id = ?) AS ssel,
          (SELECT COUNT(*) || '|' || COALESCE(MAX(created_at), '') || '|' || COALESCE(MAX(undone_at), '') FROM legacy_cleanup_batches WHERE notification_id = ?) AS lcb,
-         (SELECT COUNT(*) || '|' || COALESCE(MAX(created_at), '') FROM payment_cleanup_reports) AS pcr`,
+         (SELECT COUNT(*) || '|' || COALESCE(MAX(created_at), '') FROM payment_cleanup_reports) AS pcr,
+         (SELECT COALESCE(value_json, '') FROM automation_settings WHERE key = 'prefs') AS prefs`,
     )
     .get(
       notificationId,
@@ -271,6 +294,7 @@ export function computeCandidatesStateParts(
     fees: r.fees || '',
     allocs: r.allocs || '',
     acks: r.acks || '',
+    prefs: r.prefs || '',
   });
   const structuralVersion = crypto.createHash('sha256').update(structuralRaw).digest('hex').slice(0, 16);
   const paymentVersion = crypto.createHash('sha256').update(paymentRaw).digest('hex').slice(0, 16);
@@ -1395,9 +1419,112 @@ function cleanRollMatch(raw: unknown): string {
     .toUpperCase();
 }
 
+function loadScopedAcademicBase(
+  studentIds: string[],
+  actorUsername = 'system',
+): PreloadedAcademicBase {
+  const cleanIds = Array.from(
+    new Set(studentIds.map((id) => String(id || '').trim()).filter(Boolean)),
+  );
+  const catalog = getAllPaperCatalog();
+  if (cleanIds.length === 0) {
+    return {
+      students: [],
+      results: [],
+      readmissionHistory: [],
+      catalog,
+      batchProgress: [],
+    };
+  }
+  const stuPh = cleanIds.map(() => '?').join(', ');
+  const stuRows = db
+    .prepare(
+      `SELECT id, reg_no, admission_no, data_json
+       FROM students
+       WHERE deleted = 0 AND id IN (${stuPh})`,
+    )
+    .all(...cleanIds) as unknown as Array<{
+    id: string;
+    reg_no: string | null;
+    admission_no: string;
+    data_json: string;
+  }>;
+  const students: StudentRecord[] = stuRows.map((r) => {
+    const parsed = JSON.parse(r.data_json) as StudentRecord;
+    return {
+      ...parsed,
+      regNo: parsed.regNo || String(r.reg_no || ''),
+      admissionNo: parsed.admissionNo || String(r.admission_no || ''),
+    };
+  });
+
+  const regList = Array.from(
+    new Set(students.map((s) => String(s.regNo || '').trim()).filter(Boolean)),
+  );
+  const resSqlParts = [`student_id IN (${stuPh})`];
+  const resArgs: string[] = [...cleanIds];
+  if (regList.length > 0) {
+    resSqlParts.push(`reg_no IN (${regList.map(() => '?').join(', ')})`);
+    resArgs.push(...regList);
+  }
+  const resRows = db
+    .prepare(`SELECT data_json FROM results WHERE ${resSqlParts.join(' OR ')}`)
+    .all(...resArgs) as unknown as Array<{ data_json: string }>;
+  const results: PaperResultRecord[] = resRows.map(
+    (r) => JSON.parse(r.data_json) as PaperResultRecord,
+  );
+
+  const readmRows = db
+    .prepare(
+      `SELECT student_id, reg_no, target_semester, continuing_batch, direction, created_at
+       FROM readmission_history
+       WHERE student_id IN (${stuPh})
+       ORDER BY created_at DESC`,
+    )
+    .all(...cleanIds) as unknown as Array<Record<string, unknown>>;
+  const readmissionHistory: ReadmissionChainInput[] = readmRows.map((r) => ({
+    studentId: String(r.student_id || ''),
+    regNo: String(r.reg_no || ''),
+    targetSemester:
+      r.target_semester !== null && r.target_semester !== undefined
+        ? Number(r.target_semester)
+        : null,
+    continuingBatch: String(r.continuing_batch || ''),
+    direction: String(r.direction || ''),
+    createdAt: String(r.created_at || ''),
+  }));
+
+  const bpRows = db
+    .prepare('SELECT * FROM batch_semester_progress')
+    .all() as unknown as Array<Record<string, unknown>>;
+  const existingCohortKeys = new Set(
+    bpRows.map((r) => `${String(r.course_key)}|${String(r.batch)}`),
+  );
+  const needsSeed =
+    bpRows.length === 0 ||
+    students.some((s) => {
+      const ck = courseKeyOf(s.course, s.regNo);
+      const prog = normProgramme(s.course, s.regNo);
+      const nb = normalizeBatchLabel(s.batch, prog, s.regNo);
+      return Boolean(nb && !existingCohortKeys.has(`${ck}|${nb}`));
+    });
+  const batchProgress: BatchSemesterProgressRecord[] = needsSeed
+    ? ensureBatchSemesterProgressSeeded(actorUsername, new Date())
+    : bpRows.map((r) => serializeBatchProgressRow(r));
+
+  return {
+    students,
+    results,
+    readmissionHistory,
+    catalog,
+    batchProgress,
+  };
+}
+
 function loadCandidateInputs(
   notificationId: string,
   preloadedBase?: PreloadedAcademicBase,
+  scopedStudentIds?: string[],
 ): {
   students: StudentRecord[];
   results: PaperResultRecord[];
@@ -1413,7 +1540,12 @@ function loadCandidateInputs(
     Array<{ semester: number; paperCode: string; paperName?: string }>
   >;
 } {
-  const baseData = preloadedBase ?? loadAllStudentsAndResults();
+  const cleanScopedIds = scopedStudentIds
+    ? Array.from(new Set(scopedStudentIds.map((id) => String(id || '').trim()).filter(Boolean)))
+    : null;
+  const baseData =
+    preloadedBase ??
+    (cleanScopedIds ? loadScopedAcademicBase(cleanScopedIds) : loadAllStudentsAndResults());
   const { students, results, readmissionHistory } = baseData;
   const catalog = preloadedBase?.catalog ?? getAllPaperCatalog();
   const batchProgress =
@@ -1424,9 +1556,30 @@ function loadCandidateInputs(
       readmissionHistory,
     });
 
-  const choiceRows = db
-    .prepare('SELECT * FROM student_optional_choices')
-    .all() as unknown as Array<Record<string, unknown>>;
+  if (cleanScopedIds && cleanScopedIds.length === 0) {
+    return {
+      students,
+      results,
+      readmissionHistory,
+      catalog,
+      batchProgress,
+      optionalChoices: [],
+      semesterOverrides: [],
+      arrearAdjustments: [],
+      supplementarySelections: [],
+      earlierRegistrationPapersByStudent: new Map(),
+    };
+  }
+
+  const scopedPh = cleanScopedIds ? cleanScopedIds.map(() => '?').join(', ') : '';
+
+  const choiceRows = (cleanScopedIds
+    ? db
+        .prepare(`SELECT * FROM student_optional_choices WHERE student_id IN (${scopedPh})`)
+        .all(...cleanScopedIds)
+    : db
+        .prepare('SELECT * FROM student_optional_choices')
+        .all()) as unknown as Array<Record<string, unknown>>;
   const optionalChoices: StudentOptionalChoiceRecord[] = choiceRows.map((r) => ({
     id: String(r.id),
     studentId: String(r.student_id),
@@ -1443,9 +1596,13 @@ function loadCandidateInputs(
     updatedAt: String(r.updated_at || ''),
   }));
 
-  const overrideRows = db
-    .prepare('SELECT * FROM student_semester_overrides')
-    .all() as unknown as Array<Record<string, unknown>>;
+  const overrideRows = (cleanScopedIds
+    ? db
+        .prepare(`SELECT * FROM student_semester_overrides WHERE student_id IN (${scopedPh})`)
+        .all(...cleanScopedIds)
+    : db
+        .prepare('SELECT * FROM student_semester_overrides')
+        .all()) as unknown as Array<Record<string, unknown>>;
   const semesterOverrides: StudentSemesterOverrideRecord[] = overrideRows.map((r) => ({
     studentId: String(r.student_id),
     overrideSemester: Number(r.override_semester) || 1,
@@ -1458,11 +1615,18 @@ function loadCandidateInputs(
     updatedAt: String(r.updated_at || ''),
   }));
 
-  const adjRows = db
-    .prepare(
-      "SELECT * FROM student_arrear_adjustments WHERE notification_id = ? OR notification_id = ''",
-    )
-    .all(notificationId) as unknown as Array<Record<string, unknown>>;
+  const adjRows = (cleanScopedIds
+    ? db
+        .prepare(
+          `SELECT * FROM student_arrear_adjustments
+           WHERE (notification_id = ? OR notification_id = '') AND student_id IN (${scopedPh})`,
+        )
+        .all(notificationId, ...cleanScopedIds)
+    : db
+        .prepare(
+          "SELECT * FROM student_arrear_adjustments WHERE notification_id = ? OR notification_id = ''",
+        )
+        .all(notificationId)) as unknown as Array<Record<string, unknown>>;
   const arrearAdjustments: StudentArrearAdjustmentRecord[] = adjRows.map((r) => ({
     id: String(r.id),
     notificationId: String(r.notification_id || ''),
@@ -1477,9 +1641,16 @@ function loadCandidateInputs(
   }));
 
   const selRows = notificationId
-    ? (db
-        .prepare('SELECT * FROM student_supplementary_selections WHERE notification_id = ?')
-        .all(notificationId) as unknown as Array<Record<string, unknown>>)
+    ? ((cleanScopedIds
+        ? db
+            .prepare(
+              `SELECT * FROM student_supplementary_selections
+               WHERE notification_id = ? AND student_id IN (${scopedPh})`,
+            )
+            .all(notificationId, ...cleanScopedIds)
+        : db
+            .prepare('SELECT * FROM student_supplementary_selections WHERE notification_id = ?')
+            .all(notificationId)) as unknown as Array<Record<string, unknown>>)
     : [];
   const supplementarySelections: StudentSupplementarySelectionRecord[] = selRows.map((r) => ({
     id: String(r.id),
@@ -1499,18 +1670,27 @@ function loadCandidateInputs(
     Array<{ semester: number; paperCode: string; paperName?: string }>
   >();
   try {
-    const prevRegRows = db
-      .prepare(
-        `SELECT er.student_id, er.semester, er.papers_snapshot_json
-         FROM exam_registrations er
-         INNER JOIN exam_notifications en ON en.id = er.notification_id
-         WHERE er.notification_id != ? AND en.deleted_at IS NULL`,
-      )
-      .all(notificationId) as unknown as Array<{
-        student_id: string;
-        semester: number;
-        papers_snapshot_json: string;
-      }>;
+    const prevRegRows = (cleanScopedIds
+      ? db
+          .prepare(
+            `SELECT er.student_id, er.semester, er.papers_snapshot_json
+             FROM exam_registrations er
+             INNER JOIN exam_notifications en ON en.id = er.notification_id
+             WHERE er.notification_id != ? AND en.deleted_at IS NULL AND er.student_id IN (${scopedPh})`,
+          )
+          .all(notificationId, ...cleanScopedIds)
+      : db
+          .prepare(
+            `SELECT er.student_id, er.semester, er.papers_snapshot_json
+             FROM exam_registrations er
+             INNER JOIN exam_notifications en ON en.id = er.notification_id
+             WHERE er.notification_id != ? AND en.deleted_at IS NULL`,
+          )
+          .all(notificationId)) as unknown as Array<{
+      student_id: string;
+      semester: number;
+      papers_snapshot_json: string;
+    }>;
     for (const row of prevRegRows) {
       const snaps = safeJsonParse<Array<{ semester?: number; paperCode?: string; paperName?: string }>>(
         row.papers_snapshot_json,
@@ -1551,6 +1731,7 @@ export function syncStudentOptionalChoicesFromNotificationAndResults(
   notification?: ExamNotificationRecord | null,
   actorUsername = 'system',
   preloadedBase?: PreloadedAcademicBase,
+  scopedStudentIds?: string[],
 ): void {
   const catalog = preloadedBase?.catalog ?? getAllPaperCatalog();
   const optCatalogByCourseSem = new Map<string, PaperCatalogRecord[]>();
@@ -1564,7 +1745,14 @@ export function syncStudentOptionalChoicesFromNotificationAndResults(
     optCatalogByCourseSem.set(key, list);
   }
 
-  const baseData = preloadedBase ?? loadAllStudentsAndResults();
+  const cleanScopedIds = scopedStudentIds
+    ? Array.from(new Set(scopedStudentIds.map((id) => String(id || '').trim()).filter(Boolean)))
+    : null;
+  if (cleanScopedIds && cleanScopedIds.length === 0) return;
+
+  const baseData =
+    preloadedBase ??
+    (cleanScopedIds ? loadScopedAcademicBase(cleanScopedIds, actorUsername) : loadAllStudentsAndResults());
   const { students, results, readmissionHistory } = baseData;
   const stuById = new Map<string, StudentRecord>();
   const stuByReg = new Map<string, StudentRecord>();
@@ -1579,19 +1767,27 @@ export function syncStudentOptionalChoicesFromNotificationAndResults(
     string,
     { paperCode: string; isException: number; source: string; notificationId: string }
   >();
-  const existingChoiceRows = db
-    .prepare(
-      'SELECT student_id, semester, optional_group, paper_code, is_exception, source, notification_id FROM student_optional_choices',
-    )
-    .all() as unknown as Array<{
-      student_id: string;
-      semester: number;
-      optional_group: string;
-      paper_code: string;
-      is_exception: number;
-      source: string;
-      notification_id: string;
-    }>;
+  const existingChoiceRows = (cleanScopedIds
+    ? db
+        .prepare(
+          `SELECT student_id, semester, optional_group, paper_code, is_exception, source, notification_id
+           FROM student_optional_choices
+           WHERE student_id IN (${cleanScopedIds.map(() => '?').join(', ')})`,
+        )
+        .all(...cleanScopedIds)
+    : db
+        .prepare(
+          'SELECT student_id, semester, optional_group, paper_code, is_exception, source, notification_id FROM student_optional_choices',
+        )
+        .all()) as unknown as Array<{
+    student_id: string;
+    semester: number;
+    optional_group: string;
+    paper_code: string;
+    is_exception: number;
+    source: string;
+    notification_id: string;
+  }>;
   for (const row of existingChoiceRows) {
     existingChoices.set(`${row.student_id}|${Number(row.semester) || 0}|${row.optional_group}`, {
       paperCode: String(row.paper_code || '').toUpperCase(),
@@ -1621,13 +1817,17 @@ export function syncStudentOptionalChoicesFromNotificationAndResults(
           results,
           readmissionHistory,
         });
-      const inputs = loadCandidateInputs(notification.id, {
-        students,
-        results,
-        readmissionHistory,
-        catalog,
-        batchProgress,
-      });
+      const inputs = loadCandidateInputs(
+        notification.id,
+        {
+          students,
+          results,
+          readmissionHistory,
+          catalog,
+          batchProgress,
+        },
+        cleanScopedIds || undefined,
+      );
       const lists = buildCandidateListsForNotification({
         notification,
         ...inputs,
@@ -1901,80 +2101,13 @@ export function refreshExamFeeClassifications(onlyFeeIds?: string[]): void {
     : null;
   if (targetIds && targetIds.length === 0) return;
 
-  const allActiveNotifs = getAllExamNotifications('active');
-  const openNotifications = allActiveNotifs.filter((n) => n.status === 'open');
-  const openWindows = openNotifications
-    .map((n) => computeNotificationPaymentWindow(n))
-    .filter((w) => w.isConfigured);
-  const revalOpenWindows = allActiveNotifs
-    .filter((n) => n.status !== 'draft')
-    .flatMap((n) => evaluateNotificationResultsRelease(n).semesterWindows)
-    .filter((w) => Boolean(w.releaseDate && w.revaluationEndDate))
-    .map((w) => ({
-      isConfigured: true,
-      applyFrom: w.releaseDate,
-      endDate: w.revaluationEndDate,
-    }));
-
-  const allocSql = targetIds
-    ? `SELECT efa.exam_fee_id, COALESCE(SUM(efa.allocated_amount), 0) AS total_allocated
-       FROM exam_fee_allocations efa
-       INNER JOIN exam_notifications en ON en.id = efa.notification_id
-       INNER JOIN exam_fees ef ON ef.id = efa.exam_fee_id
-       WHERE efa.status = 'active' AND en.deleted_at IS NULL AND ef.deleted_at IS NULL
-         AND efa.exam_fee_id IN (${targetIds.map(() => '?').join(', ')})
-       GROUP BY efa.exam_fee_id`
-    : `SELECT efa.exam_fee_id, COALESCE(SUM(efa.allocated_amount), 0) AS total_allocated
-       FROM exam_fee_allocations efa
-       INNER JOIN exam_notifications en ON en.id = efa.notification_id
-       INNER JOIN exam_fees ef ON ef.id = efa.exam_fee_id
-       WHERE efa.status = 'active' AND en.deleted_at IS NULL AND ef.deleted_at IS NULL
-       GROUP BY efa.exam_fee_id`;
-
-  const activeAllocRows = (targetIds
-    ? db.prepare(allocSql).all(...targetIds)
-    : db.prepare(allocSql).all()) as unknown as Array<{
-    exam_fee_id: string;
-    total_allocated: number;
-  }>;
-  const allocMap = new Map<string, number>();
-  for (const r of activeAllocRows) {
-    allocMap.set(String(r.exam_fee_id), Number(r.total_allocated) || 0);
-  }
-
-  const revalAllocSql = targetIds
-    ? `SELECT rpa.exam_fee_id, COALESCE(SUM(rpa.allocated_amount), 0) AS total_allocated
-       FROM revaluation_payment_allocations rpa
-       INNER JOIN exam_notifications en ON en.id = rpa.notification_id
-       INNER JOIN exam_fees ef ON ef.id = rpa.exam_fee_id
-       WHERE rpa.status = 'active' AND en.deleted_at IS NULL AND ef.deleted_at IS NULL
-         AND rpa.exam_fee_id IN (${targetIds.map(() => '?').join(', ')})
-       GROUP BY rpa.exam_fee_id`
-    : `SELECT rpa.exam_fee_id, COALESCE(SUM(rpa.allocated_amount), 0) AS total_allocated
-       FROM revaluation_payment_allocations rpa
-       INNER JOIN exam_notifications en ON en.id = rpa.notification_id
-       INNER JOIN exam_fees ef ON ef.id = rpa.exam_fee_id
-       WHERE rpa.status = 'active' AND en.deleted_at IS NULL AND ef.deleted_at IS NULL
-       GROUP BY rpa.exam_fee_id`;
-
-  const revalAllocRows = (targetIds
-    ? db.prepare(revalAllocSql).all(...targetIds)
-    : db.prepare(revalAllocSql).all()) as unknown as Array<{
-    exam_fee_id: string;
-    total_allocated: number;
-  }>;
-  for (const r of revalAllocRows) {
-    const fId = String(r.exam_fee_id);
-    allocMap.set(fId, Number(((allocMap.get(fId) || 0) + (Number(r.total_allocated) || 0)).toFixed(2)));
-  }
-
   const feeSql = targetIds
     ? `SELECT id, receipt_date, capture, received_at, synced_at, created_at, amount,
-              fee_type, timing_classification, classification, classification_reason
+              fee_head, fee_type, timing_classification, classification, classification_reason
        FROM exam_fees
        WHERE deleted_at IS NULL AND id IN (${targetIds.map(() => '?').join(', ')})`
     : `SELECT id, receipt_date, capture, received_at, synced_at, created_at, amount,
-              fee_type, timing_classification, classification, classification_reason
+              fee_head, fee_type, timing_classification, classification, classification_reason
        FROM exam_fees
        WHERE deleted_at IS NULL`;
 
@@ -1988,11 +2121,97 @@ export function refreshExamFeeClassifications(onlyFeeIds?: string[]): void {
     synced_at: string;
     created_at: string;
     amount: number;
+    fee_head: string;
     fee_type: string;
     timing_classification: string;
     classification: string;
     classification_reason: string;
   }>;
+  if (feeRows.length === 0) return;
+
+  const hasRevalFees = feeRows.some(
+    (r) =>
+      String(r.fee_type || '').toLowerCase() === 'revaluation' ||
+      String(r.fee_head || '').toLowerCase() === 'revaluation fee',
+  );
+  const hasNonRevalFees = feeRows.some(
+    (r) =>
+      String(r.fee_type || '').toLowerCase() !== 'revaluation' &&
+      String(r.fee_head || '').toLowerCase() !== 'revaluation fee',
+  );
+
+  const allActiveNotifs = getAllExamNotifications('active');
+  const openNotifications = allActiveNotifs.filter((n) => n.status === 'open');
+  const openWindows = openNotifications
+    .map((n) => computeNotificationPaymentWindow(n))
+    .filter((w) => w.isConfigured);
+  const revalOpenWindows = hasRevalFees
+    ? allActiveNotifs
+        .filter((n) => n.status !== 'draft')
+        .flatMap((n) => evaluateNotificationResultsRelease(n).semesterWindows)
+        .filter((w) => Boolean(w.releaseDate && w.revaluationEndDate))
+        .map((w) => ({
+          isConfigured: true,
+          applyFrom: w.releaseDate,
+          endDate: w.revaluationEndDate,
+        }))
+    : [];
+
+  const allocMap = new Map<string, number>();
+  if (hasNonRevalFees) {
+    const allocSql = targetIds
+      ? `SELECT efa.exam_fee_id, COALESCE(SUM(efa.allocated_amount), 0) AS total_allocated
+         FROM exam_fee_allocations efa
+         INNER JOIN exam_notifications en ON en.id = efa.notification_id
+         INNER JOIN exam_fees ef ON ef.id = efa.exam_fee_id
+         WHERE efa.status = 'active' AND en.deleted_at IS NULL AND ef.deleted_at IS NULL
+           AND efa.exam_fee_id IN (${targetIds.map(() => '?').join(', ')})
+         GROUP BY efa.exam_fee_id`
+      : `SELECT efa.exam_fee_id, COALESCE(SUM(efa.allocated_amount), 0) AS total_allocated
+         FROM exam_fee_allocations efa
+         INNER JOIN exam_notifications en ON en.id = efa.notification_id
+         INNER JOIN exam_fees ef ON ef.id = efa.exam_fee_id
+         WHERE efa.status = 'active' AND en.deleted_at IS NULL AND ef.deleted_at IS NULL
+         GROUP BY efa.exam_fee_id`;
+
+    const activeAllocRows = (targetIds
+      ? db.prepare(allocSql).all(...targetIds)
+      : db.prepare(allocSql).all()) as unknown as Array<{
+      exam_fee_id: string;
+      total_allocated: number;
+    }>;
+    for (const r of activeAllocRows) {
+      allocMap.set(String(r.exam_fee_id), Number(r.total_allocated) || 0);
+    }
+  }
+
+  if (hasRevalFees) {
+    const revalAllocSql = targetIds
+      ? `SELECT rpa.exam_fee_id, COALESCE(SUM(rpa.allocated_amount), 0) AS total_allocated
+         FROM revaluation_payment_allocations rpa
+         INNER JOIN exam_notifications en ON en.id = rpa.notification_id
+         INNER JOIN exam_fees ef ON ef.id = rpa.exam_fee_id
+         WHERE rpa.status = 'active' AND en.deleted_at IS NULL AND ef.deleted_at IS NULL
+           AND rpa.exam_fee_id IN (${targetIds.map(() => '?').join(', ')})
+         GROUP BY rpa.exam_fee_id`
+      : `SELECT rpa.exam_fee_id, COALESCE(SUM(rpa.allocated_amount), 0) AS total_allocated
+         FROM revaluation_payment_allocations rpa
+         INNER JOIN exam_notifications en ON en.id = rpa.notification_id
+         INNER JOIN exam_fees ef ON ef.id = rpa.exam_fee_id
+         WHERE rpa.status = 'active' AND en.deleted_at IS NULL AND ef.deleted_at IS NULL
+         GROUP BY rpa.exam_fee_id`;
+
+    const revalAllocRows = (targetIds
+      ? db.prepare(revalAllocSql).all(...targetIds)
+      : db.prepare(revalAllocSql).all()) as unknown as Array<{
+      exam_fee_id: string;
+      total_allocated: number;
+    }>;
+    for (const r of revalAllocRows) {
+      const fId = String(r.exam_fee_id);
+      allocMap.set(fId, Number(((allocMap.get(fId) || 0) + (Number(r.total_allocated) || 0)).toFixed(2)));
+    }
+  }
 
   const updates: Array<{
     id: string;
@@ -2003,7 +2222,9 @@ export function refreshExamFeeClassifications(onlyFeeIds?: string[]): void {
 
   for (const row of feeRows) {
     const allocatedAmount = allocMap.get(String(row.id)) || 0;
-    const isRevalFee = String(row.fee_type || '').toLowerCase() === 'revaluation';
+    const isRevalFee =
+      String(row.fee_type || '').toLowerCase() === 'revaluation' ||
+      String(row.fee_head || '').toLowerCase() === 'revaluation fee';
     const computed = classifyExamFeeReceipt({
       receiptDate: String(row.receipt_date || ''),
       capture: String(row.capture || 'live') as ExamFeeCaptureMode,
@@ -2039,6 +2260,416 @@ export function refreshExamFeeClassifications(onlyFeeIds?: string[]): void {
       }
     });
   }
+}
+
+export function getAutoIssueAckConfigFromDb(): {
+  enabled: boolean;
+  enabledSince: string;
+} {
+  try {
+    const row = db
+      .prepare("SELECT value_json FROM automation_settings WHERE key = 'prefs'")
+      .get() as unknown as { value_json?: string } | undefined;
+    const parsed = row?.value_json ? safeJsonParse<Record<string, unknown>>(row.value_json, {}) : {};
+    const enabled =
+      typeof parsed.autoIssueAckWhenPaid === 'boolean' ? parsed.autoIssueAckWhenPaid : true;
+    const enabledSince =
+      typeof parsed.autoIssueAckEnabledSince === 'string'
+        ? parsed.autoIssueAckEnabledSince.trim()
+        : '';
+    return { enabled, enabledSince };
+  } catch {
+    return { enabled: true, enabledSince: '' };
+  }
+}
+
+function loadUnresolvedReviewStudentSet(onlyStudentIds?: string[]): Set<string> {
+  const result = new Set<string>();
+  try {
+    const rows = db
+      .prepare(
+        `SELECT f.matched_student_id AS review_matched_id,
+                f.candidates_json,
+                ef.matched_student_id AS fee_matched_id
+         FROM fee_match_reviews f
+         LEFT JOIN exam_fees ef ON ef.id = f.exam_fee_id
+         WHERE f.status IN ('pending_review', 'conflict')
+           AND (ef.id IS NULL OR ef.deleted_at IS NULL)`,
+      )
+      .all() as unknown as Array<{
+      review_matched_id: string | null;
+      candidates_json: string | null;
+      fee_matched_id: string | null;
+    }>;
+    const filterSet =
+      onlyStudentIds && onlyStudentIds.length > 0 ? new Set(onlyStudentIds) : null;
+    for (const r of rows) {
+      const m1 = String(r.review_matched_id || '').trim();
+      const m2 = String(r.fee_matched_id || '').trim();
+      if (m1 && (!filterSet || filterSet.has(m1))) result.add(m1);
+      if (m2 && (!filterSet || filterSet.has(m2))) result.add(m2);
+      if (r.candidates_json && r.candidates_json !== '[]') {
+        const cands = safeJsonParse<Array<{ studentId?: string }>>(r.candidates_json, []);
+        for (const c of cands) {
+          const cid = String(c?.studentId || '').trim();
+          if (cid && (!filterSet || filterSet.has(cid))) {
+            result.add(cid);
+          }
+        }
+      }
+    }
+  } catch {
+    // Non-fatal
+  }
+  return result;
+}
+
+interface AutoAckEvaluation {
+  eligibleToAutoIssue: boolean;
+  readyToIssue: boolean;
+  readyReason: string;
+  blockReason: string;
+  completingPaymentAt: string;
+}
+
+function evaluateCandidateAutoAckEligibility(params: {
+  notification: ExamNotificationRecord;
+  studentStatus: string;
+  hasActiveAck: boolean;
+  hasAnyVoidedAck: boolean;
+  everyActiveCompPaid: boolean;
+  hasPayableActiveComp: boolean;
+  hasAllocationConfirmationNeeded: boolean;
+  crossTypeSurplusSuggestionsCount: number;
+  hasMissingOptional: boolean;
+  hasUnresolvedReview: boolean;
+  hasOutOfWindowMatch?: boolean;
+  completingPaymentAt: string;
+  config: { enabled: boolean; enabledSince: string };
+}): AutoAckEvaluation {
+  const {
+    notification,
+    studentStatus,
+    hasActiveAck,
+    hasAnyVoidedAck,
+    everyActiveCompPaid,
+    hasPayableActiveComp,
+    hasAllocationConfirmationNeeded,
+    crossTypeSurplusSuggestionsCount,
+    hasMissingOptional,
+    hasUnresolvedReview,
+    hasOutOfWindowMatch = false,
+    completingPaymentAt,
+    config,
+  } = params;
+
+  if (hasActiveAck) {
+    return {
+      eligibleToAutoIssue: false,
+      readyToIssue: false,
+      readyReason: '',
+      blockReason: '',
+      completingPaymentAt,
+    };
+  }
+  if (!hasPayableActiveComp) {
+    return {
+      eligibleToAutoIssue: false,
+      readyToIssue: false,
+      readyReason: '',
+      blockReason: everyActiveCompPaid ? 'All exam components are Exempt or Withdrawn' : '',
+      completingPaymentAt,
+    };
+  }
+  if (studentStatus === 'Discontinued') {
+    return {
+      eligibleToAutoIssue: false,
+      readyToIssue: false,
+      readyReason: '',
+      blockReason: 'Student status is Discontinued',
+      completingPaymentAt,
+    };
+  }
+  if (!everyActiveCompPaid) {
+    let blockReason = '';
+    if (hasAllocationConfirmationNeeded) {
+      blockReason = 'Allocation needs manual confirmation';
+    } else if (crossTypeSurplusSuggestionsCount > 0) {
+      blockReason = 'Cross-type surplus suggestion awaits confirmation';
+    } else if (hasUnresolvedReview) {
+      blockReason = 'Receipt has unresolved match review / conflict';
+    }
+    return {
+      eligibleToAutoIssue: false,
+      readyToIssue: false,
+      readyReason: '',
+      blockReason,
+      completingPaymentAt,
+    };
+  }
+  if (hasAllocationConfirmationNeeded) {
+    return {
+      eligibleToAutoIssue: false,
+      readyToIssue: false,
+      readyReason: '',
+      blockReason: 'Allocation needs manual confirmation',
+      completingPaymentAt,
+    };
+  }
+  if (crossTypeSurplusSuggestionsCount > 0) {
+    return {
+      eligibleToAutoIssue: false,
+      readyToIssue: false,
+      readyReason: '',
+      blockReason: 'Cross-type surplus suggestion awaits confirmation',
+      completingPaymentAt,
+    };
+  }
+  if (hasMissingOptional) {
+    return {
+      eligibleToAutoIssue: false,
+      readyToIssue: false,
+      readyReason: '',
+      blockReason: 'Required optional paper is missing',
+      completingPaymentAt,
+    };
+  }
+  if (hasUnresolvedReview) {
+    return {
+      eligibleToAutoIssue: false,
+      readyToIssue: false,
+      readyReason: '',
+      blockReason: 'Receipt has unresolved match review / conflict',
+      completingPaymentAt,
+    };
+  }
+  if (hasOutOfWindowMatch) {
+    return {
+      eligibleToAutoIssue: false,
+      readyToIssue: false,
+      readyReason: '',
+      blockReason: 'Out-of-window payment match (Reconcile needed)',
+      completingPaymentAt,
+    };
+  }
+  if (notification.status !== 'open' || Boolean(notification.deletedAt)) {
+    return {
+      eligibleToAutoIssue: false,
+      readyToIssue: false,
+      readyReason: '',
+      blockReason: 'Notification is not open',
+      completingPaymentAt,
+    };
+  }
+  if (hasAnyVoidedAck) {
+    return {
+      eligibleToAutoIssue: false,
+      readyToIssue: false,
+      readyReason: '',
+      blockReason: 'Previous acknowledgement was voided — use Reissue instead',
+      completingPaymentAt,
+    };
+  }
+  if (!config.enabled) {
+    return {
+      eligibleToAutoIssue: false,
+      readyToIssue: true,
+      readyReason: 'Auto-issuing acknowledgements is turned OFF',
+      blockReason: '',
+      completingPaymentAt,
+    };
+  }
+  if (
+    config.enabledSince &&
+    (!completingPaymentAt || completingPaymentAt < config.enabledSince)
+  ) {
+    return {
+      eligibleToAutoIssue: false,
+      readyToIssue: true,
+      readyReason: 'Paid before auto-issuing was enabled',
+      blockReason: '',
+      completingPaymentAt,
+    };
+  }
+  return {
+    eligibleToAutoIssue: true,
+    readyToIssue: true,
+    readyReason: 'Eligible for automatic acknowledgement',
+    blockReason: '',
+    completingPaymentAt,
+  };
+}
+
+export function tryAutoIssueAcknowledgementsForStudents(params: {
+  notificationId: string;
+  studentIds?: string[];
+  ipAddress?: string | null;
+  suppressLiveEvent?: boolean;
+}): { issuedCount: number; issuedStudentIds: string[] } {
+  const { notificationId, studentIds, ipAddress = null, suppressLiveEvent = false } = params;
+  const notif = getExamNotificationById(notificationId);
+  if (!notif || notif.status !== 'open' || notif.deletedAt) {
+    return { issuedCount: 0, issuedStudentIds: [] };
+  }
+  const config = getAutoIssueAckConfigFromDb();
+  if (!config.enabled) {
+    return { issuedCount: 0, issuedStudentIds: [] };
+  }
+
+  const cleanFilter = studentIds
+    ? Array.from(new Set(studentIds.map((id) => String(id || '').trim()).filter(Boolean)))
+    : null;
+  if (cleanFilter && cleanFilter.length === 0) {
+    return { issuedCount: 0, issuedStudentIds: [] };
+  }
+
+  // Fast SQL pre-filter: find students in this notification who:
+  // 1) have at least one active payable reg row (not Withdrawn/Exempt, fee_due > 0)
+  // 2) have NO unpaid active reg row (fee_due > fee_paid + 0.009)
+  // 3) have NO existing Issued or Voided acknowledgement row in this notification
+  // 4) have NO active allocation with needs_confirmation = 1
+  const stuFilterSql = cleanFilter
+    ? ` AND er.student_id IN (${cleanFilter.map(() => '?').join(', ')})`
+    : '';
+
+  const preCandRows = db
+    .prepare(
+      `SELECT er.student_id,
+              st.status AS student_status,
+              SUM(CASE WHEN er.status NOT IN ('Withdrawn', 'Exempt') AND er.fee_due > 0 THEN 1 ELSE 0 END) AS payable_cnt,
+              SUM(CASE WHEN er.status NOT IN ('Withdrawn', 'Exempt') AND er.fee_due > 0 AND er.fee_paid + 0.009 < er.fee_due THEN 1 ELSE 0 END) AS unpaid_cnt,
+              SUM(CASE WHEN er.status NOT IN ('Withdrawn', 'Exempt') AND er.fee_due = 0 AND er.fee_paid > 0 THEN 1 ELSE 0 END) AS zero_paid_cnt
+       FROM exam_registrations er
+       INNER JOIN students st ON st.id = er.student_id
+       WHERE er.notification_id = ?
+         AND st.deleted = 0
+         ${stuFilterSql}
+       GROUP BY er.student_id
+       HAVING (payable_cnt > 0 OR zero_paid_cnt > 0)
+          AND unpaid_cnt = 0
+          AND st.status != 'Discontinued'
+          AND NOT EXISTS (
+            SELECT 1 FROM exam_acknowledgements ack
+            WHERE ack.notification_id = ? AND ack.student_id = er.student_id
+          )
+          AND NOT EXISTS (
+            SELECT 1 FROM exam_fee_allocations efa
+            WHERE efa.notification_id = ? AND efa.student_id = er.student_id
+              AND efa.status = 'active' AND efa.needs_confirmation = 1
+          )`,
+    )
+    .all(notificationId, ...(cleanFilter || []), notificationId, notificationId) as unknown as Array<{
+    student_id: string;
+    student_status: string;
+  }>;
+
+  if (preCandRows.length === 0) {
+    return { issuedCount: 0, issuedStudentIds: [] };
+  }
+
+  const candStuIds = preCandRows.map((r) => String(r.student_id));
+  const candPh = candStuIds.map(() => '?').join(', ');
+
+  // Quick completing payment timestamp check via SQL before running candidate hydration
+  const tsRows = db
+    .prepare(
+      `SELECT efa.student_id,
+              MAX(
+                CASE
+                  WHEN COALESCE(NULLIF(efa.confirmed_at, ''), CASE WHEN efa.match_mode = 'manual' THEN efa.updated_at ELSE '' END)
+                     > COALESCE(NULLIF(ef.received_at, ''), NULLIF(ef.synced_at, ''), ef.created_at, efa.created_at)
+                  THEN COALESCE(NULLIF(efa.confirmed_at, ''), CASE WHEN efa.match_mode = 'manual' THEN efa.updated_at ELSE '' END)
+                  ELSE COALESCE(NULLIF(ef.received_at, ''), NULLIF(ef.synced_at, ''), ef.created_at, efa.created_at)
+                END
+              ) AS completing_at
+       FROM exam_fee_allocations efa
+       INNER JOIN exam_fees ef ON ef.id = efa.exam_fee_id
+       WHERE efa.notification_id = ?
+         AND efa.student_id IN (${candPh})
+         AND efa.status = 'active'
+         AND ef.deleted_at IS NULL
+         AND COALESCE(ef.classification, '') != 'Ignored'
+       GROUP BY efa.student_id`,
+    )
+    .all(notificationId, ...candStuIds) as unknown as Array<{
+    student_id: string;
+    completing_at: string | null;
+  }>;
+  const completingAtByStu = new Map<string, string>();
+  for (const r of tsRows) {
+    completingAtByStu.set(String(r.student_id), String(r.completing_at || ''));
+  }
+
+  const unresolvedSet = loadUnresolvedReviewStudentSet(candStuIds);
+  const timeQualifiedIds = candStuIds.filter((sid) => {
+    if (unresolvedSet.has(sid)) return false;
+    const compAt = completingAtByStu.get(sid) || '';
+    if (config.enabledSince && (!compAt || compAt < config.enabledSince)) {
+      return false;
+    }
+    return true;
+  });
+
+  if (timeQualifiedIds.length === 0) {
+    return { issuedCount: 0, issuedStudentIds: [] };
+  }
+
+  // Hydrate ONLY the ready subset of students cleanly (O(k) instead of O(N))
+  const combinedList = buildCombinedCandidatesForStudentIds(notif, timeQualifiedIds);
+  const combinedMap = new Map<string, CombinedExamCandidate>();
+  for (const c of combinedList) {
+    combinedMap.set(c.studentId, c);
+  }
+
+  const issuedStudentIds: string[] = [];
+  for (const sid of timeQualifiedIds) {
+    const comb = combinedMap.get(sid);
+    if (!comb) continue;
+    if (comb.acknowledgement || comb.voidedAcknowledgement) continue;
+    if (comb.overallStatus !== 'Paid') continue;
+    if (comb.hasAllocationConfirmationNeeded) continue;
+    if ((comb.crossTypeSurplusSuggestions || []).length > 0) continue;
+    if (comb.hasOutOfWindowMatch || comb.hasAckConflict) continue;
+    if (comb.regularComponents.some((rc) => rc.missingOptionalGroups.length > 0)) continue;
+    if (comb.studentStatus === 'Discontinued') continue;
+    const hasPayableActiveComp =
+      comb.regularComponents.some((rc) => rc.registrationStatus !== 'Withdrawn' && rc.registrationStatus !== 'Exempt') ||
+      comb.supplementaryComponents.some(
+        (sc) =>
+          sc.registrationStatus !== 'Withdrawn' &&
+          sc.registrationStatus !== 'Exempt' &&
+          (sc.selectedPaperCodes.length > 0 || sc.feeDue > 0),
+      );
+    if (!hasPayableActiveComp) continue;
+
+    try {
+      issueNotificationAcknowledgement({
+        notificationId: notif.id,
+        studentId: sid,
+        partial: false,
+        reason: 'Auto-issued when full exam fee paid',
+        actor: { id: null, username: 'auto', role: 'system' },
+        ipAddress,
+        skipSync: true,
+        precomputedCombined: comb,
+        suppressLiveEvent: true,
+      });
+      issuedStudentIds.push(sid);
+    } catch {
+      // Non-fatal: e.g. concurrent conflict
+    }
+  }
+
+  if (issuedStudentIds.length > 0 && !suppressLiveEvent) {
+    publishExamLiveEvent({
+      type: 'ack_issued',
+      notificationId: notif.id,
+      studentIds: issuedStudentIds,
+      count: issuedStudentIds.length,
+    });
+  }
+
+  return { issuedCount: issuedStudentIds.length, issuedStudentIds };
 }
 
 export function attachExamFeeToRegistration(params: {
@@ -2198,6 +2829,11 @@ export function attachExamFeeToRegistration(params: {
 
     const nextReg = recalculateRegistrationRowStatus(params.registrationId, nowIso);
     if (nextReg) regResult = nextReg;
+    tryAutoIssueAcknowledgementsForStudents({
+      notificationId: String(reg.notification_id),
+      studentIds: [String(reg.student_id)],
+      ipAddress: params.ipAddress ?? null,
+    });
   });
 
   refreshExamFeeClassifications([params.examFeeId]);
@@ -2234,6 +2870,13 @@ export function attachExamFeeToRegistration(params: {
     after: savedAlloc,
     reason: cleanReason,
     ipAddress: params.ipAddress ?? null,
+  });
+
+  publishExamLiveEvent({
+    type: 'allocation_changed',
+    notificationId: String(reg.notification_id),
+    studentIds: [String(reg.student_id)],
+    feeIds: [params.examFeeId],
   });
 
   return {
@@ -2351,6 +2994,13 @@ export function unlinkExamFeeAllocation(params: {
     ipAddress: params.ipAddress ?? null,
   });
 
+  publishExamLiveEvent({
+    type: 'allocation_changed',
+    notificationId: String(before.notification_id),
+    studentIds: [String(before.student_id)],
+    feeIds: [String(before.exam_fee_id)],
+  });
+
   return {
     allocation: after,
     registrationStatus: regResult.status,
@@ -2421,6 +3071,10 @@ interface ReconcileUndoPayload {
     matchMode: string;
     allocatedBy: string;
     notes: string;
+    needsConfirmation?: boolean;
+    confirmationReason?: string;
+    confirmedBy?: string;
+    confirmedAt?: string;
   }>;
   trimmedAllocations: Array<{
     allocationId: string;
@@ -2428,6 +3082,10 @@ interface ReconcileUndoPayload {
     registrationId: string;
     previousAmount: number;
     nextAmount: number;
+    previousNeedsConfirmation?: boolean;
+    previousConfirmationReason?: string;
+    nextNeedsConfirmation?: boolean;
+    nextConfirmationReason?: string;
   }>;
   createdAllocations: Array<{
     allocationId: string;
@@ -2436,6 +3094,18 @@ interface ReconcileUndoPayload {
     addedAmount: number;
     existedBefore: boolean;
     previousAmount: number;
+    previousNeedsConfirmation?: boolean;
+    previousConfirmationReason?: string;
+    nextNeedsConfirmation?: boolean;
+    nextConfirmationReason?: string;
+  }>;
+  updatedFlagAllocations?: Array<{
+    allocationId: string;
+    registrationId: string;
+    previousNeedsConfirmation: boolean;
+    previousConfirmationReason: string;
+    nextNeedsConfirmation: boolean;
+    nextConfirmationReason: string;
   }>;
 }
 
@@ -2463,6 +3133,11 @@ interface PlannedUnlinkOp {
   allocatedBy: string;
   notes: string;
   reason: string;
+  isReallocation?: boolean;
+  previousNeedsConfirmation?: boolean;
+  previousConfirmationReason?: string;
+  previousConfirmedBy?: string;
+  previousConfirmedAt?: string;
 }
 
 interface PlannedTrimOp {
@@ -2475,6 +3150,11 @@ interface PlannedTrimOp {
   previousAmount: number;
   nextAmount: number;
   reason: string;
+  isReallocation?: boolean;
+  needsConfirmation?: boolean;
+  confirmationReason?: string;
+  previousNeedsConfirmation?: boolean;
+  previousConfirmationReason?: string;
 }
 
 interface PlannedAddOp {
@@ -2489,6 +3169,21 @@ interface PlannedAddOp {
   existingAllocId: string;
   previousPairAmount: number;
   reason: string;
+  needsConfirmation?: boolean;
+  confirmationReason?: string;
+  previousNeedsConfirmation?: boolean;
+  previousConfirmationReason?: string;
+}
+
+interface PlannedFlagUpdateOp {
+  allocationId: string;
+  examFeeId: string;
+  registrationId: string;
+  studentId: string;
+  previousNeedsConfirmation: boolean;
+  previousConfirmationReason: string;
+  nextNeedsConfirmation: boolean;
+  nextConfirmationReason: string;
 }
 
 interface NotificationReconcilePlan {
@@ -2499,6 +3194,7 @@ interface NotificationReconcilePlan {
   unlinks: PlannedUnlinkOp[];
   trims: PlannedTrimOp[];
   additions: PlannedAddOp[];
+  flagUpdates: PlannedFlagUpdateOp[];
   protectedStudentIds: Set<string>;
   ackConflictStudentMap: Map<string, string>;
   outOfWindowStudentSet: Set<string>;
@@ -2671,7 +3367,8 @@ function computeNotificationReconcilePlan(
   const activeAllocRows = db
     .prepare(
       `SELECT efa.*, ef.receipt_id, ef.receipt_no, ef.receipt_date, ef.student_name, ef.roll_no AS fee_roll_no,
-              ef.fee_head, ef.fee_type, ef.amount AS fee_amount, ef.classification AS fee_classification
+              ef.fee_head, ef.fee_type, ef.amount AS fee_amount, ef.classification AS fee_classification,
+              ef.semester_hint
        FROM exam_fee_allocations efa
        INNER JOIN exam_fees ef ON ef.id = efa.exam_fee_id
        WHERE efa.notification_id = ? AND efa.status = 'active' AND ef.deleted_at IS NULL
@@ -2697,6 +3394,8 @@ function computeNotificationReconcilePlan(
 
   const unlinks: PlannedUnlinkOp[] = [];
   const trims: PlannedTrimOp[] = [];
+  const additions: PlannedAddOp[] = [];
+  const flagUpdates: PlannedFlagUpdateOp[] = [];
   const outOfWindowStudentSet = new Set<string>();
   const issuedAckConflicts: ReconcileIssuedAckConflict[] = [];
   const affectedReceipts: ReconcileAffectedReceiptItem[] = [];
@@ -2711,7 +3410,22 @@ function computeNotificationReconcilePlan(
     studentLookup.set(s.id, s);
   }
 
-  // Group allocations by registration to check manual + chronological auto usage against feeDue
+  const protectedIssuedAckStudents: NonNullable<ReconcilePreviewResult['protectedIssuedAckStudents']> = [];
+  for (const [stuId, ack] of activeByStudent.entries()) {
+    const stu = studentLookup.get(stuId);
+    const displayRoll = stu?.regNo || ack.rollNo || stu?.admissionNo || stuId;
+    protectedIssuedAckStudents.push({
+      studentId: stuId,
+      rollNo: redactAadhaarInString(displayRoll),
+      fullName: stu?.fullName || '',
+      acknowledgementNo: ack.acknowledgementNo || '',
+    });
+  }
+  protectedIssuedAckStudents.sort((a, b) =>
+    a.rollNo.localeCompare(b.rollNo, undefined, { numeric: true }),
+  );
+
+  // Group allocations by registration to check manual + protected Issued-ack allocations
   const allocsByRegId = new Map<string, Array<Record<string, unknown>>>();
   const simPaidByReg = new Map<string, number>();
   const currentPaidByReg = new Map<string, number>();
@@ -2727,9 +3441,12 @@ function computeNotificationReconcilePlan(
     allocsByRegId.set(regId, list);
   }
 
-  // Track cumulative fee_id usage inside this notification after evaluation
+  // Track cumulative fee_id usage inside this notification
   const usedThisNotifByFee = new Map<string, number>();
   const keptPairTotals = new Map<string, number>();
+  const manualPaidPaiseByReg = new Map<string, number>();
+  const validAutoByStuKind = new Map<string, Array<Record<string, unknown>>>();
+  const willReRunSolver = notification.status === 'open' && paymentWindow.isConfigured;
 
   for (const [regId, regAllocs] of allocsByRegId.entries()) {
     const targetReg = targetByRegId.get(regId);
@@ -2739,14 +3456,19 @@ function computeNotificationReconcilePlan(
 
     // Reserve manual allocations first
     let paidAccum = 0;
+    let manualPaise = 0;
     for (const a of regAllocs) {
       if (String(a.match_mode || 'auto') === 'manual') {
         const amt = Number(a.allocated_amount) || 0;
         paidAccum = Number((paidAccum + amt).toFixed(2));
+        manualPaise += toPaise(amt);
         const fId = String(a.exam_fee_id);
         usedThisNotifByFee.set(fId, Number(((usedThisNotifByFee.get(fId) || 0) + amt).toFixed(2)));
         keptPairTotals.set(`${fId}|${regId}`, amt);
       }
+    }
+    if (manualPaise > 0) {
+      manualPaidPaiseByReg.set(regId, manualPaise);
     }
 
     for (const a of regAllocs) {
@@ -2756,7 +3478,6 @@ function computeNotificationReconcilePlan(
       const stuId = String(a.student_id);
       const receiptDate = String(a.receipt_date || '');
       const receiptNo = String(a.receipt_no || '');
-      const receiptId = String(a.receipt_id || '');
       const rollNo = String(targetReg?.rollNo || a.fee_roll_no || '');
       const stuName = studentLookup.get(stuId)?.fullName || String(a.student_name || '');
       const currentAmt = Number(a.allocated_amount) || 0;
@@ -2764,16 +3485,13 @@ function computeNotificationReconcilePlan(
         String(a.kind) === 'Supplementary' ? 'Supplementary' : 'Regular';
       const allocSem = Number(a.semester) || 0;
 
-      const isSuppReceipt =
-        String(a.fee_type || '').toLowerCase() === 'supplementary' ||
-        String(a.fee_head || '').toLowerCase() === 'ug supply fee';
-      const expectedReceiptKind: 'Regular' | 'Supplementary' = isSuppReceipt
-        ? 'Supplementary'
-        : 'Regular';
+      const expectedReceiptKind = resolveReceiptAllocationKind(a.fee_head, a.fee_type);
 
       let invalidReason = '';
       if (String(a.fee_classification || '') === 'Ignored') {
         invalidReason = 'Receipt is marked Ignored';
+      } else if (expectedReceiptKind === 'Revaluation') {
+        invalidReason = `Receipt fee type (${String(a.fee_type || a.fee_head)}) belongs to Revaluation`;
       } else if (!paymentWindow.isConfigured) {
         invalidReason = 'Notification Apply From payment window is not configured';
       } else if (!isDateInPaymentWindow(receiptDate, paymentWindow)) {
@@ -2824,17 +3542,22 @@ function computeNotificationReconcilePlan(
             allocatedBy: String(a.allocated_by || 'system'),
             notes: String(a.notes || ''),
             reason: invalidReason,
+            isReallocation: false,
+            previousNeedsConfirmation: Number(a.needs_confirmation) === 1,
+            previousConfirmationReason: String(a.confirmation_reason || ''),
+            previousConfirmedBy: String(a.confirmed_by || ''),
+            previousConfirmedAt: String(a.confirmed_at || ''),
           });
           pairAmountAfter.delete(`${feeId}|${regId}`);
         }
         continue;
       }
 
-      const feeDue = targetReg!.feeDue;
-      const need = Math.max(0, Number((feeDue - paidAccum).toFixed(2)));
-      if (need <= 0.009) {
-        const excessReason = `Fee due (₹${feeDue}) is already covered by earlier receipt(s) or manual allocation`;
-        if (isProtectedStudent) {
+      if (isProtectedStudent) {
+        const feeDue = targetReg!.feeDue;
+        const need = Math.max(0, Number((feeDue - paidAccum).toFixed(2)));
+        if (need <= 0.009) {
+          const excessReason = `Fee due (₹${feeDue}) is already covered by earlier receipt(s) or manual allocation`;
           const ack = activeByStudent.get(stuId);
           issuedAckConflicts.push({
             studentId: stuId,
@@ -2850,36 +3573,8 @@ function computeNotificationReconcilePlan(
           if (!ackConflictStudentMap.has(stuId)) {
             ackConflictStudentMap.set(stuId, `${receiptNo || feeId}: ${excessReason}`);
           }
-          paidAccum = Number((paidAccum + currentAmt).toFixed(2));
-          usedThisNotifByFee.set(
-            feeId,
-            Number(((usedThisNotifByFee.get(feeId) || 0) + currentAmt).toFixed(2)),
-          );
-          keptPairTotals.set(`${feeId}|${regId}`, currentAmt);
-        } else {
-          outOfWindowStudentSet.add(stuId);
-          unlinks.push({
-            allocationId: allocId,
-            examFeeId: feeId,
-            registrationId: regId,
-            notificationId: notification.id,
-            studentId: stuId,
-            kind: allocKind,
-            semester: allocSem,
-            previousAmount: currentAmt,
-            matchMode: String(a.match_mode || 'auto'),
-            allocatedBy: String(a.allocated_by || 'system'),
-            notes: String(a.notes || ''),
-            reason: excessReason,
-          });
-          pairAmountAfter.delete(`${feeId}|${regId}`);
-        }
-        continue;
-      }
-
-      if (currentAmt > need + 0.009) {
-        const trimReason = `Allocated amount (₹${currentAmt}) exceeds remaining fee due (₹${need})`;
-        if (isProtectedStudent) {
+        } else if (currentAmt > need + 0.009) {
+          const trimReason = `Allocated amount (₹${currentAmt}) exceeds remaining fee due (₹${need})`;
           const ack = activeByStudent.get(stuId);
           issuedAckConflicts.push({
             studentId: stuId,
@@ -2895,13 +3590,49 @@ function computeNotificationReconcilePlan(
           if (!ackConflictStudentMap.has(stuId)) {
             ackConflictStudentMap.set(stuId, `${receiptNo || feeId}: ${trimReason}`);
           }
-          paidAccum = Number((paidAccum + currentAmt).toFixed(2));
-          usedThisNotifByFee.set(
-            feeId,
-            Number(((usedThisNotifByFee.get(feeId) || 0) + currentAmt).toFixed(2)),
-          );
-          keptPairTotals.set(`${feeId}|${regId}`, currentAmt);
-        } else {
+        }
+        paidAccum = Number((paidAccum + currentAmt).toFixed(2));
+        usedThisNotifByFee.set(
+          feeId,
+          Number(((usedThisNotifByFee.get(feeId) || 0) + currentAmt).toFixed(2)),
+        );
+        keptPairTotals.set(`${feeId}|${regId}`, currentAmt);
+        continue;
+      }
+
+      if (willReRunSolver) {
+        // Queue for exact-fit global solver evaluation per (studentId, kind)
+        const skKey = `${stuId}|${targetReg!.kind}`;
+        const list = validAutoByStuKind.get(skKey) || [];
+        list.push(a);
+        validAutoByStuKind.set(skKey, list);
+      } else {
+        // Non-open notification keeps existing valid auto rows capped at feeDue
+        const feeDue = targetReg!.feeDue;
+        const need = Math.max(0, Number((feeDue - paidAccum).toFixed(2)));
+        if (need <= 0.009) {
+          outOfWindowStudentSet.add(stuId);
+          unlinks.push({
+            allocationId: allocId,
+            examFeeId: feeId,
+            registrationId: regId,
+            notificationId: notification.id,
+            studentId: stuId,
+            kind: allocKind,
+            semester: allocSem,
+            previousAmount: currentAmt,
+            matchMode: String(a.match_mode || 'auto'),
+            allocatedBy: String(a.allocated_by || 'system'),
+            notes: String(a.notes || ''),
+            reason: `Fee due (₹${feeDue}) is already covered by earlier receipt(s) or manual allocation`,
+            isReallocation: false,
+            previousNeedsConfirmation: Number(a.needs_confirmation) === 1,
+            previousConfirmationReason: String(a.confirmation_reason || ''),
+            previousConfirmedBy: String(a.confirmed_by || ''),
+            previousConfirmedAt: String(a.confirmed_at || ''),
+          });
+          pairAmountAfter.delete(`${feeId}|${regId}`);
+        } else if (currentAmt > need + 0.009) {
           outOfWindowStudentSet.add(stuId);
           trims.push({
             allocationId: allocId,
@@ -2912,7 +3643,8 @@ function computeNotificationReconcilePlan(
             semester: allocSem,
             previousAmount: currentAmt,
             nextAmount: need,
-            reason: trimReason,
+            reason: `Allocated amount (₹${currentAmt}) exceeds remaining fee due (₹${need})`,
+            isReallocation: false,
           });
           paidAccum = Number((paidAccum + need).toFixed(2));
           usedThisNotifByFee.set(
@@ -2921,17 +3653,15 @@ function computeNotificationReconcilePlan(
           );
           pairAmountAfter.set(`${feeId}|${regId}`, need);
           keptPairTotals.set(`${feeId}|${regId}`, need);
+        } else {
+          paidAccum = Number((paidAccum + currentAmt).toFixed(2));
+          usedThisNotifByFee.set(
+            feeId,
+            Number(((usedThisNotifByFee.get(feeId) || 0) + currentAmt).toFixed(2)),
+          );
+          keptPairTotals.set(`${feeId}|${regId}`, currentAmt);
         }
-        continue;
       }
-
-      // Valid allocation kept as-is
-      paidAccum = Number((paidAccum + currentAmt).toFixed(2));
-      usedThisNotifByFee.set(
-        feeId,
-        Number(((usedThisNotifByFee.get(feeId) || 0) + currentAmt).toFixed(2)),
-      );
-      keptPairTotals.set(`${feeId}|${regId}`, currentAmt);
     }
 
     simPaidByReg.set(regId, paidAccum);
@@ -2943,9 +3673,8 @@ function computeNotificationReconcilePlan(
     }
   }
 
-  // Simulate matching remaining eligible in-window receipts when notification is open and payment window configured
-  const additions: PlannedAddOp[] = [];
-  if (notification.status === 'open' && paymentWindow.isConfigured) {
+  // Simulate exact-fit whole-component solver when notification is open and payment window configured
+  if (willReRunSolver) {
     // Only blocks re-auto-matching pairs manually unlinked by staff (cleanup_batch_id = '')
     const manualUnlinkedPairRows = db
       .prepare(
@@ -2961,11 +3690,13 @@ function computeNotificationReconcilePlan(
       manualUnlinkedPairRows.map((u) => `${u.exam_fee_id}|${u.registration_id}`),
     );
 
+    const activeStudentSet = new Set<string>();
     const stuIdByRoll = new Map<string, string>();
     for (const st of inputs.students) {
       if (st.deleted || st.status === 'Discontinued' || st.transferStatus === 'Transferred Out') {
         continue;
       }
+      activeStudentSet.add(st.id);
       const cr = cleanRollMatch(st.regNo);
       if (cr) stuIdByRoll.set(cr, st.id);
     }
@@ -2973,6 +3704,7 @@ function computeNotificationReconcilePlan(
     const regsByStuAndKind = new Map<string, PlannedTargetReg[]>();
     for (const tr of targetRegs) {
       if (tr.currentStatus === 'Withdrawn' || tr.currentStatus === 'Exempt') continue;
+      if (protectedStudentIds.has(tr.studentId)) continue;
       const listKey = `${tr.studentId}|${tr.kind}`;
       const list = regsByStuAndKind.get(listKey) || [];
       list.push(tr);
@@ -2982,21 +3714,18 @@ function computeNotificationReconcilePlan(
       list.sort((a, b) => a.semester - b.semester);
     }
 
-    const activePairIdByKey = new Map<string, string>();
-    for (const a of activeAllocRows) {
-      activePairIdByKey.set(`${String(a.exam_fee_id)}|${String(a.registration_id)}`, String(a.id));
-    }
-
     const feeRows = db
       .prepare(
         `SELECT id, receipt_id, receipt_no, receipt_date, student_name, roll_no,
-                fee_head, fee_type, amount, matched_student_id, classification, capture, received_at, synced_at, created_at
+                fee_head, fee_type, amount, matched_student_id, classification, capture,
+                received_at, synced_at, created_at, semester_hint
          FROM exam_fees
          WHERE deleted_at IS NULL AND classification != 'Ignored' AND fee_type != 'Revaluation'
          ORDER BY receipt_date ASC, created_at ASC, id ASC`,
       )
       .all() as unknown as Array<Record<string, unknown>>;
 
+    const receiptsByStuKind = new Map<string, SolverReceiptInput[]>();
     for (const fee of feeRows) {
       const feeId = String(fee.id);
       const receiptDate = String(fee.receipt_date || '');
@@ -3004,68 +3733,201 @@ function computeNotificationReconcilePlan(
 
       const matchedStuId = String(fee.matched_student_id || '');
       const stuId =
-        (matchedStuId
-          ? inputs.students.find(
-              (s) =>
-                s.id === matchedStuId &&
-                !s.deleted &&
-                s.status !== 'Discontinued' &&
-                s.transferStatus !== 'Transferred Out',
-            )?.id
-          : undefined) || stuIdByRoll.get(cleanRollMatch(fee.roll_no));
+        (matchedStuId && activeStudentSet.has(matchedStuId) ? matchedStuId : undefined) ||
+        stuIdByRoll.get(cleanRollMatch(fee.roll_no));
       if (!stuId) continue;
-
-      // Do not automatically modify registrations with Issued Acknowledgements
       if (protectedStudentIds.has(stuId)) continue;
 
-      const totalAmount = Number(fee.amount) || 0;
-      const alreadyUsedAll = Number(
-        ((usedOtherNotifsByFee.get(feeId) || 0) + (usedThisNotifByFee.get(feeId) || 0)).toFixed(2),
+      const feeKind = resolveReceiptAllocationKind(fee.fee_head, fee.fee_type);
+      if (feeKind === 'Revaluation') continue;
+
+      const totalPaise = toPaise(Number(fee.amount) || 0);
+      const usedOutsideAutoPaise = toPaise(
+        (usedOtherNotifsByFee.get(feeId) || 0) + (usedThisNotifByFee.get(feeId) || 0),
       );
-      let avail = Number((totalAmount - alreadyUsedAll).toFixed(2));
-      if (avail <= 0.009) continue;
+      const availPaise = Math.max(0, totalPaise - usedOutsideAutoPaise);
+      if (availPaise <= 0) continue;
 
-      const isSuppReceipt =
-        String(fee.fee_type || '').toLowerCase() === 'supplementary' ||
-        String(fee.fee_head || '').toLowerCase() === 'ug supply fee';
-      const targetKind: 'Regular' | 'Supplementary' = isSuppReceipt ? 'Supplementary' : 'Regular';
-      const targets = regsByStuAndKind.get(`${stuId}|${targetKind}`) || [];
-      if (targets.length === 0) continue;
+      const rawHint =
+        fee.semester_hint !== null && fee.semester_hint !== undefined
+          ? Number(fee.semester_hint)
+          : NaN;
+      const semesterHint = Number.isInteger(rawHint) && rawHint > 0 ? rawHint : null;
 
-      for (const t of targets) {
-        if (avail <= 0.009) break;
-        const pairKey = `${feeId}|${t.regId}`;
-        if (manualUnlinkedPairKeys.has(pairKey)) continue;
+      const skKey = `${stuId}|${feeKind}`;
+      const list = receiptsByStuKind.get(skKey) || [];
+      list.push({
+        examFeeId: feeId,
+        receiptNo: String(fee.receipt_no || ''),
+        receiptDate,
+        createdAt: String(fee.created_at || ''),
+        availablePaise: availPaise,
+        semesterHint,
+      });
+      receiptsByStuKind.set(skKey, list);
+    }
 
-        const paidSoFar = simPaidByReg.get(t.regId) || 0;
-        const need = Math.max(0, Number((t.feeDue - paidSoFar).toFixed(2)));
-        if (need <= 0.009) continue;
+    const allStuKindKeys = new Set<string>([
+      ...receiptsByStuKind.keys(),
+      ...validAutoByStuKind.keys(),
+    ]);
 
-        const allocAmt = Math.min(avail, need);
-        simPaidByReg.set(t.regId, Number((paidSoFar + allocAmt).toFixed(2)));
-        avail = Number((avail - allocAmt).toFixed(2));
-        usedThisNotifByFee.set(
-          feeId,
-          Number(((usedThisNotifByFee.get(feeId) || 0) + allocAmt).toFixed(2)),
-        );
+    for (const skKey of allStuKindKeys) {
+      const [stuId, kindStr] = skKey.split('|');
+      const kind: AllocationFeeKind = kindStr === 'Supplementary' ? 'Supplementary' : 'Regular';
+      const existingAutoRows = validAutoByStuKind.get(skKey) || [];
+      const targetComps = regsByStuAndKind.get(skKey) || [];
+      const candidateReceipts = receiptsByStuKind.get(skKey) || [];
 
-        const prevPairTotal = keptPairTotals.get(pairKey) || 0;
-        const existedBefore = activePairIdByKey.has(pairKey) && prevPairTotal > 0;
-        keptPairTotals.set(pairKey, Number((prevPairTotal + allocAmt).toFixed(2)));
+      const solverComps: SolverComponentInput[] = targetComps
+        .map((tr) => {
+          const manualPaise = manualPaidPaiseByReg.get(tr.regId) || 0;
+          const needPaise = Math.max(0, toPaise(tr.feeDue) - manualPaise);
+          return {
+            registrationId: tr.regId,
+            kind,
+            semester: tr.semester,
+            needPaise,
+          };
+        })
+        .filter((c) => c.needPaise > 0);
 
-        additions.push({
-          examFeeId: feeId,
-          registrationId: t.regId,
+      const solved = solveStudentKindAllocations({
+        components: solverComps,
+        receipts: candidateReceipts,
+        manualUnlinkedKeys: manualUnlinkedPairKeys,
+      });
+
+      const existingByPair = new Map<string, Record<string, unknown>>();
+      for (const ea of existingAutoRows) {
+        existingByPair.set(`${String(ea.exam_fee_id)}|${String(ea.registration_id)}`, ea);
+      }
+
+      const desiredByPair = new Map<string, (typeof solved.allocations)[number]>();
+      for (const s of solved.allocations) {
+        desiredByPair.set(`${s.examFeeId}|${s.registrationId}`, s);
+      }
+
+      // Unlink auto rows no longer in desired solution (reallocation / surplus freed)
+      for (const [pairKey, ea] of existingByPair.entries()) {
+        if (desiredByPair.has(pairKey)) continue;
+        const prevAmt = Number(ea.allocated_amount) || 0;
+        unlinks.push({
+          allocationId: String(ea.id),
+          examFeeId: String(ea.exam_fee_id),
+          registrationId: String(ea.registration_id),
           notificationId: notification.id,
           studentId: stuId,
-          kind: targetKind,
-          semester: t.semester,
-          addedAmount: allocAmt,
-          existedBefore,
-          existingAllocId: existedBefore ? activePairIdByKey.get(pairKey)! : '',
-          previousPairAmount: prevPairTotal,
-          reason: `Auto-matched ${targetKind} Sem ${t.semester}`,
+          kind,
+          semester: Number(ea.semester) || 0,
+          previousAmount: prevAmt,
+          matchMode: 'auto',
+          allocatedBy: String(ea.allocated_by || 'system'),
+          notes: String(ea.notes || ''),
+          reason: 'Reallocated by exact-fit payment solver',
+          isReallocation: true,
+          previousNeedsConfirmation: Number(ea.needs_confirmation) === 1,
+          previousConfirmationReason: String(ea.confirmation_reason || ''),
+          previousConfirmedBy: String(ea.confirmed_by || ''),
+          previousConfirmedAt: String(ea.confirmed_at || ''),
         });
+        pairAmountAfter.delete(pairKey);
+      }
+
+      // Apply desired pairs (keep, trim, flag-update, or add)
+      for (const [pairKey, s] of desiredByPair.entries()) {
+        const ea = existingByPair.get(pairKey);
+        const prevPaise = ea ? toPaise(Number(ea.allocated_amount) || 0) : 0;
+        const prevAmt = ea ? Number(ea.allocated_amount) || 0 : 0;
+        const prevConfirmedAt = ea ? String(ea.confirmed_at || '').trim() : '';
+        const prevNeedsConf = ea ? Number(ea.needs_confirmation) === 1 : false;
+        const prevConfReason = ea ? String(ea.confirmation_reason || '') : '';
+
+        // Preserve explicit staff confirmation if allocated amount matches
+        const nextNeedsConf =
+          ea && prevConfirmedAt !== '' && prevPaise === s.allocatedPaise
+            ? false
+            : s.needsConfirmation;
+        const nextConfReason = nextNeedsConf ? s.confirmationReason : '';
+
+        const curPaidReg = simPaidByReg.get(s.registrationId) || 0;
+        simPaidByReg.set(
+          s.registrationId,
+          Number((curPaidReg + s.allocatedAmount).toFixed(2)),
+        );
+        usedThisNotifByFee.set(
+          s.examFeeId,
+          Number(((usedThisNotifByFee.get(s.examFeeId) || 0) + s.allocatedAmount).toFixed(2)),
+        );
+        keptPairTotals.set(pairKey, s.allocatedAmount);
+        pairAmountAfter.set(pairKey, s.allocatedAmount);
+
+        if (ea) {
+          if (s.allocatedPaise < prevPaise) {
+            trims.push({
+              allocationId: String(ea.id),
+              examFeeId: s.examFeeId,
+              registrationId: s.registrationId,
+              studentId: stuId,
+              kind,
+              semester: s.semester,
+              previousAmount: prevAmt,
+              nextAmount: s.allocatedAmount,
+              reason: 'Reallocated by exact-fit payment solver',
+              isReallocation: true,
+              needsConfirmation: nextNeedsConf,
+              confirmationReason: nextConfReason,
+              previousNeedsConfirmation: prevNeedsConf,
+              previousConfirmationReason: prevConfReason,
+            });
+          } else if (s.allocatedPaise > prevPaise) {
+            const addedAmt = fromPaise(s.allocatedPaise - prevPaise);
+            additions.push({
+              examFeeId: s.examFeeId,
+              registrationId: s.registrationId,
+              notificationId: notification.id,
+              studentId: stuId,
+              kind,
+              semester: s.semester,
+              addedAmount: addedAmt,
+              existedBefore: true,
+              existingAllocId: String(ea.id),
+              previousPairAmount: prevAmt,
+              reason: s.notes,
+              needsConfirmation: nextNeedsConf,
+              confirmationReason: nextConfReason,
+              previousNeedsConfirmation: prevNeedsConf,
+              previousConfirmationReason: prevConfReason,
+            });
+          } else if (prevNeedsConf !== nextNeedsConf || prevConfReason !== nextConfReason) {
+            flagUpdates.push({
+              allocationId: String(ea.id),
+              examFeeId: s.examFeeId,
+              registrationId: s.registrationId,
+              studentId: stuId,
+              previousNeedsConfirmation: prevNeedsConf,
+              previousConfirmationReason: prevConfReason,
+              nextNeedsConfirmation: nextNeedsConf,
+              nextConfirmationReason: nextConfReason,
+            });
+          }
+        } else {
+          additions.push({
+            examFeeId: s.examFeeId,
+            registrationId: s.registrationId,
+            notificationId: notification.id,
+            studentId: stuId,
+            kind,
+            semester: s.semester,
+            addedAmount: s.allocatedAmount,
+            existedBefore: false,
+            existingAllocId: '',
+            previousPairAmount: 0,
+            reason: s.notes,
+            needsConfirmation: nextNeedsConf,
+            confirmationReason: nextConfReason,
+          });
+        }
       }
     }
   }
@@ -3123,7 +3985,7 @@ function computeNotificationReconcilePlan(
       receiptId: String(fr?.receipt_id || ''),
       receiptNo: String(fr?.receipt_no || ''),
       receiptDate: String(fr?.receipt_date || ''),
-      rollNo: String(fr?.roll_no || regMapAll.get(u.registrationId)?.rollNo || ''),
+      rollNo: redactAadhaarInString(String(fr?.roll_no || regMapAll.get(u.registrationId)?.rollNo || '')),
       studentName:
         studentLookup.get(u.studentId)?.fullName || String(fr?.student_name || ''),
       kind: u.kind,
@@ -3145,7 +4007,7 @@ function computeNotificationReconcilePlan(
       receiptId: String(fr?.receipt_id || ''),
       receiptNo: String(fr?.receipt_no || ''),
       receiptDate: String(fr?.receipt_date || ''),
-      rollNo: String(fr?.roll_no || regMapAll.get(t.registrationId)?.rollNo || ''),
+      rollNo: redactAadhaarInString(String(fr?.roll_no || regMapAll.get(t.registrationId)?.rollNo || '')),
       studentName:
         studentLookup.get(t.studentId)?.fullName || String(fr?.student_name || ''),
       kind: t.kind,
@@ -3167,7 +4029,7 @@ function computeNotificationReconcilePlan(
       receiptId: String(fr?.receipt_id || ''),
       receiptNo: String(fr?.receipt_no || ''),
       receiptDate: String(fr?.receipt_date || ''),
-      rollNo: String(fr?.roll_no || regMapAll.get(add.registrationId)?.rollNo || ''),
+      rollNo: redactAadhaarInString(String(fr?.roll_no || regMapAll.get(add.registrationId)?.rollNo || '')),
       studentName:
         studentLookup.get(add.studentId)?.fullName || String(fr?.student_name || ''),
       kind: add.kind,
@@ -3195,7 +4057,6 @@ function computeNotificationReconcilePlan(
     }
   >();
 
-  // Combine targetRegs + any existing non-stale reg rows (for accurate before/after)
   const seenRegIds = new Set<string>();
   const allRegsForStudentEval: Array<{
     regId: string;
@@ -3343,12 +4204,12 @@ function computeNotificationReconcilePlan(
     }
     if (allocationsTrimmedCount > 0) {
       summaryLines.push(
-        `${allocationsTrimmedCount} allocation(s) will be trimmed to match exact fee due.`,
+        `${allocationsTrimmedCount} allocation(s) will be trimmed/reallocated to match exact fee due.`,
       );
     }
     if (receiptsAllocatedCount > 0) {
       summaryLines.push(
-        `${receiptsAllocatedCount} in-window receipt(s) will be newly allocated.`,
+        `${receiptsAllocatedCount} in-window receipt(s) will be allocated.`,
       );
     }
     if (studentsPaidToNotPaid > 0) {
@@ -3372,6 +4233,11 @@ function computeNotificationReconcilePlan(
       `${issuedAckConflicts.length} allocation conflict(s) skipped to protect Issued Acknowledgements.`,
     );
   }
+  if (protectedIssuedAckStudents.length > 0) {
+    summaryLines.push(
+      `${protectedIssuedAckStudents.length} student(s) with Issued Acknowledgements are protected and unchanged.`,
+    );
+  }
 
   return {
     notification,
@@ -3381,6 +4247,7 @@ function computeNotificationReconcilePlan(
     unlinks,
     trims,
     additions,
+    flagUpdates,
     protectedStudentIds,
     ackConflictStudentMap,
     outOfWindowStudentSet,
@@ -3399,6 +4266,7 @@ function computeNotificationReconcilePlan(
       studentsNotPaidToPaid,
       studentsFeeReduced,
       issuedAckConflictsCount: issuedAckConflicts.length,
+      protectedIssuedAckStudents,
       summaryLines,
       affectedReceipts,
       affectedStudents,
@@ -3422,6 +4290,7 @@ function applyPlanOperationsToDb(params: {
     unlinkedAllocations: [],
     trimmedAllocations: [],
     createdAllocations: [],
+    updatedFlagAllocations: [],
   };
 
   runInTransaction(() => {
@@ -3452,7 +4321,6 @@ function applyPlanOperationsToDb(params: {
 
     for (const tr of plan.targetRegs) {
       const existing = existingRegMap.get(tr.regId);
-      // Rule 7: Leave existing registration untouched if student holds an Issued Acknowledgement
       if (existing && plan.protectedStudentIds.has(tr.studentId)) {
         continue;
       }
@@ -3478,19 +4346,23 @@ function applyPlanOperationsToDb(params: {
       );
     }
 
-    if (pruneOutOfWindow) {
-      const unlinkStmt = db.prepare(
-        `UPDATE exam_fee_allocations
-         SET status = 'unlinked',
-             unlink_reason = ?,
-             unlinked_by = ?,
-             unlinked_at = ?,
-             cleanup_batch_id = ?,
-             updated_at = ?
-         WHERE id = ? AND status = 'active'`,
-      );
+    // 1. Apply unlinks (out-of-window only when pruneOutOfWindow=true; solver reallocations always)
+    const unlinkStmt = db.prepare(
+      `UPDATE exam_fee_allocations
+       SET status = 'unlinked',
+           unlink_reason = ?,
+           unlinked_by = ?,
+           unlinked_at = ?,
+           cleanup_batch_id = ?,
+           updated_at = ?
+       WHERE id = ? AND status = 'active'`,
+    );
+    const deleteAutoStmt = db.prepare(
+      `DELETE FROM exam_fee_allocations WHERE id = ? AND match_mode = 'auto' AND status = 'active'`,
+    );
 
-      for (const u of plan.unlinks) {
+    for (const u of plan.unlinks) {
+      if (pruneOutOfWindow) {
         unlinkStmt.run(
           u.reason,
           actorUsername,
@@ -3511,44 +4383,103 @@ function applyPlanOperationsToDb(params: {
           matchMode: u.matchMode,
           allocatedBy: u.allocatedBy,
           notes: u.notes,
+          needsConfirmation: u.previousNeedsConfirmation,
+          confirmationReason: u.previousConfirmationReason,
+          confirmedBy: u.previousConfirmedBy,
+          confirmedAt: u.previousConfirmedAt,
         });
+      } else if (u.isReallocation && u.matchMode === 'auto') {
+        // Delete superseded auto allocation cleanly so no blank-batch unlinked blocker is created
+        deleteAutoStmt.run(u.allocationId);
       }
+    }
 
-      const trimStmt = db.prepare(
-        `UPDATE exam_fee_allocations
-         SET allocated_amount = ?, updated_at = ?
-         WHERE id = ? AND status = 'active'`,
+    // 2. Apply trims (out-of-window when pruneOutOfWindow=true; solver reallocations always)
+    const trimStmt = db.prepare(
+      `UPDATE exam_fee_allocations
+       SET allocated_amount = ?,
+           needs_confirmation = ?,
+           confirmation_reason = ?,
+           confirmed_by = CASE WHEN ? = 1 THEN '' ELSE confirmed_by END,
+           confirmed_at = CASE WHEN ? = 1 THEN '' ELSE confirmed_at END,
+           updated_at = ?
+       WHERE id = ? AND status = 'active'`,
+    );
+    for (const t of plan.trims) {
+      if (!pruneOutOfWindow && !t.isReallocation) continue;
+      const nextConf = t.needsConfirmation ? 1 : 0;
+      const nextConfReason = t.needsConfirmation ? t.confirmationReason || '' : '';
+      trimStmt.run(
+        t.nextAmount,
+        nextConf,
+        nextConfReason,
+        nextConf,
+        nextConf,
+        nowIso,
+        t.allocationId,
       );
-      for (const t of plan.trims) {
-        trimStmt.run(t.nextAmount, nowIso, t.allocationId);
+      if (pruneOutOfWindow) {
         undoPayload.trimmedAllocations.push({
           allocationId: t.allocationId,
           examFeeId: t.examFeeId,
           registrationId: t.registrationId,
           previousAmount: t.previousAmount,
           nextAmount: t.nextAmount,
+          previousNeedsConfirmation: t.previousNeedsConfirmation,
+          previousConfirmationReason: t.previousConfirmationReason,
+          nextNeedsConfirmation: Boolean(nextConf),
+          nextConfirmationReason: nextConfReason,
         });
       }
     }
 
-    // Apply in-window additions when open & window configured
+    // 3. Update confirmation flags on unchanged amounts if solver flags shifted
+    if (plan.flagUpdates.length > 0) {
+      const flagStmt = db.prepare(
+        `UPDATE exam_fee_allocations
+         SET needs_confirmation = ?, confirmation_reason = ?, updated_at = ?
+         WHERE id = ? AND status = 'active' AND match_mode = 'auto'`,
+      );
+      for (const fu of plan.flagUpdates) {
+        flagStmt.run(
+          fu.nextNeedsConfirmation ? 1 : 0,
+          fu.nextNeedsConfirmation ? fu.nextConfirmationReason : '',
+          nowIso,
+          fu.allocationId,
+        );
+        undoPayload.updatedFlagAllocations!.push({
+          allocationId: fu.allocationId,
+          registrationId: fu.registrationId,
+          previousNeedsConfirmation: fu.previousNeedsConfirmation,
+          previousConfirmationReason: fu.previousConfirmationReason,
+          nextNeedsConfirmation: fu.nextNeedsConfirmation,
+          nextConfirmationReason: fu.nextConfirmationReason,
+        });
+      }
+    }
+
+    // 4. Apply in-window additions when open & window configured
     if (plan.notification.status === 'open' && plan.paymentWindow.isConfigured) {
       const insertAlloc = db.prepare(`
         INSERT INTO exam_fee_allocations (
           id, exam_fee_id, registration_id, notification_id, student_id, kind, semester,
           allocated_amount, match_mode, allocated_by, notes, status,
           unlink_reason, unlinked_by, unlinked_at, cleanup_batch_id,
+          needs_confirmation, confirmation_reason, confirmed_by, confirmed_at,
           created_at, updated_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'auto', ?, ?, 'active', '', '', '', '', ?, ?)
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'auto', ?, ?, 'active', '', '', '', '', ?, ?, '', '', ?, ?)
       `);
       const updExistingAlloc = db.prepare(
         `UPDATE exam_fee_allocations
-         SET allocated_amount = ROUND(allocated_amount + ?, 2), updated_at = ?
+         SET allocated_amount = ROUND(allocated_amount + ?, 2),
+             needs_confirmation = ?,
+             confirmation_reason = ?,
+             confirmed_by = '',
+             confirmed_at = '',
+             updated_at = ?
          WHERE id = ? AND status = 'active'`,
       );
 
-      // When pruneOutOfWindow is false, existing active allocations were NOT removed,
-      // so skip additions that would collide on capacity against unpruned allocations.
       const currentUsedRows = db
         .prepare(
           `SELECT efa.exam_fee_id, COALESCE(SUM(efa.allocated_amount), 0) AS used
@@ -3600,20 +4531,29 @@ function applyPlanOperationsToDb(params: {
 
         const existingPair = db
           .prepare(
-            `SELECT id, allocated_amount FROM exam_fee_allocations
+            `SELECT id, allocated_amount, needs_confirmation, confirmation_reason
+             FROM exam_fee_allocations
              WHERE exam_fee_id = ? AND registration_id = ? AND status = 'active'
              LIMIT 1`,
           )
           .get(add.examFeeId, add.registrationId) as unknown as
-          | { id: string; allocated_amount: number }
+          | {
+              id: string;
+              allocated_amount: number;
+              needs_confirmation: number;
+              confirmation_reason: string;
+            }
           | undefined;
+
+        const nextConf = add.needsConfirmation ? 1 : 0;
+        const nextConfReason = add.needsConfirmation ? add.confirmationReason || '' : '';
 
         let allocId = '';
         let prevAmt = 0;
         if (existingPair) {
           allocId = String(existingPair.id);
           prevAmt = Number(existingPair.allocated_amount) || 0;
-          updExistingAlloc.run(grantAmt, nowIso, allocId);
+          updExistingAlloc.run(grantAmt, nextConf, nextConfReason, nowIso, allocId);
         } else {
           allocId = `alloc_${crypto.randomUUID()}`;
           insertAlloc.run(
@@ -3627,6 +4567,8 @@ function applyPlanOperationsToDb(params: {
             grantAmt,
             actorUsername,
             add.reason,
+            nextConf,
+            nextConfReason,
             nowIso,
             nowIso,
           );
@@ -3642,6 +4584,14 @@ function applyPlanOperationsToDb(params: {
           addedAmount: grantAmt,
           existedBefore: Boolean(existingPair),
           previousAmount: prevAmt,
+          previousNeedsConfirmation: existingPair
+            ? Number(existingPair.needs_confirmation) === 1
+            : false,
+          previousConfirmationReason: existingPair
+            ? String(existingPair.confirmation_reason || '')
+            : '',
+          nextNeedsConfirmation: Boolean(nextConf),
+          nextConfirmationReason: nextConfReason,
         });
       }
     }
@@ -3690,6 +4640,12 @@ function applyPlanOperationsToDb(params: {
       }
       updStatus.run(paid, nextStatus, nowIso, r.reg_id);
     }
+
+    if (plan.notification.status === 'open') {
+      tryAutoIssueAcknowledgementsForStudents({
+        notificationId: plan.notification.id,
+      });
+    }
   });
 
   return undoPayload;
@@ -3724,74 +4680,81 @@ export function applyReconcileWithBatch(params: {
   const cleanReason = safeTruncate(params.reason, 250) || 'Manual Reconcile Fee Receipts run';
 
   let batchId: string | null = null;
-  if (plan.preview.hasChanges) {
-    batchId = `recbatch_${crypto.randomUUID()}`;
+  if (plan.preview.hasChanges || plan.flagUpdates.length > 0) {
+    if (plan.preview.hasChanges) {
+      batchId = `recbatch_${crypto.randomUUID()}`;
+    }
     const undoPayload = applyPlanOperationsToDb({
       plan,
       actorUsername: params.actor.username,
       pruneOutOfWindow: true,
-      cleanupBatchId: batchId,
+      cleanupBatchId: batchId || undefined,
     });
 
-    const affectedAllocIds = [
-      ...undoPayload.unlinkedAllocations.map((u) => u.allocationId),
-      ...undoPayload.trimmedAllocations.map((t) => t.allocationId),
-      ...undoPayload.createdAllocations.map((c) => c.allocationId),
-    ];
-    const affectedFeeIds = Array.from(
-      new Set([
-        ...undoPayload.unlinkedAllocations.map((u) => u.examFeeId),
-        ...undoPayload.trimmedAllocations.map((t) => t.examFeeId),
-        ...undoPayload.createdAllocations.map((c) => c.examFeeId),
-      ]),
-    );
+    if (batchId) {
+      const affectedAllocIds = [
+        ...undoPayload.unlinkedAllocations.map((u) => u.allocationId),
+        ...undoPayload.trimmedAllocations.map((t) => t.allocationId),
+        ...undoPayload.createdAllocations.map((c) => c.allocationId),
+      ];
+      const affectedFeeIds = Array.from(
+        new Set([
+          ...undoPayload.unlinkedAllocations.map((u) => u.examFeeId),
+          ...undoPayload.trimmedAllocations.map((t) => t.examFeeId),
+          ...undoPayload.createdAllocations.map((c) => c.examFeeId),
+        ]),
+      );
 
-    const summaryRecord = {
-      reason: cleanReason,
-      summaryLines: plan.preview.summaryLines,
-      receiptsBecomingHistorical: plan.preview.receiptsBecomingHistorical,
-      receiptsAllocatedCount: plan.preview.receiptsAllocatedCount,
-      receiptsUnlinkedTotal: plan.preview.receiptsUnlinkedTotal,
-      allocationsTrimmedCount: plan.preview.allocationsTrimmedCount,
-      studentsPaidToNotPaid: plan.preview.studentsPaidToNotPaid,
-      studentsNotPaidToPaid: plan.preview.studentsNotPaidToPaid,
-      studentsFeeReduced: plan.preview.studentsFeeReduced,
-    };
+      const summaryRecord = {
+        reason: cleanReason,
+        summaryLines: plan.preview.summaryLines,
+        receiptsBecomingHistorical: plan.preview.receiptsBecomingHistorical,
+        receiptsAllocatedCount: plan.preview.receiptsAllocatedCount,
+        receiptsUnlinkedTotal: plan.preview.receiptsUnlinkedTotal,
+        allocationsTrimmedCount: plan.preview.allocationsTrimmedCount,
+        studentsPaidToNotPaid: plan.preview.studentsPaidToNotPaid,
+        studentsNotPaidToPaid: plan.preview.studentsNotPaidToPaid,
+        studentsFeeReduced: plan.preview.studentsFeeReduced,
+      };
 
-    db.prepare(
-      `INSERT INTO legacy_cleanup_batches (
-        id, mode, notification_id, affected_allocation_ids_json, affected_fee_ids_json,
-        summary_json, undo_payload_json, created_by, created_at
-      ) VALUES (?, 'reconcile_applied', ?, ?, ?, ?, ?, ?, ?)`,
-    ).run(
-      batchId,
-      notif.id,
-      JSON.stringify(affectedAllocIds),
-      JSON.stringify(affectedFeeIds),
-      JSON.stringify(summaryRecord),
-      JSON.stringify(undoPayload),
-      params.actor.username,
-      new Date().toISOString(),
-    );
+      db.prepare(
+        `INSERT INTO legacy_cleanup_batches (
+          id, mode, notification_id, affected_allocation_ids_json, affected_fee_ids_json,
+          summary_json, undo_payload_json, created_by, created_at
+        ) VALUES (?, 'reconcile_applied', ?, ?, ?, ?, ?, ?, ?)`,
+      ).run(
+        batchId,
+        notif.id,
+        JSON.stringify(affectedAllocIds),
+        JSON.stringify(affectedFeeIds),
+        JSON.stringify(summaryRecord),
+        JSON.stringify(undoPayload),
+        params.actor.username,
+        new Date().toISOString(),
+      );
 
-    writeAuditLog({
-      actorId: params.actor.id,
-      actorUsername: params.actor.username,
-      actorRole: params.actor.role,
-      action: 'EXAM_PAYMENTS_RECONCILED',
-      target: notif.id,
-      details: `Reconciled receipts for "${notif.title}": ${plan.preview.summaryLines.join(' ')}`,
-      after: { batchId, ...summaryRecord },
-      reason: cleanReason,
-      ipAddress: params.ipAddress ?? null,
-    });
+      writeAuditLog({
+        actorId: params.actor.id,
+        actorUsername: params.actor.username,
+        actorRole: params.actor.role,
+        action: 'EXAM_PAYMENTS_RECONCILED',
+        target: notif.id,
+        details: `Reconciled receipts for "${notif.title}": ${plan.preview.summaryLines.join(' ')}`,
+        after: { batchId, ...summaryRecord },
+        reason: cleanReason,
+        ipAddress: params.ipAddress ?? null,
+      });
+    }
   } else {
-    // Still ensure upserted registrations are in sync without altering allocations
     syncRegistrationsAndMatchPayments(notif.id, params.actor.username, { pruneOutOfWindow: false });
   }
 
   refreshExamFeeClassifications();
-  const payload = buildNotificationCandidatesPayload(notif, { skipAutoSync: true });
+  const payload = buildNotificationCandidatesPayload(notif, { skipAutoSync: true, forceRefresh: true });
+  publishExamLiveEvent({
+    type: 'reconcile_applied',
+    notificationId: notif.id,
+  });
   return {
     batchId,
     preview: plan.preview,
@@ -3825,6 +4788,7 @@ export function undoReconcileBatch(params: {
     unlinkedAllocations: [],
     trimmedAllocations: [],
     createdAllocations: [],
+    updatedFlagAllocations: [],
   });
   const notificationId = undoPayload.notificationId || String(row.notification_id || '');
   if (!notificationId) {
@@ -3850,9 +4814,18 @@ export function undoReconcileBatch(params: {
       if (c.existedBefore) {
         db.prepare(
           `UPDATE exam_fee_allocations
-           SET allocated_amount = ?, updated_at = ?
+           SET allocated_amount = ?,
+               needs_confirmation = ?,
+               confirmation_reason = ?,
+               updated_at = ?
            WHERE id = ? AND status = 'active'`,
-        ).run(c.previousAmount, nowIso, c.allocationId);
+        ).run(
+          c.previousAmount,
+          c.previousNeedsConfirmation ? 1 : 0,
+          c.previousConfirmationReason || '',
+          nowIso,
+          c.allocationId,
+        );
       } else {
         db.prepare(
           `UPDATE exam_fee_allocations
@@ -3873,9 +4846,18 @@ export function undoReconcileBatch(params: {
     for (const t of undoPayload.trimmedAllocations || []) {
       db.prepare(
         `UPDATE exam_fee_allocations
-         SET allocated_amount = ?, updated_at = ?
+         SET allocated_amount = ?,
+             needs_confirmation = ?,
+             confirmation_reason = ?,
+             updated_at = ?
          WHERE id = ? AND status = 'active'`,
-      ).run(t.previousAmount, nowIso, t.allocationId);
+      ).run(
+        t.previousAmount,
+        t.previousNeedsConfirmation ? 1 : 0,
+        t.previousConfirmationReason || '',
+        nowIso,
+        t.allocationId,
+      );
       touchedRegIds.add(t.registrationId);
       restoredCount++;
     }
@@ -3903,11 +4885,38 @@ export function undoReconcileBatch(params: {
                unlinked_by = '',
                unlinked_at = '',
                cleanup_batch_id = '',
+               needs_confirmation = ?,
+               confirmation_reason = ?,
+               confirmed_by = ?,
+               confirmed_at = ?,
                updated_at = ?
            WHERE id = ?`,
-        ).run(nowIso, u.allocationId);
+        ).run(
+          u.needsConfirmation ? 1 : 0,
+          u.confirmationReason || '',
+          u.confirmedBy || '',
+          u.confirmedAt || '',
+          nowIso,
+          u.allocationId,
+        );
       }
       touchedRegIds.add(u.registrationId);
+      restoredCount++;
+    }
+
+    // 4. Restore confirmation flags if updated
+    for (const fu of undoPayload.updatedFlagAllocations || []) {
+      db.prepare(
+        `UPDATE exam_fee_allocations
+         SET needs_confirmation = ?, confirmation_reason = ?, updated_at = ?
+         WHERE id = ? AND status = 'active'`,
+      ).run(
+        fu.previousNeedsConfirmation ? 1 : 0,
+        fu.previousConfirmationReason || '',
+        nowIso,
+        fu.allocationId,
+      );
+      touchedRegIds.add(fu.registrationId);
       restoredCount++;
     }
 
@@ -3934,6 +4943,11 @@ export function undoReconcileBatch(params: {
     after: { batchId: params.batchId, restoredCount },
     reason: cleanReason,
     ipAddress: params.ipAddress ?? null,
+  });
+
+  publishExamLiveEvent({
+    type: 'reconcile_undone',
+    notificationId,
   });
 
   return {
@@ -4266,13 +5280,18 @@ function ensureMissingRegistrationsForStudentsInNotification(params: {
 
   // Sync optional choices for subset students from notification/results before building registrations
   if (Object.keys(notification.optionalPapersByTarget || {}).length > 0 || results.length > 0) {
-    syncStudentOptionalChoicesFromNotificationAndResults(notification, actorUsername, {
-      students,
-      results,
-      readmissionHistory,
-      catalog,
-      batchProgress,
-    });
+    syncStudentOptionalChoicesFromNotificationAndResults(
+      notification,
+      actorUsername,
+      {
+        students,
+        results,
+        readmissionHistory,
+        catalog,
+        batchProgress,
+      },
+      cleanIds,
+    );
     const refreshedChoices = db
       .prepare(`SELECT * FROM student_optional_choices WHERE student_id IN (${stuPlaceholders})`)
       .all(...cleanIds) as unknown as Array<Record<string, unknown>>;
@@ -4422,8 +5441,16 @@ function matchFeesFastIntoExistingRegistrations(params: {
   notification: ExamNotificationRecord;
   studentIds: string[];
   actorUsername: string;
+  skipAutoIssue?: boolean;
+  suppressLiveEvent?: boolean;
 }): string[] {
-  const { notification, studentIds, actorUsername } = params;
+  const {
+    notification,
+    studentIds,
+    actorUsername,
+    skipAutoIssue = false,
+    suppressLiveEvent = false,
+  } = params;
   if (notification.status !== 'open') return [];
   const paymentWindow = computeNotificationPaymentWindow(notification);
   const cleanStudentIds = Array.from(
@@ -4474,12 +5501,14 @@ function matchFeesFastIntoExistingRegistrations(params: {
     }>;
     if (regRows.length === 0) return;
 
+    const regById = new Map<string, (typeof regRows)[number]>();
     const regsByStuAndKind = new Map<
       string,
       Array<{ id: string; studentId: string; kind: 'Regular' | 'Supplementary'; semester: number; feeDue: number }>
     >();
     const regIds: string[] = [];
     for (const r of regRows) {
+      regById.set(String(r.id), r);
       const kind: 'Regular' | 'Supplementary' =
         String(r.kind) === 'Supplementary' ? 'Supplementary' : 'Regular';
       const listKey = `${String(r.student_id)}|${kind}`;
@@ -4495,9 +5524,58 @@ function matchFeesFastIntoExistingRegistrations(params: {
       regIds.push(String(r.id));
     }
 
+    // Load all currently active allocations for these active students in this notification
+    const existingActiveRows = db
+      .prepare(
+        `SELECT efa.id, efa.exam_fee_id, efa.registration_id, efa.student_id, efa.kind,
+                efa.allocated_amount, efa.match_mode, efa.needs_confirmation,
+                efa.confirmation_reason, efa.confirmed_at
+         FROM exam_fee_allocations efa
+         INNER JOIN exam_fees ef ON ef.id = efa.exam_fee_id
+         WHERE efa.notification_id = ?
+           AND efa.status = 'active'
+           AND ef.deleted_at IS NULL
+           AND efa.student_id IN (${actPlaceholders})`,
+      )
+      .all(notification.id, ...activeStudentIds) as unknown as Array<{
+      id: string;
+      exam_fee_id: string;
+      registration_id: string;
+      student_id: string;
+      kind: string;
+      allocated_amount: number;
+      match_mode: string;
+      needs_confirmation: number;
+      confirmation_reason: string;
+      confirmed_at: string;
+    }>;
+
+    const manualPaidPaiseByReg = new Map<string, number>();
+    const existingAutoByStuKind = new Map<string, Array<(typeof existingActiveRows)[number]>>();
+    for (const row of existingActiveRows) {
+      const regObj = regById.get(String(row.registration_id));
+      const rk: AllocationFeeKind =
+        regObj?.kind === 'Supplementary' || String(row.kind) === 'Supplementary'
+          ? 'Supplementary'
+          : 'Regular';
+      if (String(row.match_mode || 'auto') === 'manual') {
+        const rid = String(row.registration_id);
+        manualPaidPaiseByReg.set(
+          rid,
+          (manualPaidPaiseByReg.get(rid) || 0) + toPaise(Number(row.allocated_amount) || 0),
+        );
+      } else {
+        const skKey = `${String(row.student_id)}|${rk}`;
+        const list = existingAutoByStuKind.get(skKey) || [];
+        list.push(row);
+        existingAutoByStuKind.set(skKey, list);
+      }
+    }
+
     const feeRows = db
       .prepare(
-        `SELECT id, receipt_date, fee_head, fee_type, amount, matched_student_id
+        `SELECT id, receipt_no, receipt_date, created_at, fee_head, fee_type, amount,
+                matched_student_id, semester_hint
          FROM exam_fees
          WHERE deleted_at IS NULL
            AND classification != 'Ignored'
@@ -4507,52 +5585,57 @@ function matchFeesFastIntoExistingRegistrations(params: {
       )
       .all(...activeStudentIds) as unknown as Array<{
       id: string;
+      receipt_no: string;
       receipt_date: string;
+      created_at: string;
       fee_head: string;
       fee_type: string;
       amount: number;
       matched_student_id: string;
+      semester_hint: number | null;
     }>;
     const inWindowFees = feeRows.filter((f) =>
       isDateInPaymentWindow(String(f.receipt_date || ''), paymentWindow),
     );
-    if (inWindowFees.length === 0) return;
-
-    const feePlaceholders = inWindowFees.map(() => '?').join(', ');
-    const feeIdsList = inWindowFees.map((f) => String(f.id));
-
-    const usedAllRows = db
-      .prepare(
-        `SELECT efa.exam_fee_id, COALESCE(SUM(efa.allocated_amount), 0) AS used
-         FROM exam_fee_allocations efa
-         INNER JOIN exam_notifications en ON en.id = efa.notification_id
-         WHERE efa.status = 'active'
-           AND en.deleted_at IS NULL
-           AND efa.exam_fee_id IN (${feePlaceholders})
-         GROUP BY efa.exam_fee_id`,
-      )
-      .all(...feeIdsList) as unknown as Array<{ exam_fee_id: string; used: number }>;
-    const usedByFee = new Map<string, number>();
-    for (const r of usedAllRows) {
-      usedByFee.set(String(r.exam_fee_id), Number(r.used) || 0);
+    if (inWindowFees.length === 0 && existingActiveRows.every((r) => r.match_mode === 'manual')) {
+      tryAutoIssueAcknowledgementsForStudents({
+        notificationId: notification.id,
+        studentIds: activeStudentIds,
+      });
+      return;
     }
 
-    const regPlaceholders = regIds.map(() => '?').join(', ');
-    const regPaidRows = db
-      .prepare(
-        `SELECT efa.registration_id, COALESCE(SUM(efa.allocated_amount), 0) AS paid
-         FROM exam_fee_allocations efa
-         INNER JOIN exam_fees ef ON ef.id = efa.exam_fee_id
-         WHERE efa.registration_id IN (${regPlaceholders})
-           AND efa.status = 'active'
-           AND ef.deleted_at IS NULL
-           AND COALESCE(ef.classification, '') != 'Ignored'
-         GROUP BY efa.registration_id`,
-      )
-      .all(...regIds) as unknown as Array<{ registration_id: string; paid: number }>;
-    const paidByReg = new Map<string, number>();
-    for (const r of regPaidRows) {
-      paidByReg.set(String(r.registration_id), Number(r.paid) || 0);
+    const usedNonThisStuAutoByFee = new Map<string, number>();
+    const allCandidateFeeIds = Array.from(
+      new Set([
+        ...inWindowFees.map((f) => String(f.id)),
+        ...existingActiveRows.filter((r) => r.match_mode !== 'manual').map((r) => String(r.exam_fee_id)),
+      ]),
+    );
+    if (allCandidateFeeIds.length > 0) {
+      const feePh = allCandidateFeeIds.map(() => '?').join(', ');
+      const otherUsedRows = db
+        .prepare(
+          `SELECT efa.exam_fee_id, COALESCE(SUM(efa.allocated_amount), 0) AS used
+           FROM exam_fee_allocations efa
+           INNER JOIN exam_notifications en ON en.id = efa.notification_id
+           WHERE efa.status = 'active'
+             AND en.deleted_at IS NULL
+             AND efa.exam_fee_id IN (${feePh})
+             AND NOT (
+               efa.notification_id = ?
+               AND efa.match_mode = 'auto'
+               AND efa.student_id IN (${actPlaceholders})
+             )
+           GROUP BY efa.exam_fee_id`,
+        )
+        .all(...allCandidateFeeIds, notification.id, ...activeStudentIds) as unknown as Array<{
+        exam_fee_id: string;
+        used: number;
+      }>;
+      for (const r of otherUsedRows) {
+        usedNonThisStuAutoByFee.set(String(r.exam_fee_id), toPaise(Number(r.used) || 0));
+      }
     }
 
     const unlinkedRows = db
@@ -4572,20 +5655,34 @@ function matchFeesFastIntoExistingRegistrations(params: {
       unlinkedRows.map((u) => `${String(u.exam_fee_id)}|${String(u.registration_id)}`),
     );
 
-    const existingActivePairRows = db
-      .prepare(
-        `SELECT id, exam_fee_id, registration_id
-         FROM exam_fee_allocations
-         WHERE notification_id = ? AND status = 'active' AND student_id IN (${actPlaceholders})`,
-      )
-      .all(notification.id, ...activeStudentIds) as unknown as Array<{
-      id: string;
-      exam_fee_id: string;
-      registration_id: string;
-    }>;
-    const existingPairId = new Map<string, string>();
-    for (const p of existingActivePairRows) {
-      existingPairId.set(`${String(p.exam_fee_id)}|${String(p.registration_id)}`, String(p.id));
+    const receiptsByStuKind = new Map<string, SolverReceiptInput[]>();
+    for (const fee of inWindowFees) {
+      const feeKind = resolveReceiptAllocationKind(fee.fee_head, fee.fee_type);
+      if (feeKind === 'Revaluation') continue;
+      const feeId = String(fee.id);
+      const stuId = String(fee.matched_student_id);
+      const totalPaise = toPaise(Number(fee.amount) || 0);
+      const nonAutoUsedPaise = usedNonThisStuAutoByFee.get(feeId) || 0;
+      const availPaise = Math.max(0, totalPaise - nonAutoUsedPaise);
+      if (availPaise <= 0) continue;
+
+      const rawHint =
+        fee.semester_hint !== null && fee.semester_hint !== undefined
+          ? Number(fee.semester_hint)
+          : NaN;
+      const semesterHint = Number.isInteger(rawHint) && rawHint > 0 ? rawHint : null;
+
+      const skKey = `${stuId}|${feeKind}`;
+      const list = receiptsByStuKind.get(skKey) || [];
+      list.push({
+        examFeeId: feeId,
+        receiptNo: String(fee.receipt_no || ''),
+        receiptDate: String(fee.receipt_date || ''),
+        createdAt: String(fee.created_at || ''),
+        availablePaise: availPaise,
+        semesterHint,
+      });
+      receiptsByStuKind.set(skKey, list);
     }
 
     const nowIso = new Date().toISOString();
@@ -4594,75 +5691,142 @@ function matchFeesFastIntoExistingRegistrations(params: {
         id, exam_fee_id, registration_id, notification_id, student_id, kind, semester,
         allocated_amount, match_mode, allocated_by, notes, status,
         unlink_reason, unlinked_by, unlinked_at, cleanup_batch_id,
+        needs_confirmation, confirmation_reason, confirmed_by, confirmed_at,
         created_at, updated_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'auto', ?, ?, 'active', '', '', '', '', ?, ?)
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'auto', ?, ?, 'active', '', '', '', '', ?, ?, '', '', ?, ?)
     `);
-    const updExistingAlloc = db.prepare(
+    const updAlloc = db.prepare(
       `UPDATE exam_fee_allocations
-       SET allocated_amount = ROUND(allocated_amount + ?, 2), updated_at = ?
-       WHERE id = ? AND status = 'active'`,
+       SET allocated_amount = ?,
+           needs_confirmation = ?,
+           confirmation_reason = ?,
+           notes = ?,
+           confirmed_by = CASE WHEN ? = 1 THEN '' ELSE confirmed_by END,
+           confirmed_at = CASE WHEN ? = 1 THEN '' ELSE confirmed_at END,
+           updated_at = ?
+       WHERE id = ? AND status = 'active' AND match_mode = 'auto'`,
+    );
+    const deleteAutoAlloc = db.prepare(
+      `DELETE FROM exam_fee_allocations WHERE id = ? AND match_mode = 'auto' AND status = 'active'`,
     );
     const changedRegIds = new Set<string>();
+    const touchedSet = new Set<string>();
 
-    for (const fee of inWindowFees) {
-      const feeId = String(fee.id);
-      const stuId = String(fee.matched_student_id);
-      const totalAmount = Number(fee.amount) || 0;
-      const usedNow = usedByFee.get(feeId) || 0;
-      let avail = Math.max(0, Number((totalAmount - usedNow).toFixed(2)));
-      if (avail <= 0.009) continue;
+    const allStuKindKeys = new Set<string>([
+      ...receiptsByStuKind.keys(),
+      ...existingAutoByStuKind.keys(),
+    ]);
 
-      const isSupp =
-        String(fee.fee_type || '').toLowerCase() === 'supplementary' ||
-        String(fee.fee_head || '').toLowerCase() === 'ug supply fee';
-      const targetKind: 'Regular' | 'Supplementary' = isSupp ? 'Supplementary' : 'Regular';
-      const targets = regsByStuAndKind.get(`${stuId}|${targetKind}`) || [];
-      if (targets.length === 0) continue;
+    for (const skKey of allStuKindKeys) {
+      const [stuId, kindStr] = skKey.split('|');
+      const kind: AllocationFeeKind = kindStr === 'Supplementary' ? 'Supplementary' : 'Regular';
+      const targets = regsByStuAndKind.get(skKey) || [];
+      const existingAuto = existingAutoByStuKind.get(skKey) || [];
+      const receipts = receiptsByStuKind.get(skKey) || [];
 
-      for (const t of targets) {
-        if (avail <= 0.009) break;
-        const pairKey = `${feeId}|${t.id}`;
-        if (manualUnlinkedKeys.has(pairKey)) continue;
+      const solverComps: SolverComponentInput[] = targets
+        .map((t) => ({
+          registrationId: t.id,
+          kind,
+          semester: t.semester,
+          needPaise: Math.max(0, toPaise(t.feeDue) - (manualPaidPaiseByReg.get(t.id) || 0)),
+        }))
+        .filter((c) => c.needPaise > 0);
 
-        const paidSoFar = paidByReg.get(t.id) || 0;
-        const need = Math.max(0, Number((t.feeDue - paidSoFar).toFixed(2)));
-        if (need <= 0.009) continue;
+      const solved = solveStudentKindAllocations({
+        components: solverComps,
+        receipts,
+        manualUnlinkedKeys,
+      });
 
-        const grantAmt = Math.min(avail, need);
-        if (grantAmt <= 0.009) continue;
+      const existingByPair = new Map<string, (typeof existingAuto)[number]>();
+      for (const ea of existingAuto) {
+        existingByPair.set(`${String(ea.exam_fee_id)}|${String(ea.registration_id)}`, ea);
+      }
 
-        const prevAllocId = existingPairId.get(pairKey);
-        if (prevAllocId) {
-          updExistingAlloc.run(grantAmt, nowIso, prevAllocId);
+      const desiredByPair = new Map<string, (typeof solved.allocations)[number]>();
+      for (const s of solved.allocations) {
+        desiredByPair.set(`${s.examFeeId}|${s.registrationId}`, s);
+      }
+
+      // Delete obsolete auto allocations cleanly
+      for (const [pairKey, ea] of existingByPair.entries()) {
+        if (!desiredByPair.has(pairKey)) {
+          deleteAutoAlloc.run(String(ea.id));
+          changedRegIds.add(String(ea.registration_id));
+          touchedSet.add(String(ea.exam_fee_id));
+        }
+      }
+
+      // Insert or update desired auto allocations (idempotent when unchanged)
+      for (const [pairKey, s] of desiredByPair.entries()) {
+        const ea = existingByPair.get(pairKey);
+        if (ea) {
+          const prevPaise = toPaise(Number(ea.allocated_amount) || 0);
+          const prevConfirmed = String(ea.confirmed_at || '').trim() !== '';
+          const nextNeedsConf = prevConfirmed && prevPaise === s.allocatedPaise ? false : s.needsConfirmation;
+          const nextConfReason = nextNeedsConf ? s.confirmationReason : '';
+          const prevNeedsConf = Number(ea.needs_confirmation) === 1;
+          const prevConfReason = String(ea.confirmation_reason || '');
+          const amountChanged = prevPaise !== s.allocatedPaise;
+          if (
+            amountChanged ||
+            prevNeedsConf !== nextNeedsConf ||
+            prevConfReason !== nextConfReason
+          ) {
+            const clearConfirm = amountChanged && nextNeedsConf ? 1 : 0;
+            updAlloc.run(
+              s.allocatedAmount,
+              nextNeedsConf ? 1 : 0,
+              nextConfReason,
+              s.notes,
+              clearConfirm,
+              clearConfirm,
+              nowIso,
+              String(ea.id),
+            );
+            changedRegIds.add(s.registrationId);
+            touchedSet.add(s.examFeeId);
+          }
         } else {
           const newId = `alloc_${crypto.randomUUID()}`;
           insertAlloc.run(
             newId,
-            feeId,
-            t.id,
+            s.examFeeId,
+            s.registrationId,
             notification.id,
             stuId,
-            targetKind,
-            t.semester,
-            grantAmt,
+            kind,
+            s.semester,
+            s.allocatedAmount,
             actorUsername,
-            `Auto-matched ${targetKind} Sem ${t.semester}`,
+            s.notes,
+            s.needsConfirmation ? 1 : 0,
+            s.needsConfirmation ? s.confirmationReason : '',
             nowIso,
             nowIso,
           );
-          existingPairId.set(pairKey, newId);
+          changedRegIds.add(s.registrationId);
+          touchedSet.add(s.examFeeId);
         }
-
-        avail = Number((avail - grantAmt).toFixed(2));
-        usedByFee.set(feeId, Number(((usedByFee.get(feeId) || 0) + grantAmt).toFixed(2)));
-        paidByReg.set(t.id, Number((paidSoFar + grantAmt).toFixed(2)));
-        changedRegIds.add(t.id);
-        touchedFeeIds.push(feeId);
       }
     }
 
-    for (const rid of changedRegIds) {
-      recalculateRegistrationRowStatus(rid, nowIso);
+    for (const fid of touchedSet) touchedFeeIds.push(fid);
+
+    if (changedRegIds.size > 0) {
+      for (const rid of changedRegIds) {
+        recalculateRegistrationRowStatus(rid, nowIso);
+      }
+    }
+
+    // Attempt immediate auto-issue in the same transaction for all newly settled students
+    if (!skipAutoIssue) {
+      tryAutoIssueAcknowledgementsForStudents({
+        notificationId: notification.id,
+        studentIds: activeStudentIds,
+        suppressLiveEvent,
+      });
     }
   });
 
@@ -4777,6 +5941,7 @@ export function reconcileOpenNotificationsForFeePush(params: {
           notification: notif,
           studentIds: cleanMatchedIds,
           actorUsername,
+          suppressLiveEvent: true,
         });
         for (const fid of extraTouched) {
           touchedFeeIds.add(fid);
@@ -4820,6 +5985,271 @@ export function reconcileAllOpenNotificationsForExamFees(
   return rows.length;
 }
 
+function computeStudentAttentionMetaMap(params: {
+  notification: ExamNotificationRecord;
+  paymentWindow: ReturnType<typeof computeNotificationPaymentWindow>;
+  studentIds: string[];
+  regRows: Array<Record<string, unknown>>;
+  paidByReg: Map<string, number>;
+  feeIdsAllocatedHereByStu: Map<string, Set<string>>;
+  payRows: Array<{
+    exam_fee_id: string;
+    student_id?: string;
+    registration_id?: string;
+    match_mode: string;
+    needs_confirmation?: number;
+    confirmation_reason?: string;
+    confirmed_at?: string;
+    received_at?: string;
+    synced_at?: string;
+    fee_created_at?: string;
+    alloc_created_at?: string;
+    alloc_updated_at?: string;
+  }>;
+  regStuIdByRegId?: Map<string, string>;
+  activeByStudent: Map<string, ExamAcknowledgementRecord>;
+  anyVoidedStuSet: Set<string>;
+  stuStatusById: Map<string, string>;
+  hasMissingOptionalByStu: Map<string, boolean>;
+  unresolvedReviewSet: Set<string>;
+  autoAckConfig: { enabled: boolean; enabledSince: string };
+  stuFeeRows: Array<{
+    id: string;
+    matched_student_id: string;
+    roll_no: string;
+    fee_head: string;
+    fee_type: string;
+    amount: number;
+    receipt_date: string;
+    receipt_no?: string;
+  }>;
+  usedAllByFee: Map<string, number>;
+  stuIdByRoll: Map<string, string>;
+  reconcilePlan?: NotificationReconcilePlan | null;
+  outOfWindowStudentSet?: Set<string>;
+  persistedCleanupConflictMap: Map<string, string>;
+}): Map<string, StudentAttentionMeta> {
+  const {
+    notification,
+    paymentWindow,
+    studentIds,
+    regRows,
+    paidByReg,
+    feeIdsAllocatedHereByStu,
+    payRows,
+    regStuIdByRegId,
+    activeByStudent,
+    anyVoidedStuSet,
+    stuStatusById,
+    hasMissingOptionalByStu,
+    unresolvedReviewSet,
+    autoAckConfig,
+    stuFeeRows,
+    usedAllByFee,
+    stuIdByRoll,
+    reconcilePlan,
+    outOfWindowStudentSet,
+    persistedCleanupConflictMap,
+  } = params;
+
+  const targetSet = new Set(studentIds);
+  const candDueCheck = new Map<string, { hasRegZeroBalance: boolean; hasSuppZeroBalance: boolean }>();
+  const regCompsByStu = new Map<
+    string,
+    Array<{ registrationId: string; kind: AllocationFeeKind; semester: number; due: number; paid: number; status: string }>
+  >();
+
+  for (const r of regRows) {
+    const sid = String(r.student_id);
+    if (!targetSet.has(sid)) continue;
+    const due = Number(r.fee_due) || 0;
+    const paid = paidByReg.get(String(r.id)) || 0;
+    const status = String(r.status || 'Eligible');
+    const kind: AllocationFeeKind = String(r.kind) === 'Supplementary' ? 'Supplementary' : 'Regular';
+    const list = regCompsByStu.get(sid) || [];
+    list.push({
+      registrationId: String(r.id),
+      kind,
+      semester: Number(r.semester) || 0,
+      due,
+      paid,
+      status,
+    });
+    regCompsByStu.set(sid, list);
+
+    const cur = candDueCheck.get(sid) || { hasRegZeroBalance: false, hasSuppZeroBalance: false };
+    if (kind === 'Regular' && due - paid <= 0.009) cur.hasRegZeroBalance = true;
+    if (kind === 'Supplementary' && due > 0 && due - paid <= 0.009) cur.hasSuppZeroBalance = true;
+    candDueCheck.set(sid, cur);
+  }
+
+  // Compute confirmation flags & latest completing timestamp from active allocations in this notification
+  const confFlagByStu = new Map<string, { needsConf: boolean; reason: string }>();
+  const completingAtByStu = new Map<string, string>();
+  for (const p of payRows) {
+    const sid =
+      String(p.student_id || '') ||
+      (p.registration_id && regStuIdByRegId ? regStuIdByRegId.get(String(p.registration_id)) || '' : '');
+    if (!sid || !targetSet.has(sid)) continue;
+
+    if (Number(p.needs_confirmation) === 1) {
+      const existing = confFlagByStu.get(sid);
+      const rsn = String(p.confirmation_reason || '').trim();
+      if (!existing) {
+        confFlagByStu.set(sid, { needsConf: true, reason: rsn });
+      } else if (!existing.reason && rsn) {
+        confFlagByStu.set(sid, { needsConf: true, reason: rsn });
+      }
+    }
+
+    const baseTs = String(
+      p.received_at || p.synced_at || p.fee_created_at || p.alloc_created_at || '',
+    ).trim();
+    const confirmOrManualTs = String(
+      p.confirmed_at || (p.match_mode === 'manual' ? p.alloc_updated_at || '' : ''),
+    ).trim();
+    const rowTs = confirmOrManualTs > baseTs ? confirmOrManualTs : baseTs;
+    const prevMax = completingAtByStu.get(sid) || '';
+    if (rowTs > prevMax) {
+      completingAtByStu.set(sid, rowTs);
+    }
+  }
+
+  // Gather surplus amounts & unallocated in-window receipts per student
+  const surplusByStudent = new Map<string, number>();
+  const unallocReceiptsByStu = new Map<
+    string,
+    Array<{ examFeeId: string; receiptNo: string; kind: AllocationFeeKind; remainingPaise: number }>
+  >();
+
+  for (const fee of stuFeeRows) {
+    const stuId =
+      (fee.matched_student_id && targetSet.has(fee.matched_student_id)
+        ? fee.matched_student_id
+        : '') ||
+      stuIdByRoll.get(cleanRollMatch(fee.roll_no)) ||
+      '';
+    if (!stuId || !targetSet.has(stuId)) continue;
+    const totalAmt = Number(fee.amount) || 0;
+    const usedAmt = usedAllByFee.get(fee.id) || 0;
+    const unalloc = Number((totalAmt - usedAmt).toFixed(2));
+    if (unalloc <= 0.009) continue;
+
+    const feeKind = resolveReceiptAllocationKind(fee.fee_head, fee.fee_type);
+    const allocatedHere = feeIdsAllocatedHereByStu.get(stuId)?.has(fee.id) ?? false;
+    const inThisWindow =
+      paymentWindow.isConfigured && isDateInPaymentWindow(fee.receipt_date, paymentWindow);
+    const dueInfo = candDueCheck.get(stuId);
+    const matchesSatisfiedKind =
+      feeKind === 'Supplementary'
+        ? Boolean(dueInfo?.hasSuppZeroBalance)
+        : Boolean(dueInfo?.hasRegZeroBalance);
+
+    const comps = regCompsByStu.get(stuId) || [];
+    const hasUnpaidOther =
+      feeKind !== 'Revaluation' &&
+      comps.some(
+        (c) =>
+          c.kind !== feeKind &&
+          c.status !== 'Withdrawn' &&
+          c.status !== 'Exempt' &&
+          toPaise(c.due) - toPaise(c.paid) > 0,
+      );
+
+    if (feeKind !== 'Revaluation' && inThisWindow) {
+      const remPaise = toPaise(unalloc);
+      if (remPaise > 0) {
+        const list = unallocReceiptsByStu.get(stuId) || [];
+        list.push({
+          examFeeId: fee.id,
+          receiptNo: String(fee.receipt_no || ''),
+          kind: feeKind,
+          remainingPaise: remPaise,
+        });
+        unallocReceiptsByStu.set(stuId, list);
+      }
+    }
+
+    if (allocatedHere || (inThisWindow && (matchesSatisfiedKind || hasUnpaidOther))) {
+      surplusByStudent.set(
+        stuId,
+        Number(((surplusByStudent.get(stuId) || 0) + unalloc).toFixed(2)),
+      );
+    }
+  }
+
+  const out = new Map<string, StudentAttentionMeta>();
+  for (const sid of studentIds) {
+    const comps = regCompsByStu.get(sid) || [];
+    const unpaidComps = comps
+      .filter((c) => c.status !== 'Withdrawn' && c.status !== 'Exempt')
+      .map((c) => ({
+        registrationId: c.registrationId,
+        kind: c.kind,
+        semester: c.semester,
+        remainingNeedPaise: Math.max(0, toPaise(c.due) - toPaise(c.paid)),
+      }))
+      .filter((c) => c.remainingNeedPaise > 0);
+
+    const unallocReceipts = unallocReceiptsByStu.get(sid) || [];
+    const crossTypeSurplusSuggestions =
+      unallocReceipts.length > 0 && unpaidComps.length > 0
+        ? detectCrossTypeSurplusSuggestions({
+            unallocatedReceipts: unallocReceipts,
+            unpaidComponents: unpaidComps,
+          })
+        : [];
+
+    const activeComps = comps.filter((c) => c.status !== 'Withdrawn');
+    const payableComps = activeComps.filter(
+      (c) => c.status !== 'Exempt' && (c.due > 0 || c.paid > 0),
+    );
+    const hasPayableActiveComp = payableComps.length > 0;
+    const everyActiveCompPaid =
+      hasPayableActiveComp &&
+      payableComps.every((c) => c.due <= c.paid + 0.009 || c.status === 'Paid' || c.status === 'Acknowledged');
+
+    const hasOutOfWindowMatch =
+      Boolean(reconcilePlan?.outOfWindowStudentSet.has(sid)) ||
+      Boolean(outOfWindowStudentSet?.has(sid));
+
+    const conf = confFlagByStu.get(sid);
+    const evalAuto = evaluateCandidateAutoAckEligibility({
+      notification,
+      studentStatus: stuStatusById.get(sid) || 'Active',
+      hasActiveAck: activeByStudent.has(sid),
+      hasAnyVoidedAck: anyVoidedStuSet.has(sid),
+      everyActiveCompPaid,
+      hasPayableActiveComp,
+      hasAllocationConfirmationNeeded: Boolean(conf?.needsConf),
+      crossTypeSurplusSuggestionsCount: crossTypeSurplusSuggestions.length,
+      hasMissingOptional: Boolean(hasMissingOptionalByStu.get(sid)),
+      hasUnresolvedReview: unresolvedReviewSet.has(sid),
+      hasOutOfWindowMatch,
+      completingPaymentAt: completingAtByStu.get(sid) || '',
+      config: autoAckConfig,
+    });
+
+    const liveConflict = reconcilePlan?.ackConflictStudentMap.get(sid) || '';
+    const cleanupConflict = persistedCleanupConflictMap.get(sid) || '';
+    const ackConflictReason = liveConflict || cleanupConflict;
+
+    out.set(sid, {
+      unallocatedSurplusAmount: surplusByStudent.get(sid) || 0,
+      hasAckConflict: Boolean(ackConflictReason),
+      ackConflictReason,
+      hasOutOfWindowMatch,
+      hasAllocationConfirmationNeeded: Boolean(conf?.needsConf),
+      allocationMismatchReason: conf?.reason || '',
+      crossTypeSurplusSuggestions,
+      autoIssueBlockedReason: evalAuto.blockReason,
+      readyToIssueReason: evalAuto.readyToIssue ? evalAuto.readyReason : '',
+    });
+  }
+
+  return out;
+}
+
 function computeCandidatesSummaryFromLists(params: {
   freshNotif: ExamNotificationRecord;
   regular: ExamCandidateItem[];
@@ -4854,6 +6284,9 @@ function computeCandidatesSummaryFromLists(params: {
     voidedAckMissingPaymentCount: combined.filter((c) => c.hasVoidedAckMissingPayment).length,
     hiddenAcknowledgementCount: Math.max(0, allAcknowledgements.length - visibleAcknowledgements.length),
     outOfWindowMatchCount: combined.filter((c) => c.hasOutOfWindowMatch).length,
+    allocationNeedsConfirmationCount: combined.filter((c) => c.hasAllocationConfirmationNeeded).length,
+    surplusSuggestionCount: combined.filter((c) => (c.crossTypeSurplusSuggestions?.length || 0) > 0).length,
+    autoIssueBlockedCount: combined.filter((c) => Boolean(c.autoIssueBlockedReason)).length,
   };
 }
 
@@ -4930,8 +6363,11 @@ function patchNotificationCandidatesPayloadStudents(params: {
     .prepare(
       `SELECT efa.id AS allocation_id, efa.registration_id, efa.exam_fee_id, efa.student_id,
               efa.allocated_amount, efa.match_mode,
+              efa.needs_confirmation, efa.confirmation_reason, efa.confirmed_by, efa.confirmed_at,
+              efa.created_at AS alloc_created_at, efa.updated_at AS alloc_updated_at,
               ef.payment_ref, ef.receipt_no, ef.receipt_date, ef.fee_head, ef.fee_type,
-              ef.amount AS total_amount, ef.classification AS fee_classification
+              ef.amount AS total_amount, ef.classification AS fee_classification,
+              ef.received_at, ef.synced_at, ef.created_at AS fee_created_at
        FROM exam_fee_allocations efa
        INNER JOIN exam_fees ef ON ef.id = efa.exam_fee_id
        WHERE efa.notification_id = ?
@@ -4948,6 +6384,12 @@ function patchNotificationCandidatesPayloadStudents(params: {
       student_id: string;
       allocated_amount: number;
       match_mode: 'auto' | 'manual';
+      needs_confirmation: number;
+      confirmation_reason: string;
+      confirmed_by: string;
+      confirmed_at: string;
+      alloc_created_at: string;
+      alloc_updated_at: string;
       payment_ref: string;
       receipt_no: string;
       receipt_date: string;
@@ -4955,6 +6397,9 @@ function patchNotificationCandidatesPayloadStudents(params: {
       fee_type: string;
       total_amount: number;
       fee_classification: string;
+      received_at: string;
+      synced_at: string;
+      fee_created_at: string;
     }>;
 
   const regByKey = new Map<string, Record<string, unknown>>();
@@ -5004,31 +6449,28 @@ function patchNotificationCandidatesPayloadStudents(params: {
       amount: Number(p.total_amount) || 0,
       allocatedAmount: allocAmt,
       matchMode: p.match_mode === 'manual' ? 'manual' : 'auto',
+      needsConfirmation: Number(p.needs_confirmation) === 1,
+      confirmationReason: String(p.confirmation_reason || ''),
+      confirmedBy: String(p.confirmed_by || ''),
+      confirmedAt: String(p.confirmed_at || ''),
     });
     allocReceiptsByReg.set(p.registration_id, rList);
   }
 
-  // Surplus & out-of-window computation strictly for target studentIds
-  const rollsByStuId = new Map<string, string>();
+  // Attention metadata (surplus, cross-type suggestions, confirmations, auto-ack holds, conflicts) strictly for target studentIds
   const stuIdByRoll = new Map<string, string>();
+  const stuStatusById = new Map<string, string>();
+  const hasMissingOptionalByStu = new Map<string, boolean>();
   for (const c of prevPayload.combined || []) {
     if (targetSet.has(c.studentId)) {
-      rollsByStuId.set(c.studentId, c.regNo);
       const cr = cleanRollMatch(c.regNo);
       if (cr) stuIdByRoll.set(cr, c.studentId);
+      stuStatusById.set(c.studentId, c.studentStatus);
+      hasMissingOptionalByStu.set(
+        c.studentId,
+        c.regularComponents.some((rc) => rc.missingOptionalGroups.length > 0),
+      );
     }
-  }
-  const candDueCheck = new Map<string, { hasRegZeroBalance: boolean; hasSuppZeroBalance: boolean }>();
-  for (const r of regRows) {
-    const sid = String(r.student_id);
-    const due = Number(r.fee_due) || 0;
-    const paid = paidByReg.get(String(r.id)) || 0;
-    const cur = candDueCheck.get(sid) || { hasRegZeroBalance: false, hasSuppZeroBalance: false };
-    if (String(r.kind) === 'Regular' && due - paid <= 0.009) cur.hasRegZeroBalance = true;
-    if (String(r.kind) === 'Supplementary' && due > 0 && due - paid <= 0.009) {
-      cur.hasSuppZeroBalance = true;
-    }
-    candDueCheck.set(sid, cur);
   }
 
   const targetRolls = Array.from(stuIdByRoll.keys());
@@ -5037,7 +6479,7 @@ function patchNotificationCandidatesPayloadStudents(params: {
     targetRolls.length > 0
       ? db
           .prepare(
-            `SELECT id, matched_student_id, roll_no, fee_head, fee_type, amount, receipt_date
+            `SELECT id, matched_student_id, roll_no, fee_head, fee_type, amount, receipt_date, receipt_no
              FROM exam_fees
              WHERE deleted_at IS NULL
                AND classification != 'Ignored'
@@ -5048,7 +6490,7 @@ function patchNotificationCandidatesPayloadStudents(params: {
           .all(...cleanIds, ...targetRolls)
       : db
           .prepare(
-            `SELECT id, matched_student_id, roll_no, fee_head, fee_type, amount, receipt_date
+            `SELECT id, matched_student_id, roll_no, fee_head, fee_type, amount, receipt_date, receipt_no
              FROM exam_fees
              WHERE deleted_at IS NULL
                AND classification != 'Ignored'
@@ -5064,6 +6506,7 @@ function patchNotificationCandidatesPayloadStudents(params: {
     fee_type: string;
     amount: number;
     receipt_date: string;
+    receipt_no: string;
   }>;
 
   const usedAllByFee = new Map<string, number>();
@@ -5086,37 +6529,6 @@ function patchNotificationCandidatesPayloadStudents(params: {
     }
   }
 
-  const surplusByStudent = new Map<string, number>();
-  for (const fee of stuFeeRows) {
-    const stuId =
-      (fee.matched_student_id && targetSet.has(fee.matched_student_id)
-        ? fee.matched_student_id
-        : '') || stuIdByRoll.get(cleanRollMatch(fee.roll_no)) || '';
-    if (!stuId || !targetSet.has(stuId)) continue;
-    const totalAmt = Number(fee.amount) || 0;
-    const usedAmt = usedAllByFee.get(fee.id) || 0;
-    const unalloc = Number((totalAmt - usedAmt).toFixed(2));
-    if (unalloc <= 0.009) continue;
-
-    const allocatedHere = feeIdsAllocatedHereByStu.get(stuId)?.has(fee.id) ?? false;
-    const inThisWindow =
-      paymentWindow.isConfigured && isDateInPaymentWindow(fee.receipt_date, paymentWindow);
-    const isSuppReceipt =
-      String(fee.fee_type || '').toLowerCase() === 'supplementary' ||
-      String(fee.fee_head || '').toLowerCase() === 'ug supply fee';
-    const dueInfo = candDueCheck.get(stuId);
-    const matchesSatisfiedKind = isSuppReceipt
-      ? Boolean(dueInfo?.hasSuppZeroBalance)
-      : Boolean(dueInfo?.hasRegZeroBalance);
-
-    if (allocatedHere || (inThisWindow && matchesSatisfiedKind)) {
-      surplusByStudent.set(
-        stuId,
-        Number(((surplusByStudent.get(stuId) || 0) + unalloc).toFixed(2)),
-      );
-    }
-  }
-
   const latestCleanup = getLatestPaymentCleanupReport();
   const persistedCleanupConflictMap = new Map<string, string>();
   if (latestCleanup) {
@@ -5133,8 +6545,15 @@ function patchNotificationCandidatesPayloadStudents(params: {
     }
   }
 
-  const regByIdMap = new Map<string, Record<string, unknown>>();
-  for (const r of regRows) regByIdMap.set(String(r.id), r);
+  const voidedStuRows = db
+    .prepare(
+      `SELECT DISTINCT student_id FROM exam_acknowledgements
+       WHERE notification_id = ? AND status = 'Voided' AND student_id IN (${placeholders})`,
+    )
+    .all(freshNotif.id, ...cleanIds) as unknown as Array<{ student_id: string }>;
+  const anyVoidedStuSet = new Set(voidedStuRows.map((r) => String(r.student_id)));
+  const unresolvedReviewSet = loadUnresolvedReviewStudentSet(cleanIds);
+  const autoAckConfig = getAutoIssueAckConfigFromDb();
 
   const studentOutOfWindow = new Map<string, boolean>();
   const studentAckConflict = new Map<string, string>();
@@ -5158,6 +6577,44 @@ function patchNotificationCandidatesPayloadStudents(params: {
       } else {
         studentOutOfWindow.set(sid, true);
       }
+    }
+  }
+
+  const studentOutOfWindowSet = new Set<string>(
+    Array.from(studentOutOfWindow.entries())
+      .filter(([, v]) => Boolean(v))
+      .map(([k]) => k),
+  );
+  const attentionMetaMap = computeStudentAttentionMetaMap({
+    notification: freshNotif,
+    paymentWindow,
+    studentIds: cleanIds,
+    regRows,
+    paidByReg,
+    feeIdsAllocatedHereByStu,
+    payRows,
+    activeByStudent,
+    anyVoidedStuSet,
+    stuStatusById,
+    hasMissingOptionalByStu,
+    unresolvedReviewSet,
+    autoAckConfig,
+    stuFeeRows,
+    usedAllByFee,
+    stuIdByRoll,
+    outOfWindowStudentSet: studentOutOfWindowSet,
+    persistedCleanupConflictMap,
+  });
+  for (const sid of cleanIds) {
+    const m = attentionMetaMap.get(sid);
+    if (!m) continue;
+    const cReason = studentAckConflict.get(sid) || persistedCleanupConflictMap.get(sid) || '';
+    if (cReason) {
+      m.hasAckConflict = true;
+      m.ackConflictReason = cReason;
+    }
+    if (studentOutOfWindow.get(sid)) {
+      m.hasOutOfWindowMatch = true;
     }
   }
 
@@ -5416,12 +6873,17 @@ function patchNotificationCandidatesPayloadStudents(params: {
       sc.receiptNos.forEach((r) => recSet.add(r));
     }
 
-    const unallocatedSurplusAmount = Number((surplusByStudent.get(sid) || 0).toFixed(2));
+    const attMeta = attentionMetaMap.get(sid);
+    const unallocatedSurplusAmount = Number((attMeta?.unallocatedSurplusAmount || 0).toFixed(2));
     const hasOverpaymentWarning = unallocatedSurplusAmount > 0.009;
-    const ackConflictReason =
-      studentAckConflict.get(sid) || persistedCleanupConflictMap.get(sid) || '';
-    const hasAckConflict = Boolean(ackConflictReason);
-    const hasOutOfWindowMatch = Boolean(studentOutOfWindow.get(sid));
+    const ackConflictReason = attMeta?.ackConflictReason || '';
+    const hasAckConflict = Boolean(attMeta?.hasAckConflict);
+    const hasOutOfWindowMatch = Boolean(attMeta?.hasOutOfWindowMatch);
+    const hasAllocationConfirmationNeeded = Boolean(attMeta?.hasAllocationConfirmationNeeded);
+    const allocationMismatchReason = attMeta?.allocationMismatchReason || '';
+    const crossTypeSurplusSuggestions = attMeta?.crossTypeSurplusSuggestions || [];
+    const autoIssueBlockedReason = attMeta?.autoIssueBlockedReason || '';
+    const readyToIssueReason = attMeta?.readyToIssueReason || '';
     const hasVoidedAckMissingPayment = Boolean(!ack && voidedAck && !everyActiveCompPaid);
 
     const needsAttentionReasons: string[] = [];
@@ -5429,6 +6891,17 @@ function patchNotificationCandidatesPayloadStudents(params: {
     if (item.needsVerification) needsAttentionReasons.push('Verify optional paper');
     if (regularComponents.some((rc) => rc.missingOptionalGroups.length > 0)) {
       needsAttentionReasons.push('Missing optional paper choice');
+    }
+    if (hasAllocationConfirmationNeeded) {
+      needsAttentionReasons.push('Allocation needs confirmation');
+    }
+    if (crossTypeSurplusSuggestions.length > 0) {
+      needsAttentionReasons.push(
+        crossTypeSurplusSuggestions[0].message || 'Cross-type surplus available',
+      );
+    }
+    if (autoIssueBlockedReason && !ack && !readyToIssueReason) {
+      needsAttentionReasons.push(`Not issued automatically: ${autoIssueBlockedReason}`);
     }
     if (hasOverpaymentWarning) needsAttentionReasons.push('Unallocated / Overpaid');
     if (hasAckConflict) needsAttentionReasons.push('Issued Ack Conflict');
@@ -5461,6 +6934,11 @@ function patchNotificationCandidatesPayloadStudents(params: {
       ackConflictReason,
       hasVoidedAckMissingPayment,
       hasOutOfWindowMatch,
+      hasAllocationConfirmationNeeded,
+      allocationMismatchReason,
+      crossTypeSurplusSuggestions,
+      autoIssueBlockedReason,
+      readyToIssueReason,
       needsAttentionReasons,
       acknowledgement: ack,
       voidedAcknowledgement: voidedAck,
@@ -5589,6 +7067,446 @@ export function getCandidatesDeltaOrFullResponse(
   return { kind: 'full', payload };
 }
 
+export function buildCombinedCandidatesForStudentIds(
+  notification: ExamNotificationRecord,
+  studentIds: string[],
+): CombinedExamCandidate[] {
+  const cleanIds = Array.from(
+    new Set((studentIds || []).map((id) => String(id || '').trim()).filter(Boolean)),
+  );
+  if (cleanIds.length === 0) return [];
+
+  const freshNotif = getExamNotificationById(notification.id) || notification;
+  const sharedBase = loadScopedAcademicBase(cleanIds, 'system');
+  if (sharedBase.students.length === 0) return [];
+
+  const inputs = loadCandidateInputs(freshNotif.id, sharedBase, cleanIds);
+  const computed = buildCandidateListsForNotification({
+    notification: freshNotif,
+    ...inputs,
+  });
+  if (computed.regular.length === 0 && computed.arrears.length === 0) {
+    return [];
+  }
+
+  const paymentWindow = computeNotificationPaymentWindow(freshNotif);
+  const stuPh = cleanIds.map(() => '?').join(', ');
+
+  const regRows = db
+    .prepare(
+      `SELECT * FROM exam_registrations
+       WHERE notification_id = ? AND student_id IN (${stuPh})`,
+    )
+    .all(freshNotif.id, ...cleanIds) as unknown as Array<Record<string, unknown>>;
+  const regByKey = new Map<string, Record<string, unknown>>();
+  const regStuIdByRegId = new Map<string, string>();
+  for (const reg of regRows) {
+    const semKey = Number(reg.semester) || 0;
+    regByKey.set(`${String(reg.student_id)}|${String(reg.kind)}|${semKey}`, reg);
+    if (!regByKey.has(`${String(reg.student_id)}|${String(reg.kind)}`)) {
+      regByKey.set(`${String(reg.student_id)}|${String(reg.kind)}`, reg);
+    }
+    regStuIdByRegId.set(String(reg.id), String(reg.student_id));
+  }
+
+  const payRows = db
+    .prepare(
+      `SELECT efa.id AS allocation_id, efa.registration_id, efa.exam_fee_id, efa.student_id,
+              efa.allocated_amount, efa.match_mode,
+              efa.needs_confirmation, efa.confirmation_reason, efa.confirmed_by, efa.confirmed_at,
+              efa.created_at AS alloc_created_at, efa.updated_at AS alloc_updated_at,
+              ef.payment_ref, ef.receipt_no, ef.receipt_date, ef.fee_head, ef.fee_type,
+              ef.amount AS total_amount, ef.classification AS fee_classification,
+              ef.received_at, ef.synced_at, ef.created_at AS fee_created_at
+       FROM exam_fee_allocations efa
+       INNER JOIN exam_fees ef ON ef.id = efa.exam_fee_id
+       WHERE efa.notification_id = ?
+         AND efa.student_id IN (${stuPh})
+         AND efa.status = 'active'
+         AND ef.deleted_at IS NULL
+         AND COALESCE(ef.classification, '') != 'Ignored'
+       ORDER BY ef.receipt_date ASC, efa.created_at ASC`,
+    )
+    .all(freshNotif.id, ...cleanIds) as unknown as Array<{
+      allocation_id: string;
+      registration_id: string;
+      exam_fee_id: string;
+      student_id: string;
+      allocated_amount: number;
+      match_mode: 'auto' | 'manual';
+      needs_confirmation: number;
+      confirmation_reason: string;
+      confirmed_by: string;
+      confirmed_at: string;
+      alloc_created_at: string;
+      alloc_updated_at: string;
+      payment_ref: string;
+      receipt_no: string;
+      receipt_date: string;
+      fee_head: ExamFeeHead;
+      fee_type: string;
+      total_amount: number;
+      fee_classification: string;
+      received_at: string;
+      synced_at: string;
+      fee_created_at: string;
+    }>;
+
+  const ackRows = db
+    .prepare(
+      `SELECT * FROM exam_acknowledgements
+       WHERE notification_id = ? AND student_id IN (${stuPh})
+       ORDER BY issued_at DESC`,
+    )
+    .all(freshNotif.id, ...cleanIds) as unknown as Array<Record<string, unknown>>;
+  const activeByStudent = new Map<string, ExamAcknowledgementRecord>();
+  const latestVoidedByStudent = new Map<string, ExamAcknowledgementRecord>();
+  const anyVoidedStuSet = new Set<string>();
+  for (const r of ackRows) {
+    const ack = serializeAcknowledgementRow(r);
+    if (ack.status === 'Issued' && !activeByStudent.has(ack.studentId)) {
+      activeByStudent.set(ack.studentId, ack);
+    } else if (ack.status === 'Voided') {
+      anyVoidedStuSet.add(ack.studentId);
+      if (!ack.hiddenAt && !latestVoidedByStudent.has(ack.studentId)) {
+        latestVoidedByStudent.set(ack.studentId, ack);
+      }
+    }
+  }
+
+  const txByReg = new Map<string, string[]>();
+  const recByReg = new Map<string, string[]>();
+  const allocReceiptsByReg = new Map<string, CandidateAllocatedReceiptItem[]>();
+  const paidByReg = new Map<string, number>();
+  const feeIdsAllocatedHereByStu = new Map<string, Set<string>>();
+
+  for (const p of payRows) {
+    const sid = String(p.student_id || '') || regStuIdByRegId.get(p.registration_id) || '';
+    if (sid) {
+      const fSet = feeIdsAllocatedHereByStu.get(sid) || new Set<string>();
+      fSet.add(String(p.exam_fee_id));
+      feeIdsAllocatedHereByStu.set(sid, fSet);
+    }
+    const allocAmt = Number(p.allocated_amount) || 0;
+    paidByReg.set(
+      p.registration_id,
+      Number(((paidByReg.get(p.registration_id) || 0) + allocAmt).toFixed(2)),
+    );
+    if (p.payment_ref) {
+      const list = txByReg.get(p.registration_id) || [];
+      if (!list.includes(p.payment_ref)) list.push(p.payment_ref);
+      txByReg.set(p.registration_id, list);
+    }
+    if (p.receipt_no) {
+      const list = recByReg.get(p.registration_id) || [];
+      if (!list.includes(p.receipt_no)) list.push(p.receipt_no);
+      recByReg.set(p.registration_id, list);
+    }
+    const rList = allocReceiptsByReg.get(p.registration_id) || [];
+    rList.push({
+      allocationId: String(p.allocation_id),
+      examFeeId: String(p.exam_fee_id),
+      receiptNo: String(p.receipt_no || ''),
+      receiptDate: String(p.receipt_date || ''),
+      paymentRef: String(p.payment_ref || ''),
+      feeHead: p.fee_head,
+      amount: Number(p.total_amount) || 0,
+      allocatedAmount: allocAmt,
+      matchMode: p.match_mode === 'manual' ? 'manual' : 'auto',
+      needsConfirmation: Number(p.needs_confirmation) === 1,
+      confirmationReason: String(p.confirmation_reason || ''),
+      confirmedBy: String(p.confirmed_by || ''),
+      confirmedAt: String(p.confirmed_at || ''),
+    });
+    allocReceiptsByReg.set(p.registration_id, rList);
+  }
+
+  const regAllocatedReceiptsByStudentSem = new Map<string, CandidateAllocatedReceiptItem[]>();
+  const suppRegHydrationByStudentSem = new Map<
+    string,
+    {
+      registrationId: string | null;
+      feePaid: number;
+      status: ExamRegistrationStatus;
+      transactionIds: string[];
+      receiptNos: string[];
+      allocatedReceipts: CandidateAllocatedReceiptItem[];
+    }
+  >();
+  for (const reg of regRows) {
+    const regId = String(reg.id);
+    const stuId = String(reg.student_id);
+    const semKey = Number(reg.semester) || 0;
+    if (String(reg.kind) === 'Regular') {
+      regAllocatedReceiptsByStudentSem.set(`${stuId}|${semKey}`, allocReceiptsByReg.get(regId) || []);
+    } else if (String(reg.kind) === 'Supplementary') {
+      const activePaid = paidByReg.get(regId) || 0;
+      const activeAck = activeByStudent.get(stuId);
+      const derivedStatus = deriveComponentStatusFromAllocations({
+        storedStatus: String(reg.status || 'Eligible'),
+        feeDue: Number(reg.fee_due) || 0,
+        activePaid,
+        hasActiveAck: Boolean(activeAck),
+        isPartialAck: Boolean(activeAck?.isPartial),
+      });
+      suppRegHydrationByStudentSem.set(`${stuId}|${semKey}`, {
+        registrationId: regId,
+        feePaid: activePaid,
+        status: derivedStatus,
+        transactionIds: txByReg.get(regId) || [],
+        receiptNos: recByReg.get(regId) || [],
+        allocatedReceipts: allocReceiptsByReg.get(regId) || [],
+      });
+    }
+  }
+
+  const hydrate = (item: ExamCandidateItem): ExamCandidateItem => {
+    const activeAck = activeByStudent.get(item.studentId);
+    if (item.kind === 'Regular') {
+      const semKey = item.regularSemester || 0;
+      const reg =
+        regByKey.get(`${item.studentId}|Regular|${semKey}`) ||
+        regByKey.get(`${item.studentId}|Regular`);
+      if (!reg) return item;
+      const regId = String(reg.id);
+      const activePaid = paidByReg.get(regId) || 0;
+      const derivedStatus = deriveComponentStatusFromAllocations({
+        storedStatus: String(reg.status || 'Eligible'),
+        feeDue: item.feeDue ?? (Number(reg.fee_due) || 0),
+        activePaid,
+        hasActiveAck: Boolean(activeAck),
+        isPartialAck: Boolean(activeAck?.isPartial),
+      });
+      return {
+        ...item,
+        registrationId: regId,
+        registrationStatus: derivedStatus,
+        feePaid: activePaid,
+        acknowledgementNo: activeAck?.acknowledgementNo || '',
+        transactionIds: txByReg.get(regId) || [],
+        receiptNos: recByReg.get(regId) || [],
+      };
+    }
+
+    const stuSuppRegs = regRows.filter(
+      (r) => String(r.student_id) === item.studentId && String(r.kind) === 'Supplementary',
+    );
+    if (stuSuppRegs.length === 0) return item;
+    const firstReg = stuSuppRegs[0];
+    const totalPaid = Number(
+      stuSuppRegs.reduce((s, r) => s + (paidByReg.get(String(r.id)) || 0), 0).toFixed(2),
+    );
+    const totalDueSupp = Number(
+      stuSuppRegs.reduce((s, r) => s + (Number(r.fee_due) || 0), 0).toFixed(2),
+    );
+    const allExempt = stuSuppRegs.every((r) => String(r.status) === 'Exempt');
+    const allPaid = stuSuppRegs.every((r) => {
+      const sStatus = deriveComponentStatusFromAllocations({
+        storedStatus: String(r.status || 'Eligible'),
+        feeDue: Number(r.fee_due) || 0,
+        activePaid: paidByReg.get(String(r.id)) || 0,
+        hasActiveAck: Boolean(activeAck),
+        isPartialAck: Boolean(activeAck?.isPartial),
+      });
+      return sStatus === 'Paid' || sStatus === 'Acknowledged' || sStatus === 'Exempt';
+    });
+    const derivedSuppStatus: ExamRegistrationStatus =
+      activeAck && (!activeAck.isPartial || allPaid)
+        ? 'Acknowledged'
+        : allExempt
+          ? 'Exempt'
+          : allPaid && totalDueSupp > 0
+            ? 'Paid'
+            : totalPaid > 0
+              ? 'Partially Paid'
+              : 'Eligible';
+
+    const txSet = new Set<string>();
+    const recSet = new Set<string>();
+    for (const sr of stuSuppRegs) {
+      const rid = String(sr.id);
+      (txByReg.get(rid) || []).forEach((t) => txSet.add(t));
+      (recByReg.get(rid) || []).forEach((rn) => recSet.add(rn));
+    }
+    return {
+      ...item,
+      registrationId: String(firstReg.id),
+      registrationStatus: derivedSuppStatus,
+      feePaid: totalPaid,
+      acknowledgementNo: activeAck?.acknowledgementNo || '',
+      transactionIds: Array.from(txSet),
+      receiptNos: Array.from(recSet),
+    };
+  };
+
+  const stuIdByRoll = new Map<string, string>();
+  const stuStatusById = new Map<string, string>();
+  for (const st of sharedBase.students) {
+    const cr = cleanRollMatch(st.regNo);
+    if (cr) stuIdByRoll.set(cr, st.id);
+    stuStatusById.set(st.id, st.status);
+  }
+  const hasMissingOptionalByStu = new Map<string, boolean>();
+  for (const rc of computed.regular) {
+    if (rc.missingOptionalGroups.length > 0) {
+      hasMissingOptionalByStu.set(rc.studentId, true);
+    }
+  }
+
+  const targetRolls = Array.from(stuIdByRoll.keys());
+  const rollPh = targetRolls.map(() => '?').join(', ');
+  const stuFeeRows = (
+    targetRolls.length > 0
+      ? db
+          .prepare(
+            `SELECT id, matched_student_id, roll_no, fee_head, fee_type, amount, receipt_date, receipt_no
+             FROM exam_fees
+             WHERE deleted_at IS NULL
+               AND classification != 'Ignored'
+               AND fee_type != 'Revaluation'
+               AND (matched_student_id IN (${stuPh})
+                 OR UPPER(REPLACE(roll_no, ' ', '')) IN (${rollPh}))`,
+          )
+          .all(...cleanIds, ...targetRolls)
+      : db
+          .prepare(
+            `SELECT id, matched_student_id, roll_no, fee_head, fee_type, amount, receipt_date, receipt_no
+             FROM exam_fees
+             WHERE deleted_at IS NULL
+               AND classification != 'Ignored'
+               AND fee_type != 'Revaluation'
+               AND matched_student_id IN (${stuPh})`,
+          )
+          .all(...cleanIds)
+  ) as unknown as Array<{
+    id: string;
+    matched_student_id: string;
+    roll_no: string;
+    fee_head: string;
+    fee_type: string;
+    amount: number;
+    receipt_date: string;
+    receipt_no: string;
+  }>;
+
+  const usedAllByFee = new Map<string, number>();
+  if (stuFeeRows.length > 0) {
+    const fIds = stuFeeRows.map((f) => String(f.id));
+    const fPh = fIds.map(() => '?').join(', ');
+    const usedRows = db
+      .prepare(
+        `SELECT efa.exam_fee_id, COALESCE(SUM(efa.allocated_amount), 0) AS used_amount
+         FROM exam_fee_allocations efa
+         INNER JOIN exam_notifications en ON en.id = efa.notification_id
+         INNER JOIN exam_fees ef ON ef.id = efa.exam_fee_id
+         WHERE efa.status = 'active' AND en.deleted_at IS NULL AND ef.deleted_at IS NULL
+           AND efa.exam_fee_id IN (${fPh})
+         GROUP BY efa.exam_fee_id`,
+      )
+      .all(...fIds) as unknown as Array<{ exam_fee_id: string; used_amount: number }>;
+    for (const u of usedRows) {
+      usedAllByFee.set(String(u.exam_fee_id), Number(u.used_amount) || 0);
+    }
+  }
+
+  const latestCleanup = getLatestPaymentCleanupReport();
+  const persistedCleanupConflictMap = new Map<string, string>();
+  const targetSet = new Set(cleanIds);
+  if (latestCleanup) {
+    for (const c of latestCleanup.issuedAckConflicts) {
+      if (
+        c.notificationId === freshNotif.id &&
+        targetSet.has(c.studentId) &&
+        activeByStudent.has(c.studentId)
+      ) {
+        const msg = `Issued acknowledgement affected by payment cleanup: ${c.receiptNo || c.allocationId} (${c.reason})`;
+        const prev = persistedCleanupConflictMap.get(c.studentId);
+        persistedCleanupConflictMap.set(c.studentId, prev ? `${prev}; ${msg}` : msg);
+      }
+    }
+  }
+
+  const unresolvedReviewSet = loadUnresolvedReviewStudentSet(cleanIds);
+  const autoAckConfig = getAutoIssueAckConfigFromDb();
+
+  const studentOutOfWindowSet = new Set<string>();
+  const studentAckConflict = new Map<string, string>();
+  for (const p of payRows) {
+    if (p.match_mode === 'manual') continue;
+    const sid = String(p.student_id);
+    const isProtected = activeByStudent.has(sid);
+    let invalidReason = '';
+    if (String(p.fee_classification || '') === 'Ignored') {
+      invalidReason = 'Receipt is marked Ignored';
+    } else if (!paymentWindow.isConfigured) {
+      invalidReason = 'Notification Apply From payment window is not configured';
+    } else if (!isDateInPaymentWindow(String(p.receipt_date || ''), paymentWindow)) {
+      invalidReason = `Receipt date ${p.receipt_date || 'missing'} is outside Payment Window (${paymentWindow.applyFrom} to ${paymentWindow.endDate})`;
+    }
+    if (invalidReason) {
+      if (isProtected) {
+        if (!studentAckConflict.has(sid)) {
+          studentAckConflict.set(sid, `${p.receipt_no || p.exam_fee_id}: ${invalidReason}`);
+        }
+      } else {
+        studentOutOfWindowSet.add(sid);
+      }
+    }
+  }
+
+  const candidateStudentIds = Array.from(
+    new Set([
+      ...computed.regular.map((c) => c.studentId),
+      ...computed.arrears.map((c) => c.studentId),
+    ]),
+  );
+
+  const studentAttentionMeta = computeStudentAttentionMetaMap({
+    notification: freshNotif,
+    paymentWindow,
+    studentIds: candidateStudentIds,
+    regRows,
+    paidByReg,
+    feeIdsAllocatedHereByStu: feeIdsAllocatedHereByStu,
+    payRows,
+    regStuIdByRegId,
+    activeByStudent,
+    anyVoidedStuSet,
+    stuStatusById,
+    hasMissingOptionalByStu,
+    unresolvedReviewSet,
+    autoAckConfig,
+    stuFeeRows,
+    usedAllByFee,
+    stuIdByRoll,
+    outOfWindowStudentSet: studentOutOfWindowSet,
+    persistedCleanupConflictMap,
+  });
+
+  for (const sid of candidateStudentIds) {
+    const m = studentAttentionMeta.get(sid);
+    if (!m) continue;
+    const cReason = studentAckConflict.get(sid) || persistedCleanupConflictMap.get(sid) || '';
+    if (cReason) {
+      m.hasAckConflict = true;
+      m.ackConflictReason = cReason;
+    }
+  }
+
+  const assembled = assembleCombinedCandidates({
+    notification: freshNotif,
+    regular: computed.regular.map(hydrate),
+    arrears: computed.arrears.map(hydrate),
+    regAllocatedReceiptsByStudentSem,
+    suppRegHydrationByStudentSem,
+    acknowledgementsByStudent: activeByStudent,
+    voidedAcknowledgementsByStudent: latestVoidedByStudent,
+    studentAttentionMeta,
+  });
+
+  return assembled.combined;
+}
+
 export function buildNotificationCandidatesPayload(
   notification: ExamNotificationRecord,
   opts?: {
@@ -5664,9 +7582,12 @@ export function buildNotificationCandidatesPayload(
 
   const payRows = db
     .prepare(
-      `SELECT efa.id AS allocation_id, efa.registration_id, efa.exam_fee_id,
+      `SELECT efa.id AS allocation_id, efa.registration_id, efa.exam_fee_id, efa.student_id,
               efa.allocated_amount, efa.match_mode,
-              ef.payment_ref, ef.receipt_no, ef.receipt_date, ef.fee_head, ef.amount AS total_amount
+              efa.needs_confirmation, efa.confirmation_reason, efa.confirmed_by, efa.confirmed_at,
+              efa.created_at AS alloc_created_at, efa.updated_at AS alloc_updated_at,
+              ef.payment_ref, ef.receipt_no, ef.receipt_date, ef.fee_head, ef.fee_type,
+              ef.amount AS total_amount, ef.received_at, ef.synced_at, ef.created_at AS fee_created_at
        FROM exam_fee_allocations efa
        INNER JOIN exam_fees ef ON ef.id = efa.exam_fee_id
        WHERE efa.notification_id = ?
@@ -5679,13 +7600,24 @@ export function buildNotificationCandidatesPayload(
       allocation_id: string;
       registration_id: string;
       exam_fee_id: string;
+      student_id: string;
       allocated_amount: number;
       match_mode: 'auto' | 'manual';
+      needs_confirmation: number;
+      confirmation_reason: string;
+      confirmed_by: string;
+      confirmed_at: string;
+      alloc_created_at: string;
+      alloc_updated_at: string;
       payment_ref: string;
       receipt_no: string;
       receipt_date: string;
       fee_head: ExamFeeHead;
+      fee_type: string;
       total_amount: number;
+      received_at: string;
+      synced_at: string;
+      fee_created_at: string;
     }>;
   const txByReg = new Map<string, string[]>();
   const recByReg = new Map<string, string[]>();
@@ -5699,7 +7631,7 @@ export function buildNotificationCandidatesPayload(
   }
 
   for (const p of payRows) {
-    const stuId = regStuIdByRegId.get(p.registration_id);
+    const stuId = String(p.student_id || '') || regStuIdByRegId.get(p.registration_id);
     if (stuId) {
       const fSet = feeIdsAllocatedToThisNotifByStu.get(stuId) || new Set<string>();
       fSet.add(String(p.exam_fee_id));
@@ -5731,6 +7663,10 @@ export function buildNotificationCandidatesPayload(
       amount: Number(p.total_amount) || 0,
       allocatedAmount: allocAmt,
       matchMode: p.match_mode === 'manual' ? 'manual' : 'auto',
+      needsConfirmation: Number(p.needs_confirmation) === 1,
+      confirmationReason: String(p.confirmation_reason || ''),
+      confirmedBy: String(p.confirmed_by || ''),
+      confirmedAt: String(p.confirmed_at || ''),
     });
     allocReceiptsByReg.set(p.registration_id, rList);
   }
@@ -5872,31 +7808,19 @@ export function buildNotificationCandidatesPayload(
     };
   };
 
-  // Compute Unallocated / Overpaid surplus & Attention Metadata per candidate student
+  // Compute Attention Metadata per candidate student (surplus, cross-type suggestions, confirmation flags, auto-ack holds, conflicts)
   const stuIdByRoll = new Map<string, string>();
+  const stuStatusById = new Map<string, string>();
   for (const st of inputs.students) {
     const cr = cleanRollMatch(st.regNo);
     if (cr) stuIdByRoll.set(cr, st.id);
+    stuStatusById.set(st.id, st.status);
   }
-  const candDueCheck = new Map<
-    string,
-    { hasRegZeroBalance: boolean; hasSuppZeroBalance: boolean }
-  >();
-  for (const r of regRows) {
-    const sid = String(r.student_id);
-    const due = Number(r.fee_due) || 0;
-    const paid = paidByReg.get(String(r.id)) || 0;
-    const cur = candDueCheck.get(sid) || {
-      hasRegZeroBalance: false,
-      hasSuppZeroBalance: false,
-    };
-    if (String(r.kind) === 'Regular' && due - paid <= 0.009) {
-      cur.hasRegZeroBalance = true;
+  const hasMissingOptionalByStu = new Map<string, boolean>();
+  for (const rc of computed.regular) {
+    if (rc.missingOptionalGroups.length > 0) {
+      hasMissingOptionalByStu.set(rc.studentId, true);
     }
-    if (String(r.kind) === 'Supplementary' && due > 0 && due - paid <= 0.009) {
-      cur.hasSuppZeroBalance = true;
-    }
-    candDueCheck.set(sid, cur);
   }
 
   const totalUsedAllNotifsRows = db
@@ -5916,7 +7840,7 @@ export function buildNotificationCandidatesPayload(
 
   const allActiveFees = db
     .prepare(
-      `SELECT id, matched_student_id, roll_no, fee_head, fee_type, amount, receipt_date
+      `SELECT id, matched_student_id, roll_no, fee_head, fee_type, amount, receipt_date, receipt_no
        FROM exam_fees
        WHERE deleted_at IS NULL AND classification != 'Ignored' AND fee_type != 'Revaluation'`,
     )
@@ -5928,35 +7852,8 @@ export function buildNotificationCandidatesPayload(
       fee_type: string;
       amount: number;
       receipt_date: string;
+      receipt_no: string;
     }>;
-
-  const surplusByStudent = new Map<string, number>();
-  for (const fee of allActiveFees) {
-    const stuId = fee.matched_student_id || stuIdByRoll.get(cleanRollMatch(fee.roll_no));
-    if (!stuId) continue;
-    const totalAmt = Number(fee.amount) || 0;
-    const usedAmt = usedAllByFee.get(fee.id) || 0;
-    const unalloc = Number((totalAmt - usedAmt).toFixed(2));
-    if (unalloc <= 0.009) continue;
-
-    const allocatedHere = feeIdsAllocatedToThisNotifByStu.get(stuId)?.has(fee.id) ?? false;
-    const inThisWindow =
-      paymentWindow.isConfigured && isDateInPaymentWindow(fee.receipt_date, paymentWindow);
-    const isSuppReceipt =
-      String(fee.fee_type || '').toLowerCase() === 'supplementary' ||
-      String(fee.fee_head || '').toLowerCase() === 'ug supply fee';
-    const dueInfo = candDueCheck.get(stuId);
-    const matchesSatisfiedKind = isSuppReceipt
-      ? Boolean(dueInfo?.hasSuppZeroBalance)
-      : Boolean(dueInfo?.hasRegZeroBalance);
-
-    if (allocatedHere || (inThisWindow && matchesSatisfiedKind)) {
-      surplusByStudent.set(
-        stuId,
-        Number(((surplusByStudent.get(stuId) || 0) + unalloc).toFixed(2)),
-      );
-    }
-  }
 
   // Include persisted startup cleanup Issued Ack conflicts so staff can resolve them anytime
   const persistedCleanupConflictMap = new Map<string, string>();
@@ -5974,32 +7871,43 @@ export function buildNotificationCandidatesPayload(
     }
   }
 
-  const studentAttentionMeta = new Map<
-    string,
-    {
-      unallocatedSurplusAmount: number;
-      hasAckConflict: boolean;
-      ackConflictReason: string;
-      hasOutOfWindowMatch: boolean;
-    }
-  >();
-  const allMetaStuIds = new Set<string>([
-    ...surplusByStudent.keys(),
-    ...(reconcilePlan ? Array.from(reconcilePlan.ackConflictStudentMap.keys()) : []),
-    ...persistedCleanupConflictMap.keys(),
-    ...(reconcilePlan ? Array.from(reconcilePlan.outOfWindowStudentSet.values()) : []),
-  ]);
-  for (const sid of allMetaStuIds) {
-    const liveConflict = reconcilePlan?.ackConflictStudentMap.get(sid) || '';
-    const cleanupConflict = persistedCleanupConflictMap.get(sid) || '';
-    const conflictReason = liveConflict || cleanupConflict;
-    studentAttentionMeta.set(sid, {
-      unallocatedSurplusAmount: surplusByStudent.get(sid) || 0,
-      hasAckConflict: Boolean(conflictReason),
-      ackConflictReason: conflictReason,
-      hasOutOfWindowMatch: reconcilePlan?.outOfWindowStudentSet.has(sid) || false,
-    });
-  }
+  const candidateStudentIds = Array.from(
+    new Set([
+      ...computed.regular.map((c) => c.studentId),
+      ...computed.arrears.map((c) => c.studentId),
+    ]),
+  );
+  const voidedStuRows = db
+    .prepare(
+      `SELECT DISTINCT student_id FROM exam_acknowledgements
+       WHERE notification_id = ? AND status = 'Voided'`,
+    )
+    .all(freshNotif.id) as unknown as Array<{ student_id: string }>;
+  const anyVoidedStuSet = new Set(voidedStuRows.map((r) => String(r.student_id)));
+  const unresolvedReviewSet = loadUnresolvedReviewStudentSet(candidateStudentIds);
+  const autoAckConfig = getAutoIssueAckConfigFromDb();
+
+  const studentAttentionMeta = computeStudentAttentionMetaMap({
+    notification: freshNotif,
+    paymentWindow,
+    studentIds: candidateStudentIds,
+    regRows,
+    paidByReg,
+    feeIdsAllocatedHereByStu: feeIdsAllocatedToThisNotifByStu,
+    payRows,
+    regStuIdByRegId,
+    activeByStudent,
+    anyVoidedStuSet,
+    stuStatusById,
+    hasMissingOptionalByStu,
+    unresolvedReviewSet,
+    autoAckConfig,
+    stuFeeRows: allActiveFees,
+    usedAllByFee,
+    stuIdByRoll,
+    reconcilePlan,
+    persistedCleanupConflictMap,
+  });
 
   const assembled = assembleCombinedCandidates({
     notification: freshNotif,
@@ -6012,27 +7920,6 @@ export function buildNotificationCandidatesPayload(
     studentAttentionMeta,
   });
 
-  const missingOptionalCount = assembled.regular.filter(
-    (c) => c.missingOptionalGroups.length > 0,
-  ).length;
-  const needsAttentionCount = assembled.combined.filter((c) => c.needsAttention).length;
-  const regPaidSuppPendingCount = assembled.combined.filter(
-    (c) => c.pendingBadge === 'Supplementary pending',
-  ).length;
-  const suppPaidRegPendingCount = assembled.combined.filter(
-    (c) => c.pendingBadge === 'Regular pending',
-  ).length;
-  const needsVerificationCount = assembled.combined.filter((c) => c.needsVerification).length;
-  const overpaidCount = assembled.combined.filter((c) => c.hasOverpaymentWarning).length;
-  const ackConflictCount = assembled.combined.filter((c) => c.hasAckConflict).length;
-  const voidedAckMissingPaymentCount = assembled.combined.filter(
-    (c) => c.hasVoidedAckMissingPayment,
-  ).length;
-  const hiddenAcknowledgementCount = Math.max(
-    0,
-    allAcknowledgements.length - visibleAcknowledgements.length,
-  );
-  const outOfWindowMatchCount = assembled.combined.filter((c) => c.hasOutOfWindowMatch).length;
   const missingApplyFromWarning = !String(freshNotif.applyFrom || '').trim() || !paymentWindow.isConfigured;
   const latestReconcileBatch = getLatestReconcileBatchForNotification(freshNotif.id);
 
@@ -6047,22 +7934,16 @@ export function buildNotificationCandidatesPayload(
     latestReconcileBatch,
     cacheVersion: stateAfter.version,
     deltaSeq: candidatesDeltaSeq,
-    summary: {
-      regularCount: assembled.regular.length,
-      arrearsCount: assembled.arrears.length,
-      missingOptionalCount,
-      feeConfigured: Boolean(freshNotif.feeSchedule),
-      needsAttentionCount,
-      regPaidSuppPendingCount,
-      suppPaidRegPendingCount,
-      acknowledgementCount: activeByStudent.size,
-      needsVerificationCount,
-      overpaidCount,
-      ackConflictCount,
-      voidedAckMissingPaymentCount,
-      hiddenAcknowledgementCount,
-      outOfWindowMatchCount,
-    },
+    summary: computeCandidatesSummaryFromLists({
+      freshNotif,
+      regular: assembled.regular,
+      arrears: assembled.arrears,
+      combined: assembled.combined,
+      allAcknowledgements,
+      visibleAcknowledgements,
+      activeByStudent,
+      paymentWindow,
+    }),
   };
 
   if (candidatesPayloadCache.size >= 30) {
@@ -6215,6 +8096,8 @@ export function issueNotificationAcknowledgement(params: {
   actor: { id: string | null; username: string; role: string };
   ipAddress?: string | null;
   skipSync?: boolean;
+  precomputedCombined?: CombinedExamCandidate;
+  suppressLiveEvent?: boolean;
 }): ExamAcknowledgementRecord {
   const {
     notificationId,
@@ -6225,6 +8108,8 @@ export function issueNotificationAcknowledgement(params: {
     actor,
     ipAddress = null,
     skipSync = false,
+    precomputedCombined,
+    suppressLiveEvent = false,
   } = params;
 
   const notif = getExamNotificationById(notificationId);
@@ -6255,24 +8140,27 @@ export function issueNotificationAcknowledgement(params: {
     resolvedReplacesAckNo = String(voidedTarget.acknowledgement_no || '');
   }
 
-  const existingActive = db
-    .prepare(
-      `SELECT id FROM exam_acknowledgements
-       WHERE notification_id = ? AND student_id = ? AND status = 'Issued'
-       LIMIT 1`,
-    )
-    .get(notificationId, studentId) as unknown as { id: string } | undefined;
-  if (existingActive) {
-    throw new Error(
-      'CONFLICT: An active acknowledgement is already issued for this student. Void and reissue if changes are needed.',
+  if (!skipSync && !precomputedCombined && notif.status === 'open') {
+    const hasRegs = db
+      .prepare('SELECT 1 FROM exam_registrations WHERE notification_id = ? LIMIT 1')
+      .get(notificationId);
+    if (hasRegs) {
+      matchFeesFastIntoExistingRegistrations({
+        notification: notif,
+        studentIds: [studentId],
+        actorUsername: actor.username,
+        skipAutoIssue: true,
+        suppressLiveEvent: true,
+      });
+    } else {
+      syncRegistrationsAndMatchPayments(notificationId, actor.username);
+    }
+  }
+  const combined =
+    precomputedCombined ||
+    buildCombinedCandidatesForStudentIds(notif, [studentId]).find(
+      (c) => c.studentId === studentId,
     );
-  }
-
-  if (!skipSync) {
-    syncRegistrationsAndMatchPayments(notificationId, actor.username);
-  }
-  const payload = buildNotificationCandidatesPayload(notif, { skipAutoSync: true });
-  const combined = (payload.combined || []).find((c) => c.studentId === studentId);
   if (!combined) {
     throw new Error('NOT_FOUND: Student is not an eligible candidate in this notification.');
   }
@@ -6390,41 +8278,66 @@ export function issueNotificationAcknowledgement(params: {
   );
 
   const ackId = `ack_${crypto.randomUUID()}`;
-  const ackNo = generateAcknowledgementNumber();
   const verificationToken = crypto.randomBytes(6).toString('hex').toUpperCase();
   const nowIso = new Date().toISOString();
+  let ackNo = '';
 
   runInTransaction(() => {
-    db.prepare(
-      `INSERT INTO exam_acknowledgements (
-        id, notification_id, student_id, roll_no, acknowledgement_no, verification_token,
-        is_partial, partial_reason,
-        regular_summary_json, supplementary_summary_json, optional_summary_json,
-        transaction_ids_json, receipt_nos_json,
-        total_fee_due, total_fee_paid, status, issued_by, issued_at,
-        replaces_ack_id, replaces_ack_no
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'Issued', ?, ?, ?, ?)`,
-    ).run(
-      ackId,
-      notificationId,
-      studentId,
-      combined.regNo,
-      ackNo,
-      verificationToken,
-      isPartial ? 1 : 0,
-      isPartial ? cleanReason : '',
-      JSON.stringify(regularSummary),
-      JSON.stringify(supplementarySummary),
-      JSON.stringify(optionalSummary),
-      JSON.stringify(txIds),
-      JSON.stringify(receiptNos),
-      combined.feeDue,
-      combined.feePaid,
-      actor.username,
-      nowIso,
-      resolvedReplacesAckId,
-      resolvedReplacesAckNo,
-    );
+    const existingActive = db
+      .prepare(
+        `SELECT id FROM exam_acknowledgements
+         WHERE notification_id = ? AND student_id = ? AND status = 'Issued'
+         LIMIT 1`,
+      )
+      .get(notificationId, studentId) as unknown as { id: string } | undefined;
+    if (existingActive) {
+      throw new Error(
+        'CONFLICT: An active acknowledgement is already issued for this student. Void and reissue if changes are needed.',
+      );
+    }
+
+    ackNo = generateAcknowledgementNumber();
+
+    try {
+      db.prepare(
+        `INSERT INTO exam_acknowledgements (
+          id, notification_id, student_id, roll_no, acknowledgement_no, verification_token,
+          is_partial, partial_reason,
+          regular_summary_json, supplementary_summary_json, optional_summary_json,
+          transaction_ids_json, receipt_nos_json,
+          total_fee_due, total_fee_paid, status, issued_by, issued_at,
+          replaces_ack_id, replaces_ack_no
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'Issued', ?, ?, ?, ?)`,
+      ).run(
+        ackId,
+        notificationId,
+        studentId,
+        combined.regNo,
+        ackNo,
+        verificationToken,
+        isPartial ? 1 : 0,
+        isPartial ? cleanReason : '',
+        JSON.stringify(regularSummary),
+        JSON.stringify(supplementarySummary),
+        JSON.stringify(optionalSummary),
+        JSON.stringify(txIds),
+        JSON.stringify(receiptNos),
+        combined.feeDue,
+        combined.feePaid,
+        actor.username,
+        nowIso,
+        resolvedReplacesAckId,
+        resolvedReplacesAckNo,
+      );
+    } catch (insertErr) {
+      const msg = insertErr instanceof Error ? insertErr.message : String(insertErr);
+      if (msg.includes('UNIQUE constraint failed') || msg.includes('SQLITE_CONSTRAINT')) {
+        throw new Error(
+          'CONFLICT: An active acknowledgement is already issued for this student. Void and reissue if changes are needed.',
+        );
+      }
+      throw insertErr;
+    }
 
     const regRows = db
       .prepare(
@@ -6509,6 +8422,13 @@ export function issueNotificationAcknowledgement(params: {
     ipAddress,
   });
   recordNotificationPaymentDelta(notificationId, [studentId]);
+  if (!suppressLiveEvent) {
+    publishExamLiveEvent({
+      type: 'ack_issued',
+      notificationId,
+      studentIds: [studentId],
+    });
+  }
 
   return ack;
 }
@@ -6609,6 +8529,15 @@ export function voidNotificationAcknowledgement(params: {
       after: reissued,
       reason: cleanReason,
       ipAddress,
+    });
+  }
+
+  recordNotificationPaymentDelta(notificationId, [before.studentId]);
+  if (!reissue) {
+    publishExamLiveEvent({
+      type: 'ack_voided',
+      notificationId,
+      studentIds: [before.studentId],
     });
   }
 
@@ -6966,6 +8895,11 @@ export function hideDraftOrPartialAcknowledgement(params: {
     ipAddress: params.ipAddress ?? null,
   });
   recordNotificationPaymentDelta(params.notificationId, [before.studentId]);
+  publishExamLiveEvent({
+    type: 'ack_voided',
+    notificationId: params.notificationId,
+    studentIds: [before.studentId],
+  });
 
   return { hidden };
 }
@@ -7124,16 +9058,34 @@ export function buildStudentEligibilityForApi(params: {
   const cleanRoll = cleanRollMatch(params.rollNo);
   if (!cleanRoll) return null;
 
-  const stuRows = db
-    .prepare('SELECT id, reg_no, data_json FROM students WHERE deleted = 0')
-    .all() as unknown as Array<{ id: string; reg_no: string; data_json: string }>;
-  let student: StudentRecord | null = null;
-  for (const r of stuRows) {
-    if (cleanRollMatch(r.reg_no) === cleanRoll || cleanRollMatch(r.id) === cleanRoll) {
-      student = JSON.parse(r.data_json) as StudentRecord;
-      break;
-    }
+  const trimmedRoll = String(params.rollNo || '').trim();
+  let stuRow = db
+    .prepare(
+      `SELECT id, reg_no, data_json
+       FROM students
+       WHERE deleted = 0 AND (id = ? OR reg_no = ?)
+       LIMIT 1`,
+    )
+    .get(trimmedRoll, trimmedRoll) as unknown as
+    | { id: string; reg_no: string; data_json: string }
+    | undefined;
+  if (!stuRow) {
+    stuRow = db
+      .prepare(
+        `SELECT id, reg_no, data_json
+         FROM students
+         WHERE deleted = 0
+           AND (UPPER(REPLACE(COALESCE(reg_no, ''), ' ', '')) = ?
+             OR UPPER(REPLACE(id, ' ', '')) = ?)
+         LIMIT 1`,
+      )
+      .get(cleanRoll, cleanRoll) as unknown as
+      | { id: string; reg_no: string; data_json: string }
+      | undefined;
   }
+  const student: StudentRecord | null = stuRow
+    ? (JSON.parse(stuRow.data_json) as StudentRecord)
+    : null;
   if (!student) return null;
 
   let notif: ExamNotificationRecord | null = null;
@@ -7187,11 +9139,25 @@ export function buildStudentEligibilityForApi(params: {
 
   // Never auto-sync or alter closed/draft notifications on eligibility read; read allocated payments only
   if (notif.status === 'open') {
-    syncRegistrationsAndMatchPayments(notif.id, 'eligibility-api');
+    const hasRegs = db
+      .prepare('SELECT 1 FROM exam_registrations WHERE notification_id = ? LIMIT 1')
+      .get(notif.id);
+    if (hasRegs) {
+      const touched = matchFeesFastIntoExistingRegistrations({
+        notification: notif,
+        studentIds: [student.id],
+        actorUsername: 'eligibility-api',
+      });
+      if (touched.length > 0) {
+        refreshExamFeeClassifications(touched);
+        recordNotificationPaymentDelta(notif.id, [student.id]);
+      }
+    } else {
+      syncRegistrationsAndMatchPayments(notif.id, 'eligibility-api');
+    }
   }
-  const payload = buildNotificationCandidatesPayload(notif, { skipAutoSync: true });
-  const combined = (payload.combined || []).find(
-    (c) => c.studentId === student!.id || cleanRollMatch(c.regNo) === cleanRoll,
+  const combined = buildCombinedCandidatesForStudentIds(notif, [student.id]).find(
+    (c) => c.studentId === student!.id,
   );
 
   if (!combined) {
@@ -8181,6 +10147,1073 @@ export function registerPublicVerifyRoutes(app: Express): void {
   });
 }
 
+export function recalculateCandidateAllocations(params: {
+  notificationId: string;
+  studentId: string;
+  actor: { id: string | null; username: string; role: string };
+  ipAddress?: string | null;
+}): ExamNotificationCandidatesResponse {
+  const notif = getExamNotificationById(params.notificationId);
+  if (!notif) {
+    throw new Error('NOT_FOUND: Exam notification not found.');
+  }
+  if (notif.status === 'closed') {
+    throw new Error(
+      'BAD_REQUEST: Notification is closed; allocations are frozen. Re-open it or adjust manually.',
+    );
+  }
+  const activeAck = db
+    .prepare(
+      `SELECT id, acknowledgement_no FROM exam_acknowledgements
+       WHERE notification_id = ? AND student_id = ? AND status = 'Issued'
+       LIMIT 1`,
+    )
+    .get(params.notificationId, params.studentId) as unknown as
+    | { id: string; acknowledgement_no: string }
+    | undefined;
+  if (activeAck) {
+    throw new Error(
+      `CONFLICT: Active acknowledgement ${activeAck.acknowledgement_no} is already issued for this student. Void it before recalculating allocations.`,
+    );
+  }
+
+  let touchedIds: string[] = [];
+  runInTransaction(() => {
+    touchedIds = matchFeesFastIntoExistingRegistrations({
+      notification: notif,
+      studentIds: [params.studentId],
+      actorUsername: params.actor.username,
+    });
+    if (touchedIds.length > 0) {
+      refreshExamFeeClassifications(touchedIds);
+    } else {
+      refreshExamFeeClassifications();
+    }
+    recordNotificationPaymentDelta(params.notificationId, [params.studentId]);
+  });
+
+  writeAuditLog({
+    actorId: params.actor.id,
+    actorUsername: params.actor.username,
+    actorRole: params.actor.role,
+    action: 'EXAM_CANDIDATE_ALLOCATIONS_RECALCULATED',
+    target: `${params.notificationId}:${params.studentId}`,
+    details: `Recalculated auto payment allocations for student ${params.studentId} in "${notif.title}" (${touchedIds.length} receipt(s) touched).`,
+    ipAddress: params.ipAddress ?? null,
+  });
+
+  return buildNotificationCandidatesPayload(notif, {
+    skipAutoSync: true,
+    forceRefresh: true,
+  });
+}
+
+export function confirmExamFeeAllocation(params: {
+  allocationId: string;
+  reason?: string;
+  actor: { id: string | null; username: string; role: string };
+  ipAddress?: string | null;
+}): { allocation: Record<string, unknown> } & ExamNotificationCandidatesResponse {
+  const existing = db
+    .prepare(`SELECT * FROM exam_fee_allocations WHERE id = ? AND status = 'active'`)
+    .get(params.allocationId) as unknown as Record<string, unknown> | undefined;
+  if (!existing) {
+    throw new Error('NOT_FOUND: Active fee allocation not found.');
+  }
+
+  const notificationId = String(existing.notification_id);
+  const studentId = String(existing.student_id);
+  const registrationId = String(existing.registration_id);
+  const examFeeId = String(existing.exam_fee_id);
+  const notif = getExamNotificationById(notificationId);
+  if (!notif) {
+    throw new Error('NOT_FOUND: Parent exam notification not found.');
+  }
+  if (notif.status === 'closed') {
+    throw new Error('BAD_REQUEST: Notification is closed; allocations are frozen.');
+  }
+
+  const cleanReason = safeTruncate(params.reason, 250) || 'Confirmed by staff';
+  const nowIso = new Date().toISOString();
+
+  runInTransaction(() => {
+    db.prepare(
+      `UPDATE exam_fee_allocations
+       SET needs_confirmation = 0,
+           confirmation_reason = '',
+           confirmed_by = ?,
+           confirmed_at = ?,
+           notes = CASE WHEN ? != '' THEN ? ELSE notes END,
+           updated_at = ?
+       WHERE id = ? AND status = 'active'`,
+    ).run(params.actor.username, nowIso, cleanReason, cleanReason, nowIso, params.allocationId);
+
+    recalculateRegistrationRowStatus(registrationId, nowIso);
+    tryAutoIssueAcknowledgementsForStudents({
+      notificationId,
+      studentIds: [studentId],
+      ipAddress: params.ipAddress ?? null,
+    });
+  });
+
+  refreshExamFeeClassifications([examFeeId]);
+  recordNotificationPaymentDelta(notificationId, [studentId]);
+
+  const savedRaw = db
+    .prepare('SELECT * FROM exam_fee_allocations WHERE id = ?')
+    .get(params.allocationId) as unknown as Record<string, unknown>;
+  const allocation: Record<string, unknown> = {
+    id: String(savedRaw.id),
+    examFeeId: String(savedRaw.exam_fee_id),
+    registrationId: String(savedRaw.registration_id),
+    notificationId: String(savedRaw.notification_id),
+    studentId: String(savedRaw.student_id),
+    kind: String(savedRaw.kind),
+    semester: Number(savedRaw.semester) || 0,
+    allocatedAmount: Number(savedRaw.allocated_amount) || 0,
+    matchMode: String(savedRaw.match_mode || 'auto'),
+    needsConfirmation: Number(savedRaw.needs_confirmation) === 1,
+    confirmedBy: String(savedRaw.confirmed_by || ''),
+    confirmedAt: String(savedRaw.confirmed_at || ''),
+    status: String(savedRaw.status || 'active'),
+  };
+
+  writeAuditLog({
+    actorId: params.actor.id,
+    actorUsername: params.actor.username,
+    actorRole: params.actor.role,
+    action: 'EXAM_FEE_ALLOCATION_CONFIRMED',
+    target: params.allocationId,
+    details: `Confirmed ₹${Number(existing.allocated_amount) || 0} allocation on ${String(existing.kind)} Sem ${Number(existing.semester) || 0}`,
+    before: { needsConfirmation: Number(existing.needs_confirmation) === 1, confirmationReason: existing.confirmation_reason },
+    after: allocation,
+    reason: cleanReason,
+    ipAddress: params.ipAddress ?? null,
+  });
+
+  publishExamLiveEvent({
+    type: 'allocation_changed',
+    notificationId,
+    studentIds: [studentId],
+    feeIds: [examFeeId],
+  });
+
+  const payload = buildNotificationCandidatesPayload(notif, {
+    skipAutoSync: true,
+    forceRefresh: true,
+  });
+  return { allocation, ...payload };
+}
+
+export function changeAllocationSemester(params: {
+  allocationId: string;
+  targetRegistrationId: string;
+  reason?: string;
+  actor: { id: string | null; username: string; role: string };
+  ipAddress?: string | null;
+}): { allocation: Record<string, unknown> } & ExamNotificationCandidatesResponse {
+  const existing = db
+    .prepare(`SELECT * FROM exam_fee_allocations WHERE id = ? AND status = 'active'`)
+    .get(params.allocationId) as unknown as Record<string, unknown> | undefined;
+  if (!existing) {
+    throw new Error('NOT_FOUND: Active fee allocation not found.');
+  }
+
+  const targetReg = db
+    .prepare('SELECT * FROM exam_registrations WHERE id = ?')
+    .get(params.targetRegistrationId) as unknown as Record<string, unknown> | undefined;
+  if (!targetReg) {
+    throw new Error('NOT_FOUND: Target exam registration component not found.');
+  }
+
+  const notificationId = String(existing.notification_id);
+  const studentId = String(existing.student_id);
+  if (String(targetReg.notification_id) !== notificationId || String(targetReg.student_id) !== studentId) {
+    throw new Error('BAD_REQUEST: Target semester registration must belong to the same student and notification.');
+  }
+  if (String(targetReg.status) === 'Withdrawn') {
+    throw new Error('BAD_REQUEST: Cannot assign a payment allocation to a Withdrawn registration.');
+  }
+
+  const notif = getExamNotificationById(notificationId);
+  if (!notif) {
+    throw new Error('NOT_FOUND: Parent exam notification not found.');
+  }
+  if (notif.status === 'closed') {
+    throw new Error('BAD_REQUEST: Notification is closed; allocations are frozen.');
+  }
+
+  const activeFullAck = db
+    .prepare(
+      `SELECT id, acknowledgement_no FROM exam_acknowledgements
+       WHERE notification_id = ? AND student_id = ? AND status = 'Issued' AND is_partial = 0
+       LIMIT 1`,
+    )
+    .get(notificationId, studentId) as unknown as { id: string; acknowledgement_no: string } | undefined;
+  if (activeFullAck) {
+    throw new Error(
+      `CONFLICT: Active acknowledgement ${activeFullAck.acknowledgement_no} is already issued for this student. Void it before reassigning semesters.`,
+    );
+  }
+
+  const cleanReason =
+    safeTruncate(params.reason, 250) ||
+    `Staff assigned allocation to ${String(targetReg.kind)} Sem ${Number(targetReg.semester) || 0}`;
+  const nowIso = new Date().toISOString();
+  const prevRegId = String(existing.registration_id);
+  const examFeeId = String(existing.exam_fee_id);
+  let finalAllocId = params.allocationId;
+
+  runInTransaction(() => {
+    if (prevRegId === params.targetRegistrationId) {
+      db.prepare(
+        `UPDATE exam_fee_allocations
+         SET match_mode = 'manual',
+             needs_confirmation = 0,
+             confirmation_reason = '',
+             confirmed_by = ?,
+             confirmed_at = ?,
+             notes = ?,
+             updated_at = ?
+         WHERE id = ? AND status = 'active'`,
+      ).run(params.actor.username, nowIso, cleanReason, nowIso, params.allocationId);
+    } else {
+      const mergeTarget = db
+        .prepare(
+          `SELECT id, allocated_amount FROM exam_fee_allocations
+           WHERE exam_fee_id = ? AND registration_id = ? AND status = 'active' AND id != ?
+           LIMIT 1`,
+        )
+        .get(examFeeId, params.targetRegistrationId, params.allocationId) as unknown as
+        | { id: string; allocated_amount: number }
+        | undefined;
+
+      if (mergeTarget) {
+        const mergedAmount = Number(
+          ((Number(mergeTarget.allocated_amount) || 0) + (Number(existing.allocated_amount) || 0)).toFixed(2),
+        );
+        db.prepare(
+          `UPDATE exam_fee_allocations
+           SET allocated_amount = ?,
+               match_mode = 'manual',
+               needs_confirmation = 0,
+               confirmation_reason = '',
+               confirmed_by = ?,
+               confirmed_at = ?,
+               notes = ?,
+               updated_at = ?
+           WHERE id = ?`,
+        ).run(
+          mergedAmount,
+          params.actor.username,
+          nowIso,
+          cleanReason,
+          nowIso,
+          mergeTarget.id,
+        );
+        db.prepare('DELETE FROM exam_fee_allocations WHERE id = ?').run(params.allocationId);
+        finalAllocId = mergeTarget.id;
+      } else {
+        db.prepare(
+          `UPDATE exam_fee_allocations
+           SET registration_id = ?,
+               kind = ?,
+               semester = ?,
+               match_mode = 'manual',
+               needs_confirmation = 0,
+               confirmation_reason = '',
+               confirmed_by = ?,
+               confirmed_at = ?,
+               notes = ?,
+               updated_at = ?
+           WHERE id = ? AND status = 'active'`,
+        ).run(
+          params.targetRegistrationId,
+          String(targetReg.kind),
+          Number(targetReg.semester) || 0,
+          params.actor.username,
+          nowIso,
+          cleanReason,
+          nowIso,
+          params.allocationId,
+        );
+      }
+    }
+
+    if (prevRegId !== params.targetRegistrationId) {
+      recalculateRegistrationRowStatus(prevRegId, nowIso);
+    }
+    recalculateRegistrationRowStatus(params.targetRegistrationId, nowIso);
+    tryAutoIssueAcknowledgementsForStudents({
+      notificationId,
+      studentIds: [studentId],
+      ipAddress: params.ipAddress ?? null,
+    });
+  });
+
+  refreshExamFeeClassifications([examFeeId]);
+  recordNotificationPaymentDelta(notificationId, [studentId]);
+
+  const savedRaw = db
+    .prepare('SELECT * FROM exam_fee_allocations WHERE id = ?')
+    .get(finalAllocId) as unknown as Record<string, unknown>;
+  const allocation: Record<string, unknown> = savedRaw
+    ? {
+        id: String(savedRaw.id),
+        examFeeId: String(savedRaw.exam_fee_id),
+        registrationId: String(savedRaw.registration_id),
+        notificationId: String(savedRaw.notification_id),
+        studentId: String(savedRaw.student_id),
+        kind: String(savedRaw.kind),
+        semester: Number(savedRaw.semester) || 0,
+        allocatedAmount: Number(savedRaw.allocated_amount) || 0,
+        matchMode: String(savedRaw.match_mode || 'manual'),
+        needsConfirmation: Number(savedRaw.needs_confirmation) === 1,
+        confirmedBy: String(savedRaw.confirmed_by || ''),
+        confirmedAt: String(savedRaw.confirmed_at || ''),
+        status: String(savedRaw.status || 'active'),
+      }
+    : {};
+
+  writeAuditLog({
+    actorId: params.actor.id,
+    actorUsername: params.actor.username,
+    actorRole: params.actor.role,
+    action: 'EXAM_FEE_ALLOCATION_SEMESTER_CHANGED',
+    target: finalAllocId,
+    details: `Assigned ₹${Number(existing.allocated_amount) || 0} to ${String(targetReg.kind)} Sem ${Number(targetReg.semester) || 0}`,
+    before: { registrationId: prevRegId, kind: existing.kind, semester: existing.semester },
+    after: allocation,
+    reason: cleanReason,
+    ipAddress: params.ipAddress ?? null,
+  });
+
+  publishExamLiveEvent({
+    type: 'allocation_changed',
+    notificationId,
+    studentIds: [studentId],
+    feeIds: [examFeeId],
+  });
+
+  const payload = buildNotificationCandidatesPayload(notif, {
+    skipAutoSync: true,
+    forceRefresh: true,
+  });
+  return { allocation, ...payload };
+}
+
+export function applyCrossTypeSurplusSuggestion(params: {
+  notificationId: string;
+  studentId: string;
+  sourceFeeId: string;
+  targetRegistrationId: string;
+  amount?: number;
+  reason?: string;
+  actor: { id: string | null; username: string; role: string };
+  ipAddress?: string | null;
+}): {
+  allocation: Record<string, unknown>;
+  registrationStatus: ExamRegistrationStatus;
+  feePaid: number;
+} & ExamNotificationCandidatesResponse {
+  const targetReg = db
+    .prepare('SELECT id, notification_id, student_id FROM exam_registrations WHERE id = ?')
+    .get(params.targetRegistrationId) as unknown as
+    | { id: string; notification_id: string; student_id: string }
+    | undefined;
+  if (!targetReg) {
+    throw new Error('NOT_FOUND: Target exam registration component not found.');
+  }
+  if (
+    String(targetReg.notification_id) !== params.notificationId ||
+    String(targetReg.student_id) !== params.studentId
+  ) {
+    throw new Error('BAD_REQUEST: Target registration does not match this student and notification.');
+  }
+
+  const res = attachExamFeeToRegistration({
+    examFeeId: params.sourceFeeId,
+    registrationId: params.targetRegistrationId,
+    amount: params.amount,
+    reason:
+      safeTruncate(params.reason, 250) ||
+      'Applied cross-type surplus receipt balance to unpaid component',
+    actor: params.actor,
+    ipAddress: params.ipAddress,
+  });
+
+  const notif = getExamNotificationById(params.notificationId)!;
+  const payload = buildNotificationCandidatesPayload(notif, {
+    skipAutoSync: true,
+    forceRefresh: true,
+  });
+  return {
+    ...res,
+    ...payload,
+  };
+}
+
+export function computeReconcilePreviewAllOpen(): ReconcilePreviewResult & {
+  byNotification: ReconcilePreviewResult[];
+} {
+  const openNotifs = getAllExamNotifications('active')
+    .filter((n) => n.status === 'open')
+    .sort((a, b) => String(a.createdAt || '').localeCompare(String(b.createdAt || '')));
+
+  const byNotification: ReconcilePreviewResult[] = [];
+  for (const n of openNotifs) {
+    const p = computeReconcilePreview(n.id);
+    if (p) byNotification.push(p);
+  }
+
+  const protectedMap = new Map<
+    string,
+    { studentId: string; rollNo: string; fullName: string; acknowledgementNo: string }
+  >();
+  for (const p of byNotification) {
+    for (const st of p.protectedIssuedAckStudents || []) {
+      if (!protectedMap.has(st.studentId)) {
+        protectedMap.set(st.studentId, st);
+      }
+    }
+  }
+
+  const summaryLines: string[] = [];
+  if (byNotification.length === 0) {
+    summaryLines.push('No open exam notifications found to preview.');
+  } else {
+    for (const p of byNotification) {
+      summaryLines.push(`${p.notificationTitle}: ${p.summaryLines.join(' ')}`);
+    }
+  }
+
+  return {
+    notificationId: 'all_open',
+    notificationTitle: `All Open Notifications (${byNotification.length})`,
+    applyFrom: '',
+    windowEndDate: '',
+    isWindowConfigured: byNotification.some((p) => p.isWindowConfigured),
+    hasChanges: byNotification.some((p) => p.hasChanges),
+    receiptsBecomingHistorical: byNotification.reduce((s, p) => s + p.receiptsBecomingHistorical, 0),
+    receiptsAllocatedCount: byNotification.reduce((s, p) => s + p.receiptsAllocatedCount, 0),
+    receiptsUnlinkedTotal: byNotification.reduce((s, p) => s + p.receiptsUnlinkedTotal, 0),
+    allocationsTrimmedCount: byNotification.reduce((s, p) => s + p.allocationsTrimmedCount, 0),
+    studentsPaidToNotPaid: byNotification.reduce((s, p) => s + p.studentsPaidToNotPaid, 0),
+    studentsNotPaidToPaid: byNotification.reduce((s, p) => s + p.studentsNotPaidToPaid, 0),
+    studentsFeeReduced: byNotification.reduce((s, p) => s + p.studentsFeeReduced, 0),
+    issuedAckConflictsCount: byNotification.reduce((s, p) => s + p.issuedAckConflictsCount, 0),
+    protectedIssuedAckStudents: Array.from(protectedMap.values()),
+    summaryLines,
+    affectedReceipts: byNotification.flatMap((p) => p.affectedReceipts),
+    affectedStudents: byNotification.flatMap((p) => p.affectedStudents),
+    issuedAckConflicts: byNotification.flatMap((p) => p.issuedAckConflicts),
+    byNotification,
+  };
+}
+
+export function applyReconcileAllOpenWithBatch(params: {
+  actor: { id: string | null; username: string; role: string };
+  reason?: string;
+  ipAddress?: string | null;
+}): {
+  batchIds: string[];
+  results: Array<{ notificationId: string; notificationTitle: string; batchId: string | null }>;
+  preview: ReconcilePreviewResult & { byNotification: ReconcilePreviewResult[] };
+} {
+  const openNotifs = getAllExamNotifications('active')
+    .filter((n) => n.status === 'open')
+    .sort((a, b) => String(a.createdAt || '').localeCompare(String(b.createdAt || '')));
+
+  const batchIds: string[] = [];
+  const results: Array<{ notificationId: string; notificationTitle: string; batchId: string | null }> = [];
+  for (const n of openNotifs) {
+    const res = applyReconcileWithBatch({
+      notificationId: n.id,
+      actor: params.actor,
+      reason: params.reason || 'Multi-notification payment reconciliation',
+      ipAddress: params.ipAddress,
+    });
+    if (res.batchId) batchIds.push(res.batchId);
+    results.push({
+      notificationId: n.id,
+      notificationTitle: n.title,
+      batchId: res.batchId,
+    });
+  }
+
+  return {
+    batchIds,
+    results,
+    preview: computeReconcilePreviewAllOpen(),
+  };
+}
+
+export function previewReadyAcknowledgements(notificationId: string): ReadyAckPreviewResult {
+  const notif = getExamNotificationById(notificationId);
+  if (!notif) {
+    throw new Error('NOT_FOUND: Exam notification not found.');
+  }
+
+  const payload = buildNotificationCandidatesPayload(notif, {
+    skipAutoSync: true,
+    forceRefresh: true,
+  });
+  const combinedList = payload.combined || [];
+  const readyCandidates = combinedList.filter(
+    (c) =>
+      Boolean(c.readyToIssueReason) &&
+      !c.acknowledgement &&
+      !c.voidedAcknowledgement &&
+      c.overallStatus === 'Paid' &&
+      !c.autoIssueBlockedReason,
+  );
+
+  const completingAtByStu = new Map<string, string>();
+  if (readyCandidates.length > 0) {
+    const stuIds = readyCandidates.map((c) => c.studentId);
+    const ph = stuIds.map(() => '?').join(', ');
+    const tsRows = db
+      .prepare(
+        `SELECT efa.student_id,
+                MAX(
+                  CASE
+                    WHEN COALESCE(NULLIF(efa.confirmed_at, ''), CASE WHEN efa.match_mode = 'manual' THEN efa.updated_at ELSE '' END)
+                       > COALESCE(NULLIF(ef.received_at, ''), NULLIF(ef.synced_at, ''), ef.created_at, efa.created_at)
+                    THEN COALESCE(NULLIF(efa.confirmed_at, ''), CASE WHEN efa.match_mode = 'manual' THEN efa.updated_at ELSE '' END)
+                    ELSE COALESCE(NULLIF(ef.received_at, ''), NULLIF(ef.synced_at, ''), ef.created_at, efa.created_at)
+                  END
+                ) AS completing_at
+         FROM exam_fee_allocations efa
+         INNER JOIN exam_fees ef ON ef.id = efa.exam_fee_id
+         WHERE efa.notification_id = ?
+           AND efa.student_id IN (${ph})
+           AND efa.status = 'active'
+           AND ef.deleted_at IS NULL
+           AND COALESCE(ef.classification, '') != 'Ignored'
+         GROUP BY efa.student_id`,
+      )
+      .all(notificationId, ...stuIds) as unknown as Array<{
+      student_id: string;
+      completing_at: string | null;
+    }>;
+    for (const r of tsRows) {
+      completingAtByStu.set(String(r.student_id), String(r.completing_at || ''));
+    }
+  }
+
+  const items: ReadyAckPreviewItem[] = readyCandidates.map((c) => ({
+    studentId: c.studentId,
+    regNo: c.regNo,
+    fullName: c.fullName,
+    course: c.course,
+    batch: c.batch,
+    feeDue: c.feeDue,
+    feePaid: c.feePaid,
+    reason: c.readyToIssueReason || 'Ready to issue',
+    completedAt: completingAtByStu.get(c.studentId) || '',
+    isReissueFromVoided: false,
+  }));
+
+  return {
+    notificationId: notif.id,
+    notificationTitle: notif.title,
+    readyCount: items.length,
+    items,
+  };
+}
+
+export function issueReadyAcknowledgements(params: {
+  notificationId: string;
+  studentIds?: string[];
+  confirm?: boolean;
+  reason?: string;
+  actor: { id: string | null; username: string; role: string };
+  ipAddress?: string | null;
+}): {
+  issuedCount: number;
+  issuedAcknowledgements: ExamAcknowledgementRecord[];
+} & ExamNotificationCandidatesResponse {
+  if (params.confirm !== true) {
+    throw new Error(
+      'BAD_REQUEST: Explicit confirmation (confirm: true) is required before batch-issuing ready acknowledgements.',
+    );
+  }
+  const notif = getExamNotificationById(params.notificationId);
+  if (!notif) {
+    throw new Error('NOT_FOUND: Exam notification not found.');
+  }
+  if (notif.status !== 'open') {
+    throw new Error('BAD_REQUEST: Ready acknowledgements can only be batch-issued on open notifications.');
+  }
+
+  const filterIds = Array.isArray(params.studentIds) && params.studentIds.length > 0
+    ? new Set(params.studentIds.map((s) => safeTruncate(s, 100)).filter(Boolean))
+    : null;
+
+  const initialPayload = buildNotificationCandidatesPayload(notif, {
+    skipAutoSync: true,
+    forceRefresh: true,
+  });
+  const eligible = (initialPayload.combined || []).filter(
+    (c) =>
+      Boolean(c.readyToIssueReason) &&
+      !c.acknowledgement &&
+      !c.voidedAcknowledgement &&
+      c.overallStatus === 'Paid' &&
+      !c.autoIssueBlockedReason &&
+      (!filterIds || filterIds.has(c.studentId)),
+  );
+
+  const cleanReason =
+    safeTruncate(params.reason, 250) || 'Batch-issued paid backlog acknowledgements';
+  const issuedAcknowledgements: ExamAcknowledgementRecord[] = [];
+
+  for (const c of eligible) {
+    const ack = issueNotificationAcknowledgement({
+      notificationId: notif.id,
+      studentId: c.studentId,
+      partial: false,
+      reason: cleanReason,
+      actor: params.actor,
+      ipAddress: params.ipAddress,
+      skipSync: true,
+      precomputedCombined: c,
+    });
+    issuedAcknowledgements.push(ack);
+  }
+
+  if (issuedAcknowledgements.length > 0) {
+    writeAuditLog({
+      actorId: params.actor.id,
+      actorUsername: params.actor.username,
+      actorRole: params.actor.role,
+      action: 'EXAM_READY_ACKNOWLEDGEMENTS_BATCH_ISSUED',
+      target: notif.id,
+      details: `Batch-issued ${issuedAcknowledgements.length} ready acknowledgement(s) for "${notif.title}"`,
+      after: {
+        issuedCount: issuedAcknowledgements.length,
+        acknowledgementNos: issuedAcknowledgements.map((a) => a.acknowledgementNo),
+      },
+      reason: cleanReason,
+      ipAddress: params.ipAddress ?? null,
+    });
+  }
+
+  const updatedPayload = buildNotificationCandidatesPayload(notif, {
+    skipAutoSync: true,
+    forceRefresh: true,
+  });
+  return {
+    issuedCount: issuedAcknowledgements.length,
+    issuedAcknowledgements,
+    ...updatedPayload,
+  };
+}
+
+interface CounterResolvedStudent {
+  id: string;
+  regNo: string;
+  admissionNo: string;
+  fullName: string;
+  fatherName: string;
+  course: string;
+  batch: string;
+  status: string;
+  aadhaarMasked: string;
+}
+
+function resolveStudentForCounterQuery(params: {
+  studentId?: string;
+  rollNo?: string;
+  regNo?: string;
+  aadhaarNo?: string;
+}): CounterResolvedStudent | null {
+  const selectSql = `SELECT id, reg_no, admission_no, course, batch, status, aadhaar_last4, data_json
+                     FROM students
+                     WHERE deleted = 0`;
+  const hydrate = (row: Record<string, unknown>): CounterResolvedStudent => {
+    let fullName = '';
+    let fatherName = '';
+    try {
+      const parsed = JSON.parse(String(row.data_json || '{}')) as {
+        fullName?: string;
+        fatherName?: string;
+      };
+      fullName = String(parsed.fullName || '');
+      fatherName = String(parsed.fatherName || '');
+    } catch {
+      fullName = '';
+      fatherName = '';
+    }
+    const last4 = String(row.aadhaar_last4 || '').trim();
+    return {
+      id: String(row.id),
+      regNo: String(row.reg_no || '').trim(),
+      admissionNo: String(row.admission_no || '').trim(),
+      fullName,
+      fatherName,
+      course: String(row.course || ''),
+      batch: String(row.batch || ''),
+      status: String(row.status || 'Active'),
+      aadhaarMasked: last4 ? maskAadhaar(last4) : '',
+    };
+  };
+
+  const cleanStuId = safeTruncate(params.studentId, 100);
+  if (cleanStuId) {
+    const byId = db.prepare(`${selectSql} AND id = ? LIMIT 1`).get(cleanStuId) as unknown as
+      | Record<string, unknown>
+      | undefined;
+    if (byId) return hydrate(byId);
+  }
+
+  const lookupByIdentifier = (type: 'register_no' | 'fee_counter_roll' | 'admission_no' | 'aadhaar' | 'aadhaar_variant', raw: string) => {
+    const h = computeIdentifierLookupHash(type, raw);
+    if (!h) return null;
+    const row = db
+      .prepare(
+        `SELECT s.id, s.reg_no, s.admission_no, s.course, s.batch, s.status, s.aadhaar_last4, s.data_json
+         FROM identifiers i
+         INNER JOIN students s ON s.id = i.student_id
+         WHERE i.type = ? AND i.lookup_hash = ? AND s.deleted = 0
+         LIMIT 1`,
+      )
+      .get(type, h) as unknown as Record<string, unknown> | undefined;
+    return row ? hydrate(row) : null;
+  };
+
+  const cleanAadhaar = safeTruncate(params.aadhaarNo, 40);
+  if (cleanAadhaar) {
+    const digits12 = extractTwelveDigits(cleanAadhaar) || cleanAadhaar;
+    const matchAadhaar =
+      lookupByIdentifier('aadhaar', digits12) ||
+      lookupByIdentifier('aadhaar_variant', digits12);
+    if (matchAadhaar) return matchAadhaar;
+  }
+
+  const rawRoll = safeTruncate(params.regNo || params.rollNo, 60);
+  if (rawRoll) {
+    const cleanRoll = cleanRollMatch(rawRoll);
+    if (cleanRoll) {
+      const exactRow = db
+        .prepare(
+          `${selectSql}
+             AND (reg_no = ? OR admission_no = ? OR id = ?)
+           LIMIT 1`,
+        )
+        .get(rawRoll, rawRoll, rawRoll) as unknown as Record<string, unknown> | undefined;
+      if (exactRow) return hydrate(exactRow);
+
+      const normRow = db
+        .prepare(
+          `${selectSql}
+             AND (UPPER(REPLACE(COALESCE(reg_no, ''), ' ', '')) = ?
+               OR UPPER(REPLACE(COALESCE(admission_no, ''), ' ', '')) = ?
+               OR UPPER(REPLACE(id, ' ', '')) = ?)
+           LIMIT 1`,
+        )
+        .get(cleanRoll, cleanRoll, cleanRoll) as unknown as Record<string, unknown> | undefined;
+      if (normRow) return hydrate(normRow);
+    }
+
+    const byIdTable =
+      lookupByIdentifier('register_no', rawRoll) ||
+      lookupByIdentifier('fee_counter_roll', rawRoll) ||
+      lookupByIdentifier('admission_no', rawRoll);
+    if (byIdTable) return byIdTable;
+
+    const d12 = extractTwelveDigits(rawRoll);
+    if (d12) {
+      const by12 =
+        lookupByIdentifier('aadhaar', d12) ||
+        lookupByIdentifier('aadhaar_variant', d12);
+      if (by12) return by12;
+    }
+  }
+
+  return null;
+}
+
+function pickNotificationForCounterQuery(
+  studentId: string,
+  requestedNotificationId?: string,
+): ExamNotificationRecord | null {
+  const cleanNotifId = safeTruncate(requestedNotificationId, 100);
+  if (cleanNotifId) {
+    return getExamNotificationById(cleanNotifId);
+  }
+
+  const ackNotifRow = db
+    .prepare(
+      `SELECT ack.notification_id
+       FROM exam_acknowledgements ack
+       INNER JOIN exam_notifications en ON en.id = ack.notification_id
+       WHERE ack.student_id = ? AND en.deleted_at IS NULL AND en.status = 'open'
+       ORDER BY CASE WHEN ack.status = 'Issued' THEN 0 ELSE 1 END, ack.issued_at DESC
+       LIMIT 1`,
+    )
+    .get(studentId) as unknown as { notification_id: string } | undefined;
+  if (ackNotifRow) {
+    const n = getExamNotificationById(String(ackNotifRow.notification_id));
+    if (n) return n;
+  }
+
+  const regNotifRow = db
+    .prepare(
+      `SELECT er.notification_id
+       FROM exam_registrations er
+       INNER JOIN exam_notifications en ON en.id = er.notification_id
+       WHERE er.student_id = ? AND en.deleted_at IS NULL AND en.status = 'open' AND er.status != 'Withdrawn'
+       ORDER BY en.created_at DESC
+       LIMIT 1`,
+    )
+    .get(studentId) as unknown as { notification_id: string } | undefined;
+  if (regNotifRow) {
+    const n = getExamNotificationById(String(regNotifRow.notification_id));
+    if (n) return n;
+  }
+
+  const allActive = getAllExamNotifications('active');
+  return allActive.find((n) => n.status === 'open') || allActive[0] || null;
+}
+
+export function buildCounterAcknowledgementStatus(params: {
+  studentId?: string;
+  rollNo?: string;
+  regNo?: string;
+  aadhaarNo?: string;
+  notificationId?: string;
+}): {
+  ok: boolean;
+  status: 'issued' | 'voided' | 'not_issued' | 'not_found';
+  readyToPrint: boolean;
+  canCounterIssue: boolean;
+  student: CounterResolvedStudent | null;
+  notification: {
+    id: string;
+    reference: string;
+    title: string;
+    sessionLabel: string;
+    status: ExamNotificationStatus;
+    examStartDate: string;
+  } | null;
+  acknowledgement: ExamAcknowledgementRecord | null;
+  voidedAcknowledgement: ExamAcknowledgementRecord | null;
+  candidateSummary: {
+    overallStatus: string;
+    feeDue: number;
+    feePaid: number;
+    balance: number;
+    autoIssueBlockedReason: string;
+    readyToIssueReason: string;
+  } | null;
+} {
+  const canCounterIssue = process.env.COUNTER_CAN_ISSUE_ACK === 'true';
+  const student = resolveStudentForCounterQuery(params);
+  if (!student) {
+    return {
+      ok: true,
+      status: 'not_found',
+      readyToPrint: false,
+      canCounterIssue,
+      student: null,
+      notification: null,
+      acknowledgement: null,
+      voidedAcknowledgement: null,
+      candidateSummary: null,
+    };
+  }
+
+  const notif = pickNotificationForCounterQuery(student.id, params.notificationId);
+  if (!notif) {
+    return {
+      ok: true,
+      status: 'not_found',
+      readyToPrint: false,
+      canCounterIssue,
+      student,
+      notification: null,
+      acknowledgement: null,
+      voidedAcknowledgement: null,
+      candidateSummary: null,
+    };
+  }
+
+  const notifDto = {
+    id: notif.id,
+    reference: notif.reference,
+    title: notif.title,
+    sessionLabel: notif.sessionLabel,
+    status: notif.status,
+    examStartDate: notif.examStartDate,
+  };
+
+  const issuedRow = db
+    .prepare(
+      `SELECT * FROM exam_acknowledgements
+       WHERE notification_id = ? AND student_id = ? AND status = 'Issued'
+       ORDER BY issued_at DESC
+       LIMIT 1`,
+    )
+    .get(notif.id, student.id) as unknown as Record<string, unknown> | undefined;
+  const voidedRow = db
+    .prepare(
+      `SELECT * FROM exam_acknowledgements
+       WHERE notification_id = ? AND student_id = ? AND status = 'Voided' AND COALESCE(hidden_at, '') = ''
+       ORDER BY voided_at DESC, issued_at DESC
+       LIMIT 1`,
+    )
+    .get(notif.id, student.id) as unknown as Record<string, unknown> | undefined;
+
+  const issuedAck = issuedRow ? serializeAcknowledgementRow(issuedRow) : null;
+  if (issuedAck) {
+    issuedAck.rollNo = redactAadhaarInString(issuedAck.rollNo);
+  }
+  const voidedAck = voidedRow ? serializeAcknowledgementRow(voidedRow) : null;
+  if (voidedAck) {
+    voidedAck.rollNo = redactAadhaarInString(voidedAck.rollNo);
+  }
+
+  const comb =
+    buildCombinedCandidatesForStudentIds(notif, [student.id]).find(
+      (c) => c.studentId === student.id,
+    ) || null;
+
+  const status: 'issued' | 'voided' | 'not_issued' = issuedAck
+    ? 'issued'
+    : voidedAck
+      ? 'voided'
+      : 'not_issued';
+
+  return {
+    ok: true,
+    status,
+    readyToPrint: Boolean(issuedAck),
+    canCounterIssue,
+    student,
+    notification: notifDto,
+    acknowledgement: issuedAck,
+    voidedAcknowledgement: voidedAck,
+    candidateSummary: comb
+      ? {
+          overallStatus: comb.overallStatus,
+          feeDue: comb.feeDue,
+          feePaid: comb.feePaid,
+          balance: comb.balance,
+          autoIssueBlockedReason: comb.autoIssueBlockedReason || '',
+          readyToIssueReason: comb.readyToIssueReason || '',
+        }
+      : null,
+  };
+}
+
+function renderCounterAcknowledgementPrintSlip(params: {
+  studentId?: string;
+  rollNo?: string;
+  regNo?: string;
+  aadhaarNo?: string;
+  notificationId?: string;
+}): { statusCode: number; html: string } {
+  const statusData = buildCounterAcknowledgementStatus(params);
+  if (!statusData.student || !statusData.notification || !statusData.acknowledgement) {
+    const reason = !statusData.student
+      ? 'Student record not found.'
+      : !statusData.notification
+        ? 'No exam notification found.'
+        : statusData.voidedAcknowledgement
+          ? `Acknowledgement ${escapeHtml(statusData.voidedAcknowledgement.acknowledgementNo)} is VOIDED (${escapeHtml(statusData.voidedAcknowledgement.voidReason || 'Voided by office')}).`
+          : statusData.candidateSummary?.autoIssueBlockedReason ||
+            'Acknowledgement has not been issued yet for this student.';
+    return {
+      statusCode: 404,
+      html: `<!doctype html><html lang="en"><head><meta charset="utf-8"><title>Acknowledgement Not Available — RGIL Academic Records</title></head><body style="font-family:system-ui,sans-serif;padding:32px;max-width:680px;margin:0 auto;color:#111827;"><h1 style="font-size:18px;margin-bottom:8px;">Acknowledgement Slip Not Ready</h1><p style="color:#4b5563;font-size:14px;">${escapeHtml(reason)}</p></body></html>`,
+    };
+  }
+
+  const ack = statusData.acknowledgement;
+  const student = statusData.student;
+  const notif = statusData.notification;
+  const rollDisplay = redactAadhaarInString(student.regNo || ack.rollNo) || 'Register No: pending';
+  const regSems = ack.regularSummary.map((r) => r.semester);
+  const suppSems = ack.supplementarySummary.map((s) => s.semester);
+  const notifRow = getExamNotificationById(notif.id);
+  const heading = buildExamAcknowledgementHeading({
+    course: student.course,
+    rollNo: student.regNo || ack.rollNo,
+    regularSemesters: regSems,
+    supplementarySemesters: suppSems,
+    notification: {
+      sessionLabel: notif.sessionLabel,
+      examSession: notifRow?.examStartDate || '',
+      title: notif.title,
+      examStartDate: notif.examStartDate,
+    },
+    issuedAt: ack.issuedAt,
+  });
+
+  const regRows = ack.regularSummary
+    .map(
+      (r) =>
+        `<tr><td>Regular Sem ${escapeHtml(r.semester)}</td><td>Rs ${escapeHtml(r.feeDue)}</td><td>Rs ${escapeHtml(r.feePaid)}</td><td>${escapeHtml((r.receiptNos || []).join(', ') || '—')}</td></tr>`,
+    )
+    .join('');
+  const suppRows = ack.supplementarySummary
+    .map(
+      (s) =>
+        `<tr><td>Supplementary Sem ${escapeHtml(s.semester)} (${escapeHtml(s.papers.length)} paper${s.papers.length === 1 ? '' : 's'})</td><td>Rs ${escapeHtml(s.feeDue)}</td><td>Rs ${escapeHtml(s.feePaid)}</td><td>${escapeHtml((s.receiptNos || []).join(', ') || '—')}</td></tr>`,
+    )
+    .join('');
+
+  const html = `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>${escapeHtml(ack.acknowledgementNo)} — RGIL Acknowledgement Slip</title>
+  <style>
+    body{margin:0;padding:20px;background:#fff;color:#111827;font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,sans-serif;}
+    .slip{max-width:740px;margin:0 auto;border:1px solid #1f2937;padding:20px;}
+    .hdr{border-bottom:2px solid #002147;padding-bottom:10px;margin-bottom:14px;display:flex;justify-content:space-between;align-items:flex-start;gap:12px;}
+    .hdr h1{margin:0;font-size:17px;color:#002147;}
+    .hdr p{margin:2px 0 0;font-size:12px;color:#4b5563;}
+    .grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:10px 18px;margin-bottom:16px;font-size:13px;}
+    .lbl{font-size:11px;text-transform:uppercase;color:#6b7280;font-weight:600;}
+    .val{font-weight:600;color:#111827;word-break:break-word;}
+    .mono{font-family:ui-monospace,SFMono-Regular,Menlo,monospace;}
+    table{width:100%;border-collapse:collapse;font-size:13px;margin-bottom:16px;}
+    th,td{border:1px solid #d1d5db;padding:7px 9px;text-align:left;}
+    th{background:#f3f4f6;font-size:11px;text-transform:uppercase;}
+    .ftr{border-top:1px dashed #9ca3af;padding-top:10px;font-size:11px;color:#4b5563;display:flex;justify-content:space-between;}
+    @media print { body{padding:0;} .no-print{display:none;} }
+  </style></head><body>
+    <div class="slip">
+      <div class="hdr">
+        <div>
+          <h1>RGIL Academic Records — Exam Fee Acknowledgement</h1>
+          <p>${escapeHtml(heading)}</p>
+        </div>
+        <div style="text-align:right;">
+          <div class="lbl">Acknowledgement No</div>
+          <div class="val mono">${escapeHtml(ack.acknowledgementNo)}</div>
+        </div>
+      </div>
+      <div class="grid">
+        <div><div class="lbl">Student Name</div><div class="val">${escapeHtml(student.fullName || '—')}</div></div>
+        <div><div class="lbl">Register / Roll No</div><div class="val mono">${escapeHtml(rollDisplay)}</div></div>
+        <div><div class="lbl">Programme / Batch</div><div class="val">${escapeHtml(student.course)}${student.batch ? ` · ${escapeHtml(student.batch)}` : ''}</div></div>
+        <div><div class="lbl">Admission / Aadhaar</div><div class="val mono">${escapeHtml(student.admissionNo || '—')}${student.aadhaarMasked ? ` · ${escapeHtml(student.aadhaarMasked)}` : ''}</div></div>
+        <div><div class="lbl">Total Due / Paid</div><div class="val">Rs ${escapeHtml(ack.totalFeeDue)} / Rs ${escapeHtml(ack.totalFeePaid)}</div></div>
+        <div><div class="lbl">Issued At / By</div><div class="val mono">${escapeHtml(ack.issuedAt)} (${escapeHtml(ack.issuedBy)})</div></div>
+      </div>
+      <table>
+        <thead><tr><th>Component</th><th>Fee Due</th><th>Fee Paid</th><th>Receipts</th></tr></thead>
+        <tbody>${regRows}${suppRows}</tbody>
+      </table>
+      <div class="ftr">
+        <span>Verification Token: <strong class="mono">${escapeHtml(ack.verificationToken || '—')}</strong></span>
+        <span>${ack.isPartial ? `PARTIAL (${escapeHtml(ack.partialReason)})` : 'FULL PAYMENT VERIFIED'}</span>
+      </div>
+    </div>
+  </body></html>`;
+
+  return { statusCode: 200, html };
+}
+
 export function cleanupBbaFromNotifications(): number {
   const rows = db
     .prepare(
@@ -8536,6 +11569,36 @@ export function registerExamNotificationRoutes({
     res.setHeader('Content-Type', 'text/csv; charset=utf-8');
     res.setHeader('Content-Disposition', `attachment; filename="payment-cleanup-report-${report.runId}.csv"`);
     res.send(csv);
+  });
+
+  app.get('/api/exam-notifications/reconcile-preview-all', requireAuth, requirePermission('canView'), (_req: Request, res: Response) => {
+    try {
+      const preview = computeReconcilePreviewAllOpen();
+      res.json({ ok: true, preview });
+    } catch (err) {
+      res.status(400).json({
+        ok: false,
+        error: err instanceof Error ? err.message : 'Unable to preview reconciliation across open notifications.',
+      });
+    }
+  });
+
+  app.post('/api/exam-notifications/reconcile-apply-all', requireAuth, requireAddOrEdit, (req: Request, res: Response) => {
+    const actor = (req as NotificationAuthRequest).authUser!;
+    const body = (req.body || {}) as Record<string, unknown>;
+    try {
+      const out = applyReconcileAllOpenWithBatch({
+        actor,
+        reason: typeof body.reason === 'string' ? body.reason : undefined,
+        ipAddress: extractClientIp(req),
+      });
+      res.json({ ok: true, ...out });
+    } catch (err) {
+      res.status(400).json({
+        ok: false,
+        error: err instanceof Error ? err.message : 'Unable to reconcile open notifications.',
+      });
+    }
   });
 
   app.get('/api/exam-notifications/:id/candidates/:studentId/why', requireAuth, requirePermission('canView'), (req: Request, res: Response) => {
@@ -9412,6 +12475,131 @@ export function registerExamNotificationRoutes({
   );
 
   app.post(
+    '/api/exam-notifications/:id/candidates/:studentId/recalculate-allocations',
+    requireAuth,
+    requireAddOrEdit,
+    (req: Request, res: Response) => {
+      const actor = (req as NotificationAuthRequest).authUser!;
+      const notificationId = safeTruncate(req.params.id, 100);
+      const studentId = safeTruncate(req.params.studentId, 100);
+      try {
+        const payload = recalculateCandidateAllocations({
+          notificationId,
+          studentId,
+          actor,
+          ipAddress: extractClientIp(req),
+        });
+        res.json({ ok: true, ...payload });
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : 'Unable to recalculate student allocations.';
+        const status = msg.startsWith('NOT_FOUND:') ? 404 : msg.startsWith('CONFLICT:') ? 409 : 400;
+        res.status(status).json({
+          ok: false,
+          error: msg.replace(/^(NOT_FOUND|CONFLICT|BAD_REQUEST):\s*/, ''),
+        });
+      }
+    },
+  );
+
+  app.post(
+    '/api/exam-fee-allocations/:id/confirm',
+    requireAuth,
+    requirePermission('canEdit'),
+    (req: Request, res: Response) => {
+      const actor = (req as NotificationAuthRequest).authUser!;
+      const allocationId = safeTruncate(req.params.id, 100);
+      const body = (req.body || {}) as Record<string, unknown>;
+      try {
+        const out = confirmExamFeeAllocation({
+          allocationId,
+          reason: typeof body.reason === 'string' ? body.reason : undefined,
+          actor,
+          ipAddress: extractClientIp(req),
+        });
+        res.json({ ok: true, ...out });
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : 'Unable to confirm fee allocation.';
+        const status = msg.startsWith('NOT_FOUND:') ? 404 : msg.startsWith('CONFLICT:') ? 409 : 400;
+        res.status(status).json({
+          ok: false,
+          error: msg.replace(/^(NOT_FOUND|CONFLICT|BAD_REQUEST):\s*/, ''),
+        });
+      }
+    },
+  );
+
+  app.post(
+    '/api/exam-fee-allocations/:id/change-semester',
+    requireAuth,
+    requirePermission('canEdit'),
+    (req: Request, res: Response) => {
+      const actor = (req as NotificationAuthRequest).authUser!;
+      const allocationId = safeTruncate(req.params.id, 100);
+      const body = (req.body || {}) as Record<string, unknown>;
+      const targetRegistrationId = safeTruncate(body.targetRegistrationId, 100);
+      if (!targetRegistrationId) {
+        res.status(400).json({ ok: false, error: 'targetRegistrationId is required.' });
+        return;
+      }
+      try {
+        const out = changeAllocationSemester({
+          allocationId,
+          targetRegistrationId,
+          reason: typeof body.reason === 'string' ? body.reason : undefined,
+          actor,
+          ipAddress: extractClientIp(req),
+        });
+        res.json({ ok: true, ...out });
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : 'Unable to change allocation semester.';
+        const status = msg.startsWith('NOT_FOUND:') ? 404 : msg.startsWith('CONFLICT:') ? 409 : 400;
+        res.status(status).json({
+          ok: false,
+          error: msg.replace(/^(NOT_FOUND|CONFLICT|BAD_REQUEST):\s*/, ''),
+        });
+      }
+    },
+  );
+
+  app.post(
+    '/api/exam-notifications/:id/candidates/:studentId/apply-surplus',
+    requireAuth,
+    requirePermission('canEdit'),
+    (req: Request, res: Response) => {
+      const actor = (req as NotificationAuthRequest).authUser!;
+      const notificationId = safeTruncate(req.params.id, 100);
+      const studentId = safeTruncate(req.params.studentId, 100);
+      const body = (req.body || {}) as Record<string, unknown>;
+      const sourceFeeId = safeTruncate(body.sourceFeeId, 100);
+      const targetRegistrationId = safeTruncate(body.targetRegistrationId, 100);
+      if (!sourceFeeId || !targetRegistrationId) {
+        res.status(400).json({ ok: false, error: 'sourceFeeId and targetRegistrationId are required.' });
+        return;
+      }
+      try {
+        const out = applyCrossTypeSurplusSuggestion({
+          notificationId,
+          studentId,
+          sourceFeeId,
+          targetRegistrationId,
+          amount: body.amount !== undefined && body.amount !== null ? Number(body.amount) : undefined,
+          reason: typeof body.reason === 'string' ? body.reason : undefined,
+          actor,
+          ipAddress: extractClientIp(req),
+        });
+        res.status(201).json({ ok: true, ...out });
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : 'Unable to apply cross-type surplus balance.';
+        const status = msg.startsWith('NOT_FOUND:') ? 404 : msg.startsWith('CONFLICT:') ? 409 : 400;
+        res.status(status).json({
+          ok: false,
+          error: msg.replace(/^(NOT_FOUND|CONFLICT|BAD_REQUEST):\s*/, ''),
+        });
+      }
+    },
+  );
+
+  app.post(
     '/api/exam-fee-allocations/reconcile-batches/:batchId/undo',
     requireAuth,
     requirePermission('canEdit'),
@@ -9577,6 +12765,51 @@ export function registerExamNotificationRoutes({
     },
   );
 
+  app.get(
+    '/api/exam-notifications/:id/acknowledgements/ready-preview',
+    requireAuth,
+    requirePermission('canView'),
+    (req: Request, res: Response) => {
+      const notificationId = safeTruncate(req.params.id, 100);
+      try {
+        const preview = previewReadyAcknowledgements(notificationId);
+        res.json({ ok: true, preview });
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : 'Unable to preview ready acknowledgements.';
+        const status = msg.startsWith('NOT_FOUND:') ? 404 : 400;
+        res.status(status).json({ ok: false, error: msg.replace(/^(NOT_FOUND|CONFLICT|BAD_REQUEST):\s*/, '') });
+      }
+    },
+  );
+
+  app.post(
+    '/api/exam-notifications/:id/acknowledgements/issue-ready',
+    requireAuth,
+    requireAddOrEdit,
+    (req: Request, res: Response) => {
+      const actor = (req as NotificationAuthRequest).authUser!;
+      const notificationId = safeTruncate(req.params.id, 100);
+      const body = (req.body || {}) as Record<string, unknown>;
+      try {
+        const out = issueReadyAcknowledgements({
+          notificationId,
+          studentIds: Array.isArray(body.studentIds)
+            ? body.studentIds.map((id) => safeTruncate(id, 100)).filter(Boolean)
+            : undefined,
+          confirm: body.confirm === true,
+          reason: typeof body.reason === 'string' ? body.reason : undefined,
+          actor,
+          ipAddress: extractClientIp(req),
+        });
+        res.status(201).json({ ok: true, ...out });
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : 'Unable to batch-issue ready acknowledgements.';
+        const status = msg.startsWith('NOT_FOUND:') ? 404 : msg.startsWith('CONFLICT:') ? 409 : 400;
+        res.status(status).json({ ok: false, error: msg.replace(/^(NOT_FOUND|CONFLICT|BAD_REQUEST):\s*/, '') });
+      }
+    },
+  );
+
   app.post(
     '/api/exam-notifications/:id/acknowledgements/:ackId/void',
     requireAuth,
@@ -9721,6 +12954,131 @@ export function registerExamNotificationRoutes({
         return;
       }
       runHandler();
+    });
+  });
+
+  const runWithCounterKeyOrAuth = (
+    req: Request,
+    res: Response,
+    next: NextFunction,
+    handler: (actor?: { id: string | null; username: string; role: string }) => void,
+  ): void => {
+    if (req.headers['x-api-key'] !== undefined && verifyExamFeeApiKey) {
+      const keyRes = verifyExamFeeApiKey(req);
+      if (!keyRes.ok) {
+        res.status(keyRes.status).json({ ok: false, error: keyRes.error });
+        return;
+      }
+      handler({ id: null, username: 'fee-counter', role: 'system' });
+      return;
+    }
+
+    requireAuth(req, res, (err?: unknown) => {
+      if (err) {
+        next(err);
+        return;
+      }
+      const u = (req as NotificationAuthRequest).authUser;
+      handler(u ? { id: u.id, username: u.username, role: u.role } : undefined);
+    });
+  };
+
+  app.get('/api/exams/acknowledgement/status', (req: Request, res: Response, next: NextFunction) => {
+    runWithCounterKeyOrAuth(req, res, next, () => {
+      res.setHeader('Cache-Control', 'no-store');
+      const studentId = safeTruncate(req.query.student_id ?? req.query.studentId, 100);
+      const rollNo = safeTruncate(req.query.roll_no ?? req.query.rollNo, 60);
+      const regNo = safeTruncate(req.query.reg_no ?? req.query.regNo, 60);
+      const aadhaarNo = safeTruncate(req.query.aadhaar_no ?? req.query.aadhaarNo, 40);
+      const notificationId = safeTruncate(req.query.notification_id ?? req.query.notificationId, 100);
+      if (!studentId && !rollNo && !regNo && !aadhaarNo) {
+        res.status(400).json({
+          ok: false,
+          error: 'At least one student identifier (student_id, roll_no, reg_no, or aadhaar_no) is required.',
+        });
+        return;
+      }
+      const data = buildCounterAcknowledgementStatus({
+        studentId: studentId || undefined,
+        rollNo: rollNo || undefined,
+        regNo: regNo || undefined,
+        aadhaarNo: aadhaarNo || undefined,
+        notificationId: notificationId || undefined,
+      });
+      res.json(data);
+    });
+  });
+
+  app.get('/api/exams/acknowledgement/print', (req: Request, res: Response, next: NextFunction) => {
+    runWithCounterKeyOrAuth(req, res, next, () => {
+      res.setHeader('Cache-Control', 'no-store');
+      res.setHeader('Content-Type', 'text/html; charset=utf-8');
+      res.setHeader('X-Content-Type-Options', 'nosniff');
+      const studentId = safeTruncate(req.query.student_id ?? req.query.studentId, 100);
+      const rollNo = safeTruncate(req.query.roll_no ?? req.query.rollNo, 60);
+      const regNo = safeTruncate(req.query.reg_no ?? req.query.regNo, 60);
+      const aadhaarNo = safeTruncate(req.query.aadhaar_no ?? req.query.aadhaarNo, 40);
+      const notificationId = safeTruncate(req.query.notification_id ?? req.query.notificationId, 100);
+      const { statusCode, html } = renderCounterAcknowledgementPrintSlip({
+        studentId: studentId || undefined,
+        rollNo: rollNo || undefined,
+        regNo: regNo || undefined,
+        aadhaarNo: aadhaarNo || undefined,
+        notificationId: notificationId || undefined,
+      });
+      res.status(statusCode).send(html);
+    });
+  });
+
+  app.post('/api/exams/acknowledgement/issue', (req: Request, res: Response, next: NextFunction) => {
+    runWithCounterKeyOrAuth(req, res, next, (actor) => {
+      res.setHeader('Cache-Control', 'no-store');
+      if (process.env.COUNTER_CAN_ISSUE_ACK !== 'true') {
+        res.status(403).json({
+          ok: false,
+          error: 'Counter acknowledgement issuing is disabled (COUNTER_CAN_ISSUE_ACK is not enabled).',
+        });
+        return;
+      }
+      const body = (req.body || {}) as Record<string, unknown>;
+      const studentIdParam = safeTruncate(body.student_id ?? body.studentId, 100);
+      const rollNo = safeTruncate(body.roll_no ?? body.rollNo, 60);
+      const regNo = safeTruncate(body.reg_no ?? body.regNo, 60);
+      const aadhaarNo = safeTruncate(body.aadhaar_no ?? body.aadhaarNo, 40);
+      const resolved = resolveStudentForCounterQuery({
+        studentId: studentIdParam || undefined,
+        rollNo: rollNo || undefined,
+        regNo: regNo || undefined,
+        aadhaarNo: aadhaarNo || undefined,
+      });
+      if (!resolved) {
+        res.status(404).json({ ok: false, error: 'Active student not found.' });
+        return;
+      }
+      const notifId = safeTruncate(body.notification_id ?? body.notificationId, 100);
+      const notif = pickNotificationForCounterQuery(resolved.id, notifId || undefined);
+      if (!notif) {
+        res.status(404).json({ ok: false, error: 'Exam notification not found.' });
+        return;
+      }
+      try {
+        const acknowledgement = issueNotificationAcknowledgement({
+          notificationId: notif.id,
+          studentId: resolved.id,
+          partial: body.partial === true,
+          reason: typeof body.reason === 'string' ? body.reason : 'Issued via fee counter endpoint',
+          actor: actor || { id: null, username: 'fee-counter', role: 'system' },
+          ipAddress: extractClientIp(req),
+        });
+        res.status(201).json({ ok: true, acknowledgement });
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : 'Unable to issue acknowledgement.';
+        const status = msg.startsWith('NOT_FOUND:') ? 404 : msg.startsWith('CONFLICT:') ? 409 : 400;
+        res.status(status).json({
+          ok: false,
+          error: msg.replace(/^(NOT_FOUND|CONFLICT|BAD_REQUEST):\s*/, ''),
+        });
+      }
     });
   });
 
@@ -10206,6 +13564,15 @@ export function registerExamNotificationRoutes({
         .prepare('SELECT * FROM student_semester_overrides WHERE student_id = ?')
         .get(studentId);
 
+      try {
+        ensureRegistrationsAndAllocateForStudents({
+          studentIds: [studentId],
+          actorUsername: actor.username,
+        });
+      } catch (allocErr) {
+        console.error('[ExamNotifications] Semester override auto-allocate warning:', allocErr);
+      }
+
       writeAuditLog({
         actorId: actor.id,
         actorUsername: actor.username,
@@ -10239,6 +13606,15 @@ export function registerExamNotificationRoutes({
       }
       const reason = safeTruncate((req.body || {}).reason ?? req.query.reason, 250) || 'Override cleared';
       db.prepare('DELETE FROM student_semester_overrides WHERE student_id = ?').run(studentId);
+
+      try {
+        ensureRegistrationsAndAllocateForStudents({
+          studentIds: [studentId],
+          actorUsername: actor.username,
+        });
+      } catch (allocErr) {
+        console.error('[ExamNotifications] Semester override clear auto-allocate warning:', allocErr);
+      }
 
       writeAuditLog({
         actorId: actor.id,

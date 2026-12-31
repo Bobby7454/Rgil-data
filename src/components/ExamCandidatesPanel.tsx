@@ -12,6 +12,7 @@ import type {
   CandidateComponentAttentionFilter,
   CandidateStatusFilterOption,
   CombinedExamCandidate,
+  CrossTypeSurplusSuggestion,
   ExamAcknowledgementRecord,
   ExamCandidateItem,
   ExamNotificationCandidatesResponse,
@@ -27,6 +28,11 @@ import {
 import { ExamAcknowledgementModal } from './ExamAcknowledgementModal';
 import { ExamCandidateDrawer } from './ExamCandidateDrawer';
 import { stripBbaFromText } from '../utils/acknowledgementFormat';
+import {
+  captureWindowScrollAnchor,
+  formatLiveSyncTime,
+  restoreWindowScrollAnchor,
+} from '../utils/liveSync';
 
 interface ExamCandidatesPanelProps {
   selectedNotificationId: string;
@@ -42,6 +48,9 @@ const VALID_STATUS_FILTERS = ['ALL', 'PAID', 'NOT_PAID', 'ACKNOWLEDGED'] as cons
 const VALID_ATTENTION_FILTERS = [
   'ALL',
   'NEEDS_ATTENTION',
+  'ALLOCATION_NEEDS_CONFIRMATION',
+  'SURPLUS_SUGGESTION',
+  'AUTO_ISSUE_BLOCKED',
   'UNALLOCATED_OVERPAID',
   'ACK_CONFLICT',
   'ACK_VOIDED_PAYMENT_MISSING',
@@ -132,6 +141,9 @@ export const ExamCandidatesPanel: React.FC<ExamCandidatesPanelProps> = ({
     batchSemesterProgress,
     hasPermission,
     examFeesLastSynced,
+    liveSyncStatus,
+    liveLastSyncedAt,
+    liveEventSeq,
     getCachedNotificationCandidates,
     fetchNotificationCandidates,
     fetchCandidatePaymentWhy,
@@ -145,6 +157,12 @@ export const ExamCandidatesPanel: React.FC<ExamCandidatesPanelProps> = ({
     deleteStudentArrearAdjustment,
     previewReconcileNotification,
     reconcileNotificationPayments,
+    previewReconcileAllOpen,
+    reconcileAllOpenNotifications,
+    recalculateCandidateAllocations,
+    confirmExamFeeAllocation,
+    changeAllocationSemester,
+    applyCrossTypeSurplusSuggestion,
     undoReconcileBatch,
     issueExamAcknowledgement,
     voidExamAcknowledgement,
@@ -213,8 +231,11 @@ export const ExamCandidatesPanel: React.FC<ExamCandidatesPanelProps> = ({
   const [loading, setLoading] = useState(false);
   const [loadingPreview, setLoadingPreview] = useState(false);
   const [reconciling, setReconciling] = useState(false);
+  const [reconcileScope, setReconcileScope] = useState<'current' | 'all_open'>('current');
   const [reconcilePreview, setReconcilePreview] = useState<ReconcilePreviewResult | null>(null);
   const [reconcileReason, setReconcileReason] = useState('');
+  const [recalculatingStuId, setRecalculatingStuId] = useState<string | null>(null);
+  const [allocationBusyId, setAllocationBusyId] = useState<string | null>(null);
   const [undoModalOpen, setUndoModalOpen] = useState(false);
   const [undoReason, setUndoReason] = useState('');
   const [undoingBatch, setUndoingBatch] = useState(false);
@@ -419,14 +440,17 @@ export const ExamCandidatesPanel: React.FC<ExamCandidatesPanelProps> = ({
     }
   }, [activeNotifId, historyState?.scrollY, isActive, loadCandidates]);
 
-  // Keep candidate fee status synced with live fee-counter pushes without reloading on every tab open
+  // Keep candidate fee status synced with live SSE events (and visible-tab 3s fallback) while preserving scroll and view state
   useEffect(() => {
     if (!activeNotifId || !isActive) return;
     const silentCheck = (minIntervalMs: number) => {
       if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return;
       const now = Date.now();
       if (now - lastRevalidateAtRef.current < minIntervalMs) return;
-      void loadCandidates({ silent: true });
+      const scrollY = captureWindowScrollAnchor();
+      void loadCandidates({ silent: true }).finally(() => {
+        restoreWindowScrollAnchor(scrollY);
+      });
     };
     const onFocus = () => silentCheck(800);
     const onVisibility = () => {
@@ -434,13 +458,23 @@ export const ExamCandidatesPanel: React.FC<ExamCandidatesPanelProps> = ({
     };
     window.addEventListener('focus', onFocus);
     document.addEventListener('visibilitychange', onVisibility);
-    const timer = window.setInterval(() => silentCheck(2800), 3000);
     return () => {
       window.removeEventListener('focus', onFocus);
       document.removeEventListener('visibilitychange', onVisibility);
-      window.clearInterval(timer);
     };
   }, [activeNotifId, examFeesLastSynced, isActive, loadCandidates]);
+
+  useEffect(() => {
+    if (!activeNotifId || !isActive || liveEventSeq <= 0) return;
+    if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return;
+    const timer = window.setTimeout(() => {
+      const scrollY = captureWindowScrollAnchor();
+      void loadCandidates({ silent: true }).finally(() => {
+        restoreWindowScrollAnchor(scrollY);
+      });
+    }, 120);
+    return () => window.clearTimeout(timer);
+  }, [activeNotifId, isActive, liveEventSeq, loadCandidates]);
 
   useEffect(() => {
     let cancelled = false;
@@ -818,11 +852,15 @@ export const ExamCandidatesPanel: React.FC<ExamCandidatesPanelProps> = ({
     persistOpenKeys(new Set());
   };
 
-  const handleOpenReconcilePreview = async () => {
-    if (!activeNotifId) return;
+  const handleOpenReconcilePreview = async (scope: 'current' | 'all_open' = 'current') => {
+    if (scope === 'current' && !activeNotifId) return;
     setLoadingPreview(true);
     try {
-      const preview = await previewReconcileNotification(activeNotifId);
+      const preview =
+        scope === 'all_open'
+          ? await previewReconcileAllOpen()
+          : await previewReconcileNotification(activeNotifId);
+      setReconcileScope(scope);
       setReconcileReason('');
       setReconcilePreview(preview);
     } catch {
@@ -834,16 +872,23 @@ export const ExamCandidatesPanel: React.FC<ExamCandidatesPanelProps> = ({
 
   const handleApplyReconcile = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!activeNotifId) return;
+    if (reconcileScope === 'current' && !activeNotifId) return;
     setReconciling(true);
     try {
-      const resp = await reconcileNotificationPayments(
-        activeNotifId,
-        reconcileReason.trim() || undefined,
-      );
-      setPayload(resp);
-      setReconcilePreview(null);
-      setReconcileReason('');
+      if (reconcileScope === 'all_open') {
+        await reconcileAllOpenNotifications(reconcileReason.trim() || undefined);
+        setReconcilePreview(null);
+        setReconcileReason('');
+        await loadCandidates({ forceRefresh: true });
+      } else {
+        const resp = await reconcileNotificationPayments(
+          activeNotifId,
+          reconcileReason.trim() || undefined,
+        );
+        setPayload(resp);
+        setReconcilePreview(null);
+        setReconcileReason('');
+      }
     } catch {
       // toast handled in context
     } finally {
@@ -1073,6 +1118,74 @@ export const ExamCandidatesPanel: React.FC<ExamCandidatesPanelProps> = ({
       // toast handled in context
     } finally {
       setIssuingAckStuId(null);
+    }
+  };
+
+  const handleRecalculateCandidateAllocations = async (studentId: string) => {
+    if (!activeNotifId || recalculatingStuId) return;
+    setRecalculatingStuId(studentId);
+    try {
+      const resp = await recalculateCandidateAllocations(activeNotifId, studentId);
+      setPayload(resp);
+    } catch {
+      // toast handled in context
+    } finally {
+      setRecalculatingStuId(null);
+    }
+  };
+
+  const handleConfirmAllocation = async (allocationId: string) => {
+    if (allocationBusyId) return;
+    setAllocationBusyId(allocationId);
+    try {
+      const resp = await confirmExamFeeAllocation(allocationId);
+      if (resp.notification?.id === activeNotifId) {
+        setPayload(resp);
+      } else {
+        await loadCandidates({ forceRefresh: true });
+      }
+    } catch {
+      // toast handled in context
+    } finally {
+      setAllocationBusyId(null);
+    }
+  };
+
+  const handleChangeAllocationSemester = async (
+    allocationId: string,
+    targetRegistrationId: string,
+  ) => {
+    if (allocationBusyId) return;
+    setAllocationBusyId(allocationId);
+    try {
+      const resp = await changeAllocationSemester(allocationId, targetRegistrationId);
+      if (resp.notification?.id === activeNotifId) {
+        setPayload(resp);
+      } else {
+        await loadCandidates({ forceRefresh: true });
+      }
+    } catch {
+      // toast handled in context
+    } finally {
+      setAllocationBusyId(null);
+    }
+  };
+
+  const handleApplySurplusSuggestion = async (sugg: CrossTypeSurplusSuggestion) => {
+    if (!activeNotifId || !activeCandId || allocationBusyId) return;
+    const busyKey = `surplus-${sugg.sourceFeeId}-${sugg.targetRegistrationId}`;
+    setAllocationBusyId(busyKey);
+    try {
+      const resp = await applyCrossTypeSurplusSuggestion(activeNotifId, activeCandId, {
+        sourceFeeId: sugg.sourceFeeId,
+        targetRegistrationId: sugg.targetRegistrationId,
+        reason: sugg.message,
+      });
+      setPayload(resp);
+    } catch {
+      // toast handled in context
+    } finally {
+      setAllocationBusyId(null);
     }
   };
 
@@ -1333,6 +1446,38 @@ export const ExamCandidatesPanel: React.FC<ExamCandidatesPanelProps> = ({
             >
               {loading ? 'Refreshing...' : 'Refresh List'}
             </button>
+            <span
+              title={
+                liveSyncStatus === 'live'
+                  ? 'Live event stream connected'
+                  : liveSyncStatus === 'reconnecting'
+                    ? 'Reconnecting live stream (3s fallback active)'
+                    : 'Offline / 3s visible-tab polling fallback'
+              }
+              className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-xs border border-light-outline-variant bg-light-surface-container-low font-label text-label-sm text-light-on-surface tabular-nums"
+            >
+              <span
+                className={`w-2 h-2 rounded-full ${
+                  liveSyncStatus === 'live'
+                    ? 'bg-emerald-600'
+                    : liveSyncStatus === 'reconnecting'
+                      ? 'bg-amber-500 animate-pulse'
+                      : 'bg-slate-400'
+                }`}
+                aria-hidden="true"
+              />
+              <span>
+                {liveSyncStatus === 'live'
+                  ? 'Live'
+                  : liveSyncStatus === 'reconnecting'
+                    ? 'Reconnecting'
+                    : 'Offline'}
+              </span>
+              <span className="text-light-on-surface-variant">·</span>
+              <span className="font-mono text-[11px] text-light-on-surface-variant">
+                Last synced {formatLiveSyncTime(liveLastSyncedAt || examFeesLastSynced)}
+              </span>
+            </span>
             {canAddOrEdit && (
               <>
                 <button
@@ -1404,6 +1549,21 @@ export const ExamCandidatesPanel: React.FC<ExamCandidatesPanelProps> = ({
               {(payload.summary.outOfWindowMatchCount ?? 0) > 0 && (
                 <span className="px-2.5 py-1 rounded-xs bg-amber-50 text-amber-950 border border-amber-400 tabular-nums">
                   Out-of-Window Matches: {payload.summary.outOfWindowMatchCount}
+                </span>
+              )}
+              {(payload.summary.allocationNeedsConfirmationCount ?? 0) > 0 && (
+                <span className="px-2.5 py-1 rounded-xs bg-amber-100 text-amber-950 border border-amber-400 tabular-nums">
+                  Needs Confirmation: {payload.summary.allocationNeedsConfirmationCount}
+                </span>
+              )}
+              {(payload.summary.surplusSuggestionCount ?? 0) > 0 && (
+                <span className="px-2.5 py-1 rounded-xs bg-indigo-50 text-indigo-950 border border-indigo-300 tabular-nums">
+                  Surplus Suggestions: {payload.summary.surplusSuggestionCount}
+                </span>
+              )}
+              {(payload.summary.autoIssueBlockedCount ?? 0) > 0 && (
+                <span className="px-2.5 py-1 rounded-xs bg-amber-50 text-amber-950 border border-amber-400 tabular-nums">
+                  Auto-Issue Blocked: {payload.summary.autoIssueBlockedCount}
                 </span>
               )}
               {(payload.summary.acknowledgementCount ?? 0) > 0 && (
@@ -1532,6 +1692,15 @@ export const ExamCandidatesPanel: React.FC<ExamCandidatesPanelProps> = ({
             >
               <option value="ALL">Show: All Candidates</option>
               <option value="NEEDS_ATTENTION">Show: Needs Attention</option>
+              <option value="ALLOCATION_NEEDS_CONFIRMATION">
+                Allocation Needs Confirmation
+              </option>
+              <option value="SURPLUS_SUGGESTION">
+                Cross-Type Surplus Suggestion
+              </option>
+              <option value="AUTO_ISSUE_BLOCKED">
+                Auto-Issue Blocked
+              </option>
               <option value="UNALLOCATED_OVERPAID">Unallocated / Overpaid</option>
               <option value="ACK_CONFLICT">Issued Ack Conflict</option>
               <option value="ACK_VOIDED_PAYMENT_MISSING">
@@ -2380,6 +2549,59 @@ export const ExamCandidatesPanel: React.FC<ExamCandidatesPanelProps> = ({
                                                           Acknowledgement voided - payment missing
                                                         </span>
                                                       )}
+                                                      {(c.hasAllocationConfirmationNeeded ||
+                                                        comb?.hasAllocationConfirmationNeeded) && (
+                                                        <span
+                                                          title={
+                                                            c.allocationMismatchReason ||
+                                                            comb?.allocationMismatchReason ||
+                                                            'Receipt semester allocation needs staff confirmation.'
+                                                          }
+                                                          className="px-1.5 py-0.5 rounded-xs bg-amber-100 text-amber-950 border border-amber-400 font-label text-[11px]"
+                                                        >
+                                                          Needs Confirmation
+                                                        </span>
+                                                      )}
+                                                      {((comb?.crossTypeSurplusSuggestions?.length ?? 0) > 0 ||
+                                                        (c.crossTypeSurplusSuggestions?.length ?? 0) > 0) && (
+                                                        <span
+                                                          title={
+                                                            comb?.crossTypeSurplusSuggestions?.[0]?.message ||
+                                                            c.crossTypeSurplusSuggestions?.[0]?.message ||
+                                                            'Surplus receipt balance can be applied to another pending component.'
+                                                          }
+                                                          className="px-1.5 py-0.5 rounded-xs bg-indigo-50 text-indigo-950 border border-indigo-300 font-label text-[11px]"
+                                                        >
+                                                          Surplus Suggestion
+                                                        </span>
+                                                      )}
+                                                      {(comb?.autoIssueBlockedReason ||
+                                                        c.autoIssueBlockedReason) && (
+                                                        <span
+                                                          title={
+                                                            comb?.autoIssueBlockedReason ||
+                                                            c.autoIssueBlockedReason
+                                                          }
+                                                          className="px-1.5 py-0.5 rounded-xs bg-amber-50 text-amber-950 border border-amber-400 font-label text-[11px]"
+                                                        >
+                                                          Auto-Issue Blocked
+                                                        </span>
+                                                      )}
+                                                      {!(comb?.acknowledgement) &&
+                                                        !(comb?.autoIssueBlockedReason ||
+                                                          c.autoIssueBlockedReason) &&
+                                                        (comb?.readyToIssueReason ||
+                                                          c.readyToIssueReason) && (
+                                                          <span
+                                                            title={
+                                                              comb?.readyToIssueReason ||
+                                                              c.readyToIssueReason
+                                                            }
+                                                            className="px-1.5 py-0.5 rounded-xs bg-emerald-50 text-emerald-900 border border-emerald-300 font-label text-[11px]"
+                                                          >
+                                                            Ready to Issue
+                                                          </span>
+                                                        )}
                                                     </div>
                                                   </td>
 
@@ -2991,28 +3213,61 @@ export const ExamCandidatesPanel: React.FC<ExamCandidatesPanelProps> = ({
             onSubmit={handleApplyReconcile}
             className="w-full max-w-4xl max-h-[90vh] overflow-y-auto rounded-sm bg-light-surface-container-lowest border border-light-outline-variant p-5 flex flex-col gap-4"
           >
-            <div className="flex items-start justify-between border-b border-light-outline-variant pb-3">
+            <div className="flex flex-wrap items-start justify-between border-b border-light-outline-variant pb-3 gap-3">
               <div>
                 <h3 className="font-title text-title-md text-light-primary">
                   Reconcile Fee Receipts Preview
                 </h3>
                 <p className="font-body text-body-sm text-light-on-surface-variant">
-                  {reconcilePreview.notificationTitle} · Payment Window:{' '}
-                  {reconcilePreview.isWindowConfigured
-                    ? `${reconcilePreview.applyFrom} → ${reconcilePreview.windowEndDate}`
-                    : 'Not configured (Set Apply From — all auto allocations would unlink)'}
+                  {reconcilePreview.notificationTitle}
+                  {reconcileScope === 'current' && (
+                    <>
+                      {' '}· Payment Window:{' '}
+                      {reconcilePreview.isWindowConfigured
+                        ? `${reconcilePreview.applyFrom} → ${reconcilePreview.windowEndDate}`
+                        : 'Not configured (Set Apply From — all auto allocations would unlink)'}
+                    </>
+                  )}
                 </p>
               </div>
-              <button
-                type="button"
-                onClick={() => setReconcilePreview(null)}
-                className="text-light-on-surface-variant hover:text-light-on-surface cursor-pointer"
-              >
-                <span className="material-symbols-outlined">close</span>
-              </button>
+              <div className="flex items-center gap-2">
+                <div className="inline-flex rounded-sm border border-light-outline-variant bg-light-surface-container-low p-0.5 text-xs">
+                  <button
+                    type="button"
+                    disabled={loadingPreview || reconciling}
+                    onClick={() => void handleOpenReconcilePreview('current')}
+                    className={`px-2.5 py-1 rounded-xs font-label cursor-pointer ${
+                      reconcileScope === 'current'
+                        ? 'bg-light-primary text-light-on-primary'
+                        : 'text-light-on-surface-variant hover:text-light-on-surface'
+                    }`}
+                  >
+                    Current Notification
+                  </button>
+                  <button
+                    type="button"
+                    disabled={loadingPreview || reconciling}
+                    onClick={() => void handleOpenReconcilePreview('all_open')}
+                    className={`px-2.5 py-1 rounded-xs font-label cursor-pointer ${
+                      reconcileScope === 'all_open'
+                        ? 'bg-light-primary text-light-on-primary'
+                        : 'text-light-on-surface-variant hover:text-light-on-surface'
+                    }`}
+                  >
+                    All Open Notifications
+                  </button>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setReconcilePreview(null)}
+                  className="text-light-on-surface-variant hover:text-light-on-surface cursor-pointer"
+                >
+                  <span className="material-symbols-outlined">close</span>
+                </button>
+              </div>
             </div>
 
-            {!reconcilePreview.isWindowConfigured && (
+            {reconcileScope === 'current' && !reconcilePreview.isWindowConfigured && (
               <div
                 role="alert"
                 className="px-3 py-2 rounded-xs bg-amber-50 border border-amber-400 font-body text-body-sm text-amber-950"
@@ -3105,6 +3360,26 @@ export const ExamCandidatesPanel: React.FC<ExamCandidatesPanelProps> = ({
                 </div>
               </div>
             )}
+
+            {/* Protected Active Issued Acknowledgements */}
+            {reconcilePreview.protectedIssuedAckStudents &&
+              reconcilePreview.protectedIssuedAckStudents.length > 0 && (
+                <div className="p-3 rounded-xs bg-emerald-50 border border-emerald-300 flex flex-col gap-1.5">
+                  <div className="font-label text-label-md text-emerald-950">
+                    Protected Issued Acknowledgements ({reconcilePreview.protectedIssuedAckStudents.length}) — Skipped During Reconcile
+                  </div>
+                  <div className="flex flex-wrap gap-1.5 text-xs font-body text-emerald-900">
+                    {reconcilePreview.protectedIssuedAckStudents.map((st) => (
+                      <span
+                        key={st.studentId}
+                        className="px-2 py-0.5 rounded-xs bg-white border border-emerald-300 font-mono"
+                      >
+                        {st.rollNo || st.fullName} ({st.acknowledgementNo})
+                      </span>
+                    ))}
+                  </div>
+                </div>
+              )}
 
             {/* Affected Receipts Table */}
             {reconcilePreview.affectedReceipts.length > 0 && (
@@ -3229,10 +3504,10 @@ export const ExamCandidatesPanel: React.FC<ExamCandidatesPanelProps> = ({
                 disabled={
                   reconciling ||
                   !reconcilePreview.hasChanges ||
-                  payload?.notification.status === 'closed'
+                  (reconcileScope === 'current' && payload?.notification.status === 'closed')
                 }
                 title={
-                  payload?.notification.status === 'closed'
+                  reconcileScope === 'current' && payload?.notification.status === 'closed'
                     ? 'Closed notifications have frozen allocations'
                     : !reconcilePreview.hasChanges
                       ? 'No changes to apply'
@@ -3557,6 +3832,7 @@ export const ExamCandidatesPanel: React.FC<ExamCandidatesPanelProps> = ({
             : ''
         }
         canAddOrEdit={canAddOrEdit}
+        canEdit={canEdit}
         issuingAck={Boolean(activeCandId && issuingAckStuId === activeCandId)}
         suppressKeyboard={Boolean(
           !isActive ||
@@ -3596,6 +3872,13 @@ export const ExamCandidatesPanel: React.FC<ExamCandidatesPanelProps> = ({
           })
         }
         fetchWhy={fetchCandidatePaymentWhy}
+        onRecalculateAllocations={handleRecalculateCandidateAllocations}
+        recalculatingAllocations={Boolean(activeCandId && recalculatingStuId === activeCandId)}
+        onConfirmAllocation={handleConfirmAllocation}
+        onChangeAllocationSemester={handleChangeAllocationSemester}
+        onApplySurplusSuggestion={handleApplySurplusSuggestion}
+        allocationBusyId={allocationBusyId}
+        liveRefreshKey={liveEventSeq}
       />
     </div>
   );

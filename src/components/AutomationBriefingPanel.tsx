@@ -17,6 +17,11 @@ import type {
   DailySummaryReport,
   NeedsAttentionFeedPayload,
 } from '../types/academic';
+import {
+  captureWindowScrollAnchor,
+  formatLiveSyncTime,
+  restoreWindowScrollAnchor,
+} from '../utils/liveSync';
 
 function formatInr(amount: number): string {
   return `₹${Number(amount || 0).toLocaleString('en-IN', {
@@ -60,6 +65,11 @@ export const AutomationBriefingPanel: React.FC = () => {
     fetchAutomationSettings,
     saveAutomationSettings,
     fetchNeedsAttentionFeed,
+    liveSyncStatus,
+    liveLastSyncedAt,
+    liveEventSeq,
+    examFeeDiagnostics,
+    fetchExamFeeDiagnostics,
     showToast,
   } = useRecords();
 
@@ -72,6 +82,8 @@ export const AutomationBriefingPanel: React.FC = () => {
     autoLinkFeesOnStudentSave: true,
     autoSyncStaleClassifications: true,
     dailySummaryEnabled: true,
+    autoIssueAckWhenPaid: true,
+    autoIssueAckEnabledSince: undefined,
     walkinExactNameThreshold: 0.7,
     walkinConflictNameThreshold: 0.5,
     walkinTypoNameThreshold: 0.9,
@@ -101,6 +113,7 @@ export const AutomationBriefingPanel: React.FC = () => {
           fetchAutomationRuns(30),
           fetchAutomationSettings(),
           fetchNeedsAttentionFeed().catch(() => null),
+          fetchExamFeeDiagnostics(),
         ]);
         setSummary(sum);
         setRuns(runList);
@@ -123,14 +136,41 @@ export const AutomationBriefingPanel: React.FC = () => {
       fetchAutomationRuns,
       fetchAutomationSettings,
       fetchDailySummary,
+      fetchExamFeeDiagnostics,
       fetchNeedsAttentionFeed,
       showToast,
     ],
   );
 
+  const refreshSilently = useCallback(async () => {
+    const scrollY = captureWindowScrollAnchor();
+    try {
+      const [sum, runList, feed] = await Promise.all([
+        fetchDailySummary(false).catch(() => null),
+        fetchAutomationRuns(30).catch(() => null),
+        fetchNeedsAttentionFeed().catch(() => null),
+        fetchExamFeeDiagnostics(),
+      ]);
+      if (sum) setSummary(sum);
+      if (runList) setRuns(runList);
+      if (feed) setNeedsAttention(feed);
+    } finally {
+      restoreWindowScrollAnchor(scrollY);
+    }
+  }, [fetchAutomationRuns, fetchDailySummary, fetchExamFeeDiagnostics, fetchNeedsAttentionFeed]);
+
   useEffect(() => {
     void loadAll(false);
   }, [loadAll]);
+
+  useEffect(() => {
+    if (liveEventSeq <= 0) return;
+    if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return;
+    const timer = window.setTimeout(() => {
+      void refreshSilently();
+    }, 150);
+    return () => window.clearTimeout(timer);
+  }, [liveEventSeq, refreshSilently]);
 
   const handleRunAutoCheck = async () => {
     if (!canEdit || busyCheck) return;
@@ -148,7 +188,11 @@ export const AutomationBriefingPanel: React.FC = () => {
   };
 
   const handleTogglePref = async (
-    key: 'autoLinkFeesOnStudentSave' | 'autoSyncStaleClassifications' | 'dailySummaryEnabled',
+    key:
+      | 'autoLinkFeesOnStudentSave'
+      | 'autoSyncStaleClassifications'
+      | 'dailySummaryEnabled'
+      | 'autoIssueAckWhenPaid',
   ) => {
     if (!canEdit) return;
     const next = { ...prefs, [key]: !prefs[key] };
@@ -236,7 +280,7 @@ export const AutomationBriefingPanel: React.FC = () => {
       {/* Top Action Bar */}
       <section className="bg-light-surface-container-lowest border border-light-outline-variant rounded p-4 flex flex-col lg:flex-row lg:items-center justify-between gap-4">
         <div>
-          <div className="flex items-center gap-2">
+          <div className="flex flex-wrap items-center gap-2">
             <h2 className="font-title text-title-md text-light-on-surface">
               Daily Office Briefing ({summary ? formatIsoDate(summary.summaryDate) : 'Today'})
             </h2>
@@ -245,6 +289,29 @@ export const AutomationBriefingPanel: React.FC = () => {
                 Updated {formatDateTimeShort(summary.generatedAt)}
               </span>
             )}
+            <span className="inline-flex items-center gap-1.5 px-2 py-0.5 rounded-xs border border-light-outline-variant bg-light-surface-container-low font-label text-[11px] text-light-on-surface tabular-nums">
+              <span
+                className={`w-2 h-2 rounded-full ${
+                  liveSyncStatus === 'live'
+                    ? 'bg-emerald-600'
+                    : liveSyncStatus === 'reconnecting'
+                      ? 'bg-amber-500 animate-pulse'
+                      : 'bg-slate-400'
+                }`}
+                aria-hidden="true"
+              />
+              <span>
+                {liveSyncStatus === 'live'
+                  ? 'Live'
+                  : liveSyncStatus === 'reconnecting'
+                    ? 'Reconnecting'
+                    : 'Offline'}
+              </span>
+              <span className="text-light-on-surface-variant">·</span>
+              <span className="font-mono text-light-on-surface-variant">
+                Last synced {formatLiveSyncTime(liveLastSyncedAt || summary?.generatedAt)}
+              </span>
+            </span>
           </div>
           <p className="font-body text-body-sm text-light-on-surface-variant mt-0.5">
             Fee counter sync, 15-day revaluation windows, data alerts, and reversible automatic actions.
@@ -377,9 +444,16 @@ export const AutomationBriefingPanel: React.FC = () => {
                 </div>
               </div>
 
-              <p className="text-[11px] text-light-on-surface-variant">
-                Last receipt sync: {formatDateTimeShort(summary.feeCounter.lastSyncedAt)}
-              </p>
+              <div className="space-y-1">
+                <p className="text-[11px] text-light-on-surface-variant">
+                  Last receipt sync: {formatDateTimeShort(summary.feeCounter.lastSyncedAt)}
+                </p>
+                <p className="text-[11px] font-mono text-light-on-surface-variant tabular-nums">
+                  {examFeeDiagnostics && examFeeDiagnostics.sampleCount > 0
+                    ? `Push timing: last ${examFeeDiagnostics.lastPushMs} ms (${examFeeDiagnostics.lastPushItems} item${examFeeDiagnostics.lastPushItems === 1 ? '' : 's'}) · avg ${examFeeDiagnostics.avgPushMs} ms · p95 ${examFeeDiagnostics.p95PushMs} ms`
+                    : 'Push timing: awaiting live fee counter push'}
+                </p>
+              </div>
             </section>
 
             {/* 2. Exams & 15-Day Revaluation Deadlines */}
@@ -943,6 +1017,20 @@ export const AutomationBriefingPanel: React.FC = () => {
                 onChange={() => void handleTogglePref('dailySummaryEnabled')}
               />
               <span>Daily summary refresh</span>
+            </label>
+            <label className="inline-flex items-center gap-2 cursor-pointer">
+              <input
+                type="checkbox"
+                disabled={!canEdit}
+                checked={prefs.autoIssueAckWhenPaid !== false}
+                onChange={() => void handleTogglePref('autoIssueAckWhenPaid')}
+              />
+              <span>
+                Auto-issue combined acknowledgement when fully paid
+                {prefs.autoIssueAckEnabledSince && prefs.autoIssueAckWhenPaid !== false
+                  ? ` (since ${formatDateTimeShort(prefs.autoIssueAckEnabledSince)})`
+                  : ''}
+              </span>
             </label>
           </div>
         </div>

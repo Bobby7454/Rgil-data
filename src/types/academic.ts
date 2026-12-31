@@ -455,6 +455,22 @@ export interface CandidateAllocatedReceiptItem {
   amount: number;
   allocatedAmount: number;
   matchMode: 'auto' | 'manual';
+  needsConfirmation?: boolean;
+  confirmationReason?: string;
+  confirmedBy?: string;
+  confirmedAt?: string;
+}
+
+export interface CrossTypeSurplusSuggestion {
+  sourceFeeId: string;
+  sourceReceiptNo: string;
+  sourceKind: 'Regular' | 'Supplementary';
+  surplusAmount: number;
+  targetRegistrationId: string;
+  targetKind: 'Regular' | 'Supplementary';
+  targetSemester: number;
+  targetDue: number;
+  message: string;
 }
 
 export interface ExamFeeRecord {
@@ -465,6 +481,7 @@ export interface ExamFeeRecord {
   academicYear: string; // e.g. 2026-27
   feeHead: ExamFeeHead;
   feeType: ExamFeeType;
+  feeTypeNote?: string;
   amount: number;
   paymentMode: string;
   paymentRef: string;
@@ -806,6 +823,9 @@ export type ComponentPendingBadge =
 export type CandidateComponentAttentionFilter =
   | 'ALL'
   | 'NEEDS_ATTENTION'
+  | 'ALLOCATION_NEEDS_CONFIRMATION'
+  | 'SURPLUS_SUGGESTION'
+  | 'AUTO_ISSUE_BLOCKED'
   | 'REGULAR_PAID_SUPP_PENDING'
   | 'SUPP_PAID_REGULAR_PENDING'
   | 'NEEDS_VERIFICATION'
@@ -1015,6 +1035,11 @@ export interface ExamCandidateItem {
   ackConflictReason?: string;
   hasVoidedAckMissingPayment?: boolean;
   hasOutOfWindowMatch?: boolean;
+  hasAllocationConfirmationNeeded?: boolean;
+  allocationMismatchReason?: string;
+  crossTypeSurplusSuggestions?: CrossTypeSurplusSuggestion[];
+  autoIssueBlockedReason?: string;
+  readyToIssueReason?: string;
   needsAttentionReasons?: string[];
 }
 
@@ -1153,6 +1178,11 @@ export interface CombinedExamCandidate {
   ackConflictReason?: string;
   hasVoidedAckMissingPayment?: boolean;
   hasOutOfWindowMatch?: boolean;
+  hasAllocationConfirmationNeeded?: boolean;
+  allocationMismatchReason?: string;
+  crossTypeSurplusSuggestions?: CrossTypeSurplusSuggestion[];
+  autoIssueBlockedReason?: string;
+  readyToIssueReason?: string;
   needsAttentionReasons?: string[];
   acknowledgement: ExamAcknowledgementRecord | null;
   voidedAcknowledgement?: ExamAcknowledgementRecord | null;
@@ -1324,10 +1354,36 @@ export interface ReconcilePreviewResult {
   studentsNotPaidToPaid: number;
   studentsFeeReduced: number;
   issuedAckConflictsCount: number;
+  protectedIssuedAckStudents?: Array<{
+    studentId: string;
+    rollNo: string;
+    fullName: string;
+    acknowledgementNo: string;
+  }>;
   summaryLines: string[];
   affectedReceipts: ReconcileAffectedReceiptItem[];
   affectedStudents: ReconcileAffectedStudentItem[];
   issuedAckConflicts: ReconcileIssuedAckConflict[];
+}
+
+export interface ReadyAckPreviewItem {
+  studentId: string;
+  regNo: string;
+  fullName: string;
+  course: string;
+  batch: string;
+  feeDue: number;
+  feePaid: number;
+  reason: string;
+  completedAt: string;
+  isReissueFromVoided: boolean;
+}
+
+export interface ReadyAckPreviewResult {
+  notificationId: string;
+  notificationTitle: string;
+  readyCount: number;
+  items: ReadyAckPreviewItem[];
 }
 
 export interface ReconcileBatchSummary {
@@ -1384,6 +1440,9 @@ export interface ExamNotificationCandidatesResponse {
     voidedAckMissingPaymentCount?: number;
     hiddenAcknowledgementCount?: number;
     outOfWindowMatchCount?: number;
+    allocationNeedsConfirmationCount?: number;
+    surplusSuggestionCount?: number;
+    autoIssueBlockedCount?: number;
   };
 }
 
@@ -1667,6 +1726,8 @@ export interface AutomationPrefsConfig {
   autoLinkFeesOnStudentSave: boolean;
   autoSyncStaleClassifications: boolean;
   dailySummaryEnabled: boolean;
+  autoIssueAckWhenPaid?: boolean;
+  autoIssueAckEnabledSince?: string;
   autoLinkNameThreshold?: number;
   walkinExactNameThreshold?: number;
   walkinConflictNameThreshold?: number;
@@ -1918,6 +1979,16 @@ export interface ExamFeePushItemResult {
   fee_head: string;
   status: ExamFeePushStatus;
   reason: string;
+  fee_type_note?: string;
+}
+
+export interface ExamFeePushDiagnostics {
+  lastPushMs: number | null;
+  avgPushMs: number | null;
+  p95PushMs: number | null;
+  sampleCount: number;
+  lastPushAt: string | null;
+  lastPushItems: number;
 }
 
 export type RegNoMappingStatus =

@@ -27,6 +27,8 @@ const DEFAULT_AUTOMATION_PREFS: AutomationPrefsConfig = {
   autoLinkFeesOnStudentSave: true,
   autoSyncStaleClassifications: true,
   dailySummaryEnabled: true,
+  autoIssueAckWhenPaid: true,
+  autoIssueAckEnabledSince: '',
   autoLinkNameThreshold: 0.85,
   walkinExactNameThreshold: 0.7,
   walkinConflictNameThreshold: 0.5,
@@ -120,6 +122,13 @@ function sanitizePrefs(raw: Partial<AutomationPrefsConfig> | undefined): Automat
     ? Math.max(1, Math.min(90, Math.round(rawWalkinDays)))
     : DEFAULT_AUTOMATION_PREFS.unmatchedWalkinMaxDays ?? 3;
 
+  const enabledSinceRaw =
+    typeof raw?.autoIssueAckEnabledSince === 'string'
+      ? raw.autoIssueAckEnabledSince.trim()
+      : '';
+  const autoIssueAckEnabledSince =
+    enabledSinceRaw && Number.isFinite(Date.parse(enabledSinceRaw)) ? enabledSinceRaw : '';
+
   return {
     autoLinkFeesOnStudentSave:
       typeof raw?.autoLinkFeesOnStudentSave === 'boolean'
@@ -133,6 +142,11 @@ function sanitizePrefs(raw: Partial<AutomationPrefsConfig> | undefined): Automat
       typeof raw?.dailySummaryEnabled === 'boolean'
         ? raw.dailySummaryEnabled
         : DEFAULT_AUTOMATION_PREFS.dailySummaryEnabled,
+    autoIssueAckWhenPaid:
+      typeof raw?.autoIssueAckWhenPaid === 'boolean'
+        ? raw.autoIssueAckWhenPaid
+        : DEFAULT_AUTOMATION_PREFS.autoIssueAckWhenPaid,
+    autoIssueAckEnabledSince: autoIssueAckEnabledSince || undefined,
     autoLinkNameThreshold,
     walkinExactNameThreshold,
     walkinConflictNameThreshold,
@@ -219,12 +233,22 @@ export function updateAutomationSettings(params: {
   ipAddress?: string | null;
 }): AutomationSettingsPayload {
   const current = getAutomationSettings();
+  const nowIso = new Date().toISOString();
   const nextPrefs = params.prefs ? sanitizePrefs({ ...current.prefs, ...params.prefs }) : current.prefs;
+  if (params.prefs && typeof params.prefs.autoIssueAckWhenPaid === 'boolean') {
+    const wasEnabled = current.prefs.autoIssueAckWhenPaid !== false;
+    const nowEnabled = nextPrefs.autoIssueAckWhenPaid !== false;
+    if (!wasEnabled && nowEnabled) {
+      nextPrefs.autoIssueAckEnabledSince = nowIso;
+    } else if (nowEnabled && !nextPrefs.autoIssueAckEnabledSince && !params.prefs.autoIssueAckEnabledSince) {
+      nextPrefs.autoIssueAckEnabledSince = nowIso;
+    }
+  } else if (nextPrefs.autoIssueAckWhenPaid !== false && !nextPrefs.autoIssueAckEnabledSince) {
+    nextPrefs.autoIssueAckEnabledSince = current.prefs.autoIssueAckEnabledSince || nowIso;
+  }
   const nextRules = params.scholarshipRules
     ? sanitizeScholarshipRules({ ...current.scholarshipRules, ...params.scholarshipRules })
     : current.scholarshipRules;
-
-  const nowIso = new Date().toISOString();
   runInTransaction(() => {
     const upsert = db.prepare(`
       INSERT INTO automation_settings (key, value_json, updated_by, updated_at)

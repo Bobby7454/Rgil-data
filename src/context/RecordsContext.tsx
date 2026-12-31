@@ -49,6 +49,7 @@ import type {
   ExamAcknowledgementRecord,
   ExamFeeDeletePreview,
   ExamFeeDeleteResult,
+  ExamFeePushDiagnostics,
   ExamFeeRecord,
   ExamFeeRestoreResult,
   ExamLateFeeTier,
@@ -78,6 +79,7 @@ import type {
   ReadmissionCorrectionInput,
   ReadmissionCorrectionRecord,
   ReadmissionHistoryRecord,
+  ReadyAckPreviewResult,
   ReconcilePreviewResult,
   RegNoMappingBatchRecord,
   RegNoMappingPreviewResult,
@@ -116,6 +118,11 @@ import {
 } from '../utils/navigationState';
 import { mapStudentSpreadsheetRows } from '../utils/spreadsheet';
 import { makeId } from '../utils/id';
+import {
+  shouldPollOnFallback,
+  type ExamLiveEventMessage,
+  type LiveSyncConnectionStatus,
+} from '../utils/liveSync';
 
 export interface ReadmissionApplyItem {
   existingStudentId?: string;
@@ -272,6 +279,12 @@ interface RecordsContextValue {
   examFees: ExamFeeRecord[];
   examFeesLastSynced: string | null;
   examFeesError: string | null;
+  liveSyncStatus: LiveSyncConnectionStatus;
+  liveLastSyncedAt: string | null;
+  liveEventSeq: number;
+  lastLiveEvent: ExamLiveEventMessage | null;
+  examFeeDiagnostics: ExamFeePushDiagnostics | null;
+  fetchExamFeeDiagnostics: () => Promise<ExamFeePushDiagnostics | null>;
   refreshExamFees: () => Promise<void>;
   fetchExamFeesLedger: (includeDeleted?: boolean) => Promise<{
     items: ExamFeeRecord[];
@@ -654,6 +667,40 @@ interface RecordsContextValue {
       preview?: ReconcilePreviewResult;
     }
   >;
+  previewReconcileAllOpen: () => Promise<
+    ReconcilePreviewResult & { byNotification: ReconcilePreviewResult[] }
+  >;
+  reconcileAllOpenNotifications: (
+    reason?: string,
+  ) => Promise<{
+    batchIds: string[];
+    results: Array<{ notificationId: string; notificationTitle: string; batchId: string | null }>;
+    preview: ReconcilePreviewResult & { byNotification: ReconcilePreviewResult[] };
+  }>;
+  recalculateCandidateAllocations: (
+    notificationId: string,
+    studentId: string,
+  ) => Promise<ExamNotificationCandidatesResponse>;
+  confirmExamFeeAllocation: (
+    allocationId: string,
+    reason?: string,
+  ) => Promise<{ allocation: Record<string, unknown> } & ExamNotificationCandidatesResponse>;
+  changeAllocationSemester: (
+    allocationId: string,
+    targetRegistrationId: string,
+    reason?: string,
+  ) => Promise<{ allocation: Record<string, unknown> } & ExamNotificationCandidatesResponse>;
+  applyCrossTypeSurplusSuggestion: (
+    notificationId: string,
+    studentId: string,
+    input: { sourceFeeId: string; targetRegistrationId: string; amount?: number; reason?: string },
+  ) => Promise<
+    {
+      allocation: Record<string, unknown>;
+      registrationStatus: string;
+      feePaid: number;
+    } & ExamNotificationCandidatesResponse
+  >;
   undoReconcileBatch: (
     batchId: string,
     reason?: string,
@@ -684,6 +731,16 @@ interface RecordsContextValue {
       confirmClosedAdjustment?: boolean;
     },
   ) => Promise<void>;
+  previewReadyAcknowledgements: (notificationId: string) => Promise<ReadyAckPreviewResult>;
+  issueReadyAcknowledgements: (
+    notificationId: string,
+    input: { studentIds?: string[]; confirm: boolean; reason?: string },
+  ) => Promise<
+    {
+      issuedCount: number;
+      issuedAcknowledgements: ExamAcknowledgementRecord[];
+    } & ExamNotificationCandidatesResponse
+  >;
   issueExamAcknowledgement: (
     notificationId: string,
     input: { studentId: string; partial?: boolean; reason?: string; replacesAckId?: string },
@@ -1240,6 +1297,14 @@ export const RecordsProvider: React.FC<{ children: React.ReactNode }> = ({ child
   const [examFees, setExamFees] = useState<ExamFeeRecord[]>([]);
   const [examFeesLastSynced, setExamFeesLastSynced] = useState<string | null>(null);
   const [examFeesError, setExamFeesError] = useState<string | null>(null);
+  const [liveSyncStatus, setLiveSyncStatus] = useState<LiveSyncConnectionStatus>('offline');
+  const [liveLastSyncedAt, setLiveLastSyncedAt] = useState<string | null>(null);
+  const [liveEventSeq, setLiveEventSeq] = useState<number>(0);
+  const [lastLiveEvent, setLastLiveEvent] = useState<ExamLiveEventMessage | null>(null);
+  const [examFeeDiagnostics, setExamFeeDiagnostics] = useState<ExamFeePushDiagnostics | null>(null);
+  const hadLiveErrorRef = useRef<boolean>(false);
+  const liveSyncStatusRef = useRef<LiveSyncConnectionStatus>('offline');
+  liveSyncStatusRef.current = liveSyncStatus;
   const [aknuJob, setAknuJob] = useState<AknuBatchJobStatus | null>(null);
   const candidatesCacheRef = useRef<Map<string, ExamNotificationCandidatesResponse>>(new Map());
   const candidatesInFlightRef = useRef<Map<string, Promise<ExamNotificationCandidatesResponse>>>(
@@ -1419,6 +1484,12 @@ export const RecordsProvider: React.FC<{ children: React.ReactNode }> = ({ child
     setExamFees([]);
     setExamFeesLastSynced(null);
     setExamFeesError(null);
+    setLiveSyncStatus('offline');
+    setLiveLastSyncedAt(null);
+    setLiveEventSeq(0);
+    setLastLiveEvent(null);
+    setExamFeeDiagnostics(null);
+    hadLiveErrorRef.current = false;
     setAknuJob(null);
     candidatesCacheRef.current.clear();
     candidatesInFlightRef.current.clear();
@@ -1600,6 +1671,91 @@ export const RecordsProvider: React.FC<{ children: React.ReactNode }> = ({ child
       cancelled = true;
     };
   }, [loadWorkspaceData]);
+
+  // Subscribe to zero-PII SSE exam live-events with automatic visible-tab 3s polling fallback
+  useEffect(() => {
+    if (!user || (!user.permissions?.canView && user.role !== 'super_admin')) {
+      setLiveSyncStatus('offline');
+      return;
+    }
+    if (typeof window === 'undefined') return;
+
+    let es: EventSource | null = null;
+    if (typeof window.EventSource !== 'undefined') {
+      try {
+        es = new window.EventSource('/api/exams/live-events', { withCredentials: true });
+        es.addEventListener('connected', (evt) => {
+          const nowIso = new Date().toISOString();
+          setLiveSyncStatus('live');
+          setLiveLastSyncedAt(nowIso);
+          if (hadLiveErrorRef.current) {
+            hadLiveErrorRef.current = false;
+            setLiveEventSeq((s) => s + 1);
+          } else {
+            try {
+              const data = JSON.parse((evt as MessageEvent).data || '{}') as { seq?: number };
+              if (typeof data.seq === 'number' && data.seq > 0) {
+                // Keep initial connection non-intrusive; connected timestamp updated above
+              }
+            } catch {
+              // ignore malformed keepalive
+            }
+          }
+        });
+        es.addEventListener('exam_update', (evt) => {
+          try {
+            const parsed = JSON.parse((evt as MessageEvent).data || '{}') as ExamLiveEventMessage;
+            const ts = parsed.timestamp || new Date().toISOString();
+            setLiveSyncStatus('live');
+            setLiveLastSyncedAt(ts);
+            setLastLiveEvent(parsed);
+            setLiveEventSeq((s) => s + 1);
+          } catch {
+            setLiveSyncStatus('live');
+            setLiveLastSyncedAt(new Date().toISOString());
+            setLiveEventSeq((s) => s + 1);
+          }
+        });
+        es.onerror = () => {
+          hadLiveErrorRef.current = true;
+          setLiveSyncStatus((prev) => (prev === 'live' ? 'reconnecting' : 'offline'));
+        };
+      } catch {
+        setLiveSyncStatus('offline');
+      }
+    } else {
+      setLiveSyncStatus('offline');
+    }
+
+    const triggerFallbackPoll = () => {
+      const isVisible =
+        typeof document === 'undefined' ? true : document.visibilityState === 'visible';
+      if (shouldPollOnFallback({ status: liveSyncStatusRef.current, isVisible })) {
+        setLiveLastSyncedAt(new Date().toISOString());
+        setLiveEventSeq((s) => s + 1);
+      }
+    };
+
+    const onVisibilityChange = () => {
+      if (typeof document !== 'undefined' && document.visibilityState === 'visible') {
+        triggerFallbackPoll();
+      }
+    };
+    if (typeof document !== 'undefined') {
+      document.addEventListener('visibilitychange', onVisibilityChange);
+    }
+    const fallbackTimer = window.setInterval(triggerFallbackPoll, 3000);
+
+    return () => {
+      window.clearInterval(fallbackTimer);
+      if (typeof document !== 'undefined') {
+        document.removeEventListener('visibilitychange', onVisibilityChange);
+      }
+      if (es) {
+        es.close();
+      }
+    };
+  }, [user]);
 
   const isSuperAdmin = user?.role === 'super_admin';
   const permissions: UserPermissions = useMemo(
@@ -4138,11 +4294,32 @@ export const RecordsProvider: React.FC<{ children: React.ReactNode }> = ({ child
     [],
   );
 
+  const fetchExamFeeDiagnostics = useCallback(async (): Promise<ExamFeePushDiagnostics | null> => {
+    try {
+      const resp = await apiFetch<{ ok?: boolean } & ExamFeePushDiagnostics>(
+        '/api/exam-fees/diagnostics',
+      );
+      const diag: ExamFeePushDiagnostics = {
+        lastPushMs: resp.lastPushMs ?? null,
+        avgPushMs: resp.avgPushMs ?? null,
+        p95PushMs: resp.p95PushMs ?? null,
+        sampleCount: Number(resp.sampleCount || 0),
+        lastPushAt: resp.lastPushAt ?? null,
+        lastPushItems: Number(resp.lastPushItems || 0),
+      };
+      setExamFeeDiagnostics(diag);
+      return diag;
+    } catch {
+      return null;
+    }
+  }, [apiFetch]);
+
   const refreshExamFees = useCallback(async () => {
     try {
       const resp = await apiFetch<{ items: ExamFeeRecord[]; lastSynced?: string | null }>('/api/exam-fees');
       setExamFees(resp.items || []);
       setExamFeesLastSynced(resp.lastSynced ?? null);
+      setLiveLastSyncedAt(new Date().toISOString());
       setExamFeesError(null);
       invalidateNotificationCandidatesCache();
     } catch (err) {
@@ -4167,6 +4344,7 @@ export const RecordsProvider: React.FC<{ children: React.ReactNode }> = ({ child
         setExamFees(resp.items || []);
       }
       setExamFeesLastSynced(resp.lastSynced ?? null);
+      setLiveLastSyncedAt(new Date().toISOString());
       setExamFeesError(null);
       return {
         items: resp.items || [],
@@ -4812,6 +4990,179 @@ export const RecordsProvider: React.FC<{ children: React.ReactNode }> = ({ child
     [apiFetch, hasPermission, refreshExamFees, setCachedNotificationCandidates, showToast],
   );
 
+  const previewReconcileAllOpen = useCallback(async (): Promise<
+    ReconcilePreviewResult & { byNotification: ReconcilePreviewResult[] }
+  > => {
+    const resp = await apiFetch<{
+      preview: ReconcilePreviewResult & { byNotification: ReconcilePreviewResult[] };
+    }>('/api/exam-notifications/reconcile-preview-all');
+    return resp.preview;
+  }, [apiFetch]);
+
+  const reconcileAllOpenNotifications = useCallback(
+    async (
+      reason?: string,
+    ): Promise<{
+      batchIds: string[];
+      results: Array<{ notificationId: string; notificationTitle: string; batchId: string | null }>;
+      preview: ReconcilePreviewResult & { byNotification: ReconcilePreviewResult[] };
+    }> => {
+      if (!hasPermission('canEdit') && !hasPermission('canAdd')) {
+        const err = new Error('Add or Edit permission is required to reconcile fee receipts.');
+        showToast(err.message);
+        throw err;
+      }
+      const resp = await apiFetch<{
+        batchIds: string[];
+        results: Array<{ notificationId: string; notificationTitle: string; batchId: string | null }>;
+        preview: ReconcilePreviewResult & { byNotification: ReconcilePreviewResult[] };
+      }>('/api/exam-notifications/reconcile-apply-all', {
+        method: 'POST',
+        body: JSON.stringify({ reason }),
+      });
+      invalidateNotificationCandidatesCache();
+      void refreshExamFees().catch(() => {});
+      showToast(
+        resp.batchIds.length > 0
+          ? `Reconciled receipts across ${resp.batchIds.length} open notification(s).`
+          : 'No changes needed across open notifications.',
+      );
+      return resp;
+    },
+    [apiFetch, hasPermission, invalidateNotificationCandidatesCache, refreshExamFees, showToast],
+  );
+
+  const recalculateCandidateAllocations = useCallback(
+    async (
+      notificationId: string,
+      studentId: string,
+    ): Promise<ExamNotificationCandidatesResponse> => {
+      if (!hasPermission('canEdit') && !hasPermission('canAdd')) {
+        const err = new Error('Add or Edit permission is required to recalculate allocations.');
+        showToast(err.message);
+        throw err;
+      }
+      const resp = await apiFetch<ExamNotificationCandidatesResponse>(
+        `/api/exam-notifications/${encodeURIComponent(notificationId)}/candidates/${encodeURIComponent(studentId)}/recalculate-allocations`,
+        { method: 'POST', body: JSON.stringify({}) },
+      );
+      setCachedNotificationCandidates(notificationId, resp, false);
+      void refreshExamFees().catch(() => {});
+      showToast('Recalculated allocations for candidate.');
+      return resp;
+    },
+    [apiFetch, hasPermission, refreshExamFees, setCachedNotificationCandidates, showToast],
+  );
+
+  const confirmExamFeeAllocation = useCallback(
+    async (
+      allocationId: string,
+      reason?: string,
+    ): Promise<{ allocation: Record<string, unknown> } & ExamNotificationCandidatesResponse> => {
+      if (!hasPermission('canEdit')) {
+        const err = new Error('Edit permission is required to confirm fee allocations.');
+        showToast(err.message);
+        throw err;
+      }
+      const resp = await apiFetch<
+        { allocation: Record<string, unknown> } & ExamNotificationCandidatesResponse
+      >(`/api/exam-fee-allocations/${encodeURIComponent(allocationId)}/confirm`, {
+        method: 'POST',
+        body: JSON.stringify({ reason }),
+      });
+      if (resp.notification?.id) {
+        setCachedNotificationCandidates(resp.notification.id, resp, false);
+      } else {
+        invalidateNotificationCandidatesCache();
+      }
+      void refreshExamFees().catch(() => {});
+      showToast('Allocation confirmed.');
+      return resp;
+    },
+    [
+      apiFetch,
+      hasPermission,
+      invalidateNotificationCandidatesCache,
+      refreshExamFees,
+      setCachedNotificationCandidates,
+      showToast,
+    ],
+  );
+
+  const changeAllocationSemester = useCallback(
+    async (
+      allocationId: string,
+      targetRegistrationId: string,
+      reason?: string,
+    ): Promise<{ allocation: Record<string, unknown> } & ExamNotificationCandidatesResponse> => {
+      if (!hasPermission('canEdit')) {
+        const err = new Error('Edit permission is required to change allocation semester.');
+        showToast(err.message);
+        throw err;
+      }
+      const resp = await apiFetch<
+        { allocation: Record<string, unknown> } & ExamNotificationCandidatesResponse
+      >(`/api/exam-fee-allocations/${encodeURIComponent(allocationId)}/change-semester`, {
+        method: 'POST',
+        body: JSON.stringify({ targetRegistrationId, reason }),
+      });
+      if (resp.notification?.id) {
+        setCachedNotificationCandidates(resp.notification.id, resp, false);
+      } else {
+        invalidateNotificationCandidatesCache();
+      }
+      void refreshExamFees().catch(() => {});
+      showToast('Updated allocation semester.');
+      return resp;
+    },
+    [
+      apiFetch,
+      hasPermission,
+      invalidateNotificationCandidatesCache,
+      refreshExamFees,
+      setCachedNotificationCandidates,
+      showToast,
+    ],
+  );
+
+  const applyCrossTypeSurplusSuggestion = useCallback(
+    async (
+      notificationId: string,
+      studentId: string,
+      input: { sourceFeeId: string; targetRegistrationId: string; amount?: number; reason?: string },
+    ): Promise<
+      {
+        allocation: Record<string, unknown>;
+        registrationStatus: string;
+        feePaid: number;
+      } & ExamNotificationCandidatesResponse
+    > => {
+      if (!hasPermission('canEdit')) {
+        const err = new Error('Edit permission is required to apply surplus balance.');
+        showToast(err.message);
+        throw err;
+      }
+      const resp = await apiFetch<
+        {
+          allocation: Record<string, unknown>;
+          registrationStatus: string;
+          feePaid: number;
+        } & ExamNotificationCandidatesResponse
+      >(
+        `/api/exam-notifications/${encodeURIComponent(notificationId)}/candidates/${encodeURIComponent(studentId)}/apply-surplus`,
+        {
+          method: 'POST',
+          body: JSON.stringify(input),
+        },
+      );
+      setCachedNotificationCandidates(notificationId, resp, false);
+      void refreshExamFees().catch(() => {});
+      showToast('Applied surplus receipt balance to remaining component.');
+      return resp;
+    },
+    [apiFetch, hasPermission, refreshExamFees, setCachedNotificationCandidates, showToast],
+  );
+
   const undoReconcileBatch = useCallback(
     async (
       batchId: string,
@@ -4925,6 +5276,50 @@ export const RecordsProvider: React.FC<{ children: React.ReactNode }> = ({ child
       showToast('Unlinked payment allocation.');
     },
     [apiFetch, hasPermission, refreshExamFees, showToast],
+  );
+
+  const previewReadyAcknowledgements = useCallback(
+    async (notificationId: string): Promise<ReadyAckPreviewResult> => {
+      const resp = await apiFetch<{ preview: ReadyAckPreviewResult }>(
+        `/api/exam-notifications/${encodeURIComponent(notificationId)}/acknowledgements/ready-preview`,
+      );
+      return resp.preview;
+    },
+    [apiFetch],
+  );
+
+  const issueReadyAcknowledgements = useCallback(
+    async (
+      notificationId: string,
+      input: { studentIds?: string[]; confirm: boolean; reason?: string },
+    ): Promise<
+      {
+        issuedCount: number;
+        issuedAcknowledgements: ExamAcknowledgementRecord[];
+      } & ExamNotificationCandidatesResponse
+    > => {
+      if (!hasPermission('canEdit') && !hasPermission('canAdd')) {
+        const err = new Error('Add or Edit permission is required to issue acknowledgements.');
+        showToast(err.message);
+        throw err;
+      }
+      const resp = await apiFetch<
+        {
+          issuedCount: number;
+          issuedAcknowledgements: ExamAcknowledgementRecord[];
+        } & ExamNotificationCandidatesResponse
+      >(
+        `/api/exam-notifications/${encodeURIComponent(notificationId)}/acknowledgements/issue-ready`,
+        {
+          method: 'POST',
+          body: JSON.stringify(input),
+        },
+      );
+      setCachedNotificationCandidates(notificationId, resp, false);
+      showToast(`Issued ${resp.issuedCount} ready acknowledgement(s).`);
+      return resp;
+    },
+    [apiFetch, hasPermission, setCachedNotificationCandidates, showToast],
   );
 
   const issueExamAcknowledgement = useCallback(
@@ -6518,6 +6913,12 @@ export const RecordsProvider: React.FC<{ children: React.ReactNode }> = ({ child
     examFees,
     examFeesLastSynced,
     examFeesError,
+    liveSyncStatus,
+    liveLastSyncedAt,
+    liveEventSeq,
+    lastLiveEvent,
+    examFeeDiagnostics,
+    fetchExamFeeDiagnostics,
     refreshExamFees,
     fetchExamFeesLedger,
     previewDeleteExamFees,
@@ -6596,11 +6997,19 @@ export const RecordsProvider: React.FC<{ children: React.ReactNode }> = ({ child
     updateNotificationOptionalPapers,
     previewReconcileNotification,
     reconcileNotificationPayments,
+    previewReconcileAllOpen,
+    reconcileAllOpenNotifications,
+    recalculateCandidateAllocations,
+    confirmExamFeeAllocation,
+    changeAllocationSemester,
+    applyCrossTypeSurplusSuggestion,
     undoReconcileBatch,
     fetchFeeAllocationTargets,
     attachExamFeeAllocation,
     moveExamFeeAllocation,
     unlinkExamFeeAllocation,
+    previewReadyAcknowledgements,
+    issueReadyAcknowledgements,
     issueExamAcknowledgement,
     voidExamAcknowledgement,
     reissueAckWithRegNo,

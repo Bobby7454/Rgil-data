@@ -25,6 +25,11 @@ import {
 } from '../utils/spreadsheet';
 import { stripBbaFromText } from '../utils/acknowledgementFormat';
 import { defaultBatchForCourse, generateBatchOptionsForCourse } from '../data/aknuCatalog';
+import {
+  captureWindowScrollAnchor,
+  formatLiveSyncTime,
+  restoreWindowScrollAnchor,
+} from '../utils/liveSync';
 
 const PAGE_SIZE = 15;
 const VALID_FEE_TYPES = ['All', 'Regular', 'Supplementary'] as const;
@@ -116,6 +121,9 @@ export const ExamFeesView: React.FC<{ embedded?: boolean }> = () => {
     examFees,
     examFeesLastSynced,
     examFeesError,
+    liveSyncStatus,
+    liveLastSyncedAt,
+    liveEventSeq,
     examNotifications,
     batchSemesterProgress,
     refreshExamFees,
@@ -262,18 +270,21 @@ export const ExamFeesView: React.FC<{ embedded?: boolean }> = () => {
   const [unlinkMatchReason, setUnlinkMatchReason] = useState('');
   const [unlinkingMatch, setUnlinkingMatch] = useState(false);
 
-  const loadReviews = useCallback(async () => {
-    setLoadingReviews(true);
-    try {
-      const res = await fetchFeeMatchReviews();
-      setReviewsList(res.items || []);
-      setReviewCounts(res.counts || {});
-    } catch {
-      // handled quietly
-    } finally {
-      setLoadingReviews(false);
-    }
-  }, [fetchFeeMatchReviews]);
+  const loadReviews = useCallback(
+    async (silent = false) => {
+      if (!silent) setLoadingReviews(true);
+      try {
+        const res = await fetchFeeMatchReviews();
+        setReviewsList(res.items || []);
+        setReviewCounts(res.counts || {});
+      } catch {
+        // handled quietly
+      } finally {
+        if (!silent) setLoadingReviews(false);
+      }
+    },
+    [fetchFeeMatchReviews],
+  );
 
   const loadCorrections = useCallback(async () => {
     setLoadingCorrections(true);
@@ -296,7 +307,7 @@ export const ExamFeesView: React.FC<{ embedded?: boolean }> = () => {
   );
 
   const reloadLedgerState = useCallback(
-    async (withDeleted = showDeleted) => {
+    async (withDeleted = showDeleted, silent = false) => {
       const res = await fetchExamFeesLedger(withDeleted);
       setDeletedCount(res.deletedCount);
       if (withDeleted) {
@@ -304,7 +315,7 @@ export const ExamFeesView: React.FC<{ embedded?: boolean }> = () => {
       } else {
         setDeletedInclusiveFees(null);
       }
-      void loadReviews();
+      void loadReviews(silent);
       return res;
     },
     [fetchExamFeesLedger, loadReviews, showDeleted],
@@ -326,6 +337,23 @@ export const ExamFeesView: React.FC<{ embedded?: boolean }> = () => {
       cancelled = true;
     };
   }, [fetchExamFeesLedger, loadReviews, showDeleted]);
+
+  // Live SSE / visible-tab fallback silent refresh without resetting filters, sort, pagination, checkboxes, or scroll
+  useEffect(() => {
+    if (liveEventSeq <= 0) return;
+    if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return;
+    const timer = window.setTimeout(() => {
+      const scrollY = captureWindowScrollAnchor();
+      void reloadLedgerState(showDeleted, true)
+        .catch(() => {
+          // ignore transient silent poll failures
+        })
+        .finally(() => {
+          restoreWindowScrollAnchor(scrollY);
+        });
+    }, 150);
+    return () => window.clearTimeout(timer);
+  }, [liveEventSeq, reloadLedgerState, showDeleted]);
 
   const activeLedgerItems = useMemo(() => {
     if (showDeleted && deletedInclusiveFees) {
@@ -1048,10 +1076,27 @@ export const ExamFeesView: React.FC<{ embedded?: boolean }> = () => {
                 Regular and Supplementary exam fee receipts synced from the college fee counter.
               </p>
               <span className="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-xs bg-light-surface-container-low border border-light-outline-variant font-label text-label-md text-light-primary tabular-nums">
-                <span className="material-symbols-outlined text-[15px]" aria-hidden="true">
-                  sync
+                <span
+                  className={`w-2 h-2 rounded-full ${
+                    liveSyncStatus === 'live'
+                      ? 'bg-emerald-600'
+                      : liveSyncStatus === 'reconnecting'
+                        ? 'bg-amber-500 animate-pulse'
+                        : 'bg-slate-400'
+                  }`}
+                  aria-hidden="true"
+                />
+                <span>
+                  {liveSyncStatus === 'live'
+                    ? 'Live'
+                    : liveSyncStatus === 'reconnecting'
+                      ? 'Reconnecting'
+                      : 'Offline'}
                 </span>
-                <span>Last synced: {formatSyncTimestamp(examFeesLastSynced)}</span>
+                <span className="text-light-on-surface-variant">·</span>
+                <span title={formatSyncTimestamp(examFeesLastSynced)}>
+                  Last synced {formatLiveSyncTime(liveLastSyncedAt || examFeesLastSynced)}
+                </span>
               </span>
             </div>
           </div>
@@ -1114,10 +1159,27 @@ export const ExamFeesView: React.FC<{ embedded?: boolean }> = () => {
               Fee Counter Receipts Ledger
             </span>
             <span className="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-xs bg-light-surface-container-low border border-light-outline-variant font-label text-label-md text-light-primary tabular-nums">
-              <span className="material-symbols-outlined text-[15px]" aria-hidden="true">
-                sync
+              <span
+                className={`w-2 h-2 rounded-full ${
+                  liveSyncStatus === 'live'
+                    ? 'bg-emerald-600'
+                    : liveSyncStatus === 'reconnecting'
+                      ? 'bg-amber-500 animate-pulse'
+                      : 'bg-slate-400'
+                }`}
+                aria-hidden="true"
+              />
+              <span>
+                {liveSyncStatus === 'live'
+                  ? 'Live'
+                  : liveSyncStatus === 'reconnecting'
+                    ? 'Reconnecting'
+                    : 'Offline'}
               </span>
-              <span>Last synced: {formatSyncTimestamp(examFeesLastSynced)}</span>
+              <span className="text-light-on-surface-variant">·</span>
+              <span title={formatSyncTimestamp(examFeesLastSynced)}>
+                Last synced {formatLiveSyncTime(liveLastSyncedAt || examFeesLastSynced)}
+              </span>
             </span>
           </div>
           <div className="flex flex-wrap items-center gap-gutter-xs shrink-0">

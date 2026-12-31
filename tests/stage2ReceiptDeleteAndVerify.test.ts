@@ -388,15 +388,12 @@ test('Stage 2: out-of-window insert, 249029700066 past/today/duplicate, soft-del
             }),
           });
 
-          const issue11 = await j('/api/exam-notifications/' + notifId + '/acknowledgements/issue', {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ studentId: 'stu_0011' }),
-          });
-          if (!issue11.body.acknowledgement) {
-            throw new Error('issue11 failed: ' + JSON.stringify(issue11));
+          const cand11AutoAck = await j('/api/exam-notifications/' + notifId + '/candidates');
+          const stu11Comb = cand11AutoAck.body?.combined?.find((c) => c.studentId === 'stu_0011');
+          const ack11 = stu11Comb?.acknowledgement;
+          if (!ack11) {
+            throw new Error('auto-issued ack11 missing: ' + JSON.stringify(stu11Comb));
           }
-          const ack11 = issue11.body.acknowledgement;
 
           // Unauthenticated public verify BEFORE void (both by ackNo and by verificationToken)
           const verifyValidByAck = await t('/verify?ack=' + encodeURIComponent(ack11.acknowledgementNo), {
@@ -712,13 +709,13 @@ test('Stage 2: out-of-window insert, 249029700066 past/today/duplicate, soft-del
     const cand66First = parsed.cand66AfterFirst.body.combined!.find((c) => c.studentId === 'stu_0066')!;
     assert.equal(cand66First.feeDue, 1000);
     assert.equal(cand66First.feePaid, 1000);
-    assert.equal(cand66First.overallStatus, 'Paid');
+    assert.equal(cand66First.overallStatus, 'Acknowledged');
     assert.equal(cand66First.hasOverpaymentWarning, false);
 
     const cand66Dup = parsed.cand66AfterDup.body.combined!.find((c) => c.studentId === 'stu_0066')!;
     assert.equal(cand66Dup.feeDue, 1000);
     assert.equal(cand66Dup.feePaid, 1000, 'Duplicate today receipt must never double-count feePaid');
-    assert.equal(cand66Dup.overallStatus, 'Paid');
+    assert.equal(cand66Dup.overallStatus, 'Acknowledged');
     assert.equal(cand66Dup.hasOverpaymentWarning, true);
     assert.equal(cand66Dup.unallocatedSurplusAmount, 1000);
     assert.deepEqual(cand66Dup.receiptNos, ['OTH-66-TODAY-1']);

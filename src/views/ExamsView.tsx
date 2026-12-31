@@ -32,6 +32,7 @@ import type {
   NotificationDdReport,
   ParsedTimetableCandidate,
   PaymentCleanupReport,
+  ReadyAckPreviewResult,
   RevaluationAcknowledgementRecord,
   RevaluationApplicationRecord,
   RevaluationDashboardResponse,
@@ -148,6 +149,8 @@ export const ExamsView: React.FC<{ initialSection?: ExamHubSection }> = ({
     fetchPaymentCleanupReport,
     dismissPaymentCleanupBanner,
     reconcileNotificationPayments,
+    previewReadyAcknowledgements,
+    issueReadyAcknowledgements,
     issueExamAcknowledgement,
     voidExamAcknowledgement,
     reissueAckWithRegNo,
@@ -284,6 +287,10 @@ export const ExamsView: React.FC<{ initialSection?: ExamHubSection }> = ({
     reason: string;
   } | null>(null);
   const [reissuingWithRegNo, setReissuingWithRegNo] = useState(false);
+  const [readyAckPreview, setReadyAckPreview] = useState<ReadyAckPreviewResult | null>(null);
+  const [loadingReadyAckPreview, setLoadingReadyAckPreview] = useState(false);
+  const [issuingAllReady, setIssuingAllReady] = useState(false);
+  const [issueAllReadyReason, setIssueAllReadyReason] = useState('');
 
   // University DD Report state
   const [ddReport, setDdReport] = useState<NotificationDdReport | null>(null);
@@ -441,8 +448,19 @@ export const ExamsView: React.FC<{ initialSection?: ExamHubSection }> = ({
 
   const readyToIssueCandidates = useMemo(() => {
     return (ackPayload?.combined || []).filter(
-      (c) => c.overallStatus === 'Paid' && !c.acknowledgement,
+      (c) =>
+        c.overallStatus === 'Paid' &&
+        !c.acknowledgement &&
+        !c.voidedAcknowledgement &&
+        !c.autoIssueBlockedReason &&
+        Boolean(c.readyToIssueReason),
     );
+  }, [ackPayload?.combined]);
+
+  const autoIssueBlockedCount = useMemo(() => {
+    return (ackPayload?.combined || []).filter(
+      (c) => Boolean(c.autoIssueBlockedReason) && !c.acknowledgement,
+    ).length;
   }, [ackPayload?.combined]);
 
   // Revaluation sub-tab state
@@ -1868,14 +1886,46 @@ export const ExamsView: React.FC<{ initialSection?: ExamHubSection }> = ({
                     Ready to Issue (Paid): {readyToIssueCandidates.length}
                   </span>
                 )}
+                {autoIssueBlockedCount > 0 && (
+                  <span
+                    title="Paid or pending students held back from automatic acknowledgement issuing (e.g. Needs Confirmation, Surplus Suggestion, Voided Ack, Discontinued, Missing Optional)."
+                    className="px-2.5 py-1 rounded-xs bg-amber-50 text-amber-950 border border-amber-400"
+                  >
+                    Auto-Issue Held: {autoIssueBlockedCount}
+                  </span>
+                )}
               </div>
             )}
           </div>
 
           {readyToIssueCandidates.length > 0 && canManage && (
             <div className="p-3.5 rounded-sm bg-emerald-50 border border-emerald-300 flex flex-col gap-2">
-              <div className="font-label text-label-md text-emerald-950">
-                Students Fully Paid &amp; Ready for Acknowledgement ({readyToIssueCandidates.length})
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="font-label text-label-md text-emerald-950">
+                  Students Fully Paid &amp; Ready for Acknowledgement ({readyToIssueCandidates.length})
+                </div>
+                <button
+                  type="button"
+                  disabled={loadingReadyAckPreview || issuingAllReady || !selectedNotificationId}
+                  onClick={async () => {
+                    if (!selectedNotificationId) return;
+                    setLoadingReadyAckPreview(true);
+                    try {
+                      const prev = await previewReadyAcknowledgements(selectedNotificationId);
+                      setIssueAllReadyReason('');
+                      setReadyAckPreview(prev);
+                    } catch {
+                      // toast handled in context
+                    } finally {
+                      setLoadingReadyAckPreview(false);
+                    }
+                  }}
+                  className="px-3 py-1 rounded-xs bg-emerald-800 hover:bg-emerald-900 text-white font-label text-label-sm cursor-pointer disabled:opacity-50"
+                >
+                  {loadingReadyAckPreview
+                    ? 'Preparing Preview...'
+                    : `Issue all ready acknowledgements (${readyToIssueCandidates.length})`}
+                </button>
               </div>
               <div className="flex flex-wrap gap-2">
                 {readyToIssueCandidates.slice(0, 10).map((cand) => (
@@ -1896,7 +1946,7 @@ export const ExamsView: React.FC<{ initialSection?: ExamHubSection }> = ({
                     }}
                     className="px-2.5 py-1 rounded-xs bg-emerald-700 text-white font-label text-label-sm cursor-pointer"
                   >
-                    Issue Ack: {cand.regNo} · {cand.fullName} (₹
+                    Issue Ack: {cand.regNo || cand.admissionNo || 'Pending Reg'} · {cand.fullName} (₹
                     {cand.feePaid.toLocaleString('en-IN')})
                   </button>
                 ))}
@@ -1917,6 +1967,126 @@ export const ExamsView: React.FC<{ initialSection?: ExamHubSection }> = ({
                   </button>
                 )}
               </div>
+            </div>
+          )}
+
+          {readyAckPreview && (
+            <div
+              role="dialog"
+              aria-modal="true"
+              aria-label="Issue Ready Acknowledgements Confirmation"
+              className="fixed inset-0 z-50 bg-black/50 flex items-center justify-center p-4"
+            >
+              <form
+                onSubmit={async (e) => {
+                  e.preventDefault();
+                  if (!selectedNotificationId || readyAckPreview.readyCount === 0) return;
+                  setIssuingAllReady(true);
+                  try {
+                    const resp = await issueReadyAcknowledgements(selectedNotificationId, {
+                      confirm: true,
+                      reason: issueAllReadyReason.trim() || undefined,
+                    });
+                    setAckPayload(resp);
+                    setReadyAckPreview(null);
+                    setIssueAllReadyReason('');
+                  } catch {
+                    // toast handled in context
+                  } finally {
+                    setIssuingAllReady(false);
+                  }
+                }}
+                className="w-full max-w-3xl max-h-[85vh] overflow-y-auto rounded-sm bg-light-surface-container-lowest border border-light-outline-variant p-5 flex flex-col gap-4"
+              >
+                <div className="flex items-start justify-between border-b border-light-outline-variant pb-3">
+                  <div>
+                    <h3 className="font-title text-title-md text-light-primary">
+                      Issue All Ready Acknowledgements ({readyAckPreview.readyCount})
+                    </h3>
+                    <p className="font-body text-body-sm text-light-on-surface-variant">
+                      {readyAckPreview.notificationTitle}
+                    </p>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => setReadyAckPreview(null)}
+                    className="text-light-on-surface-variant hover:text-light-on-surface cursor-pointer"
+                  >
+                    <span className="material-symbols-outlined">close</span>
+                  </button>
+                </div>
+
+                {readyAckPreview.items.length === 0 ? (
+                  <div className="p-4 rounded-xs bg-light-surface-container-low font-body text-body-sm text-light-on-surface-variant">
+                    No eligible students remaining in the Ready to Issue backlog.
+                  </div>
+                ) : (
+                  <div className="max-h-64 overflow-y-auto border border-light-outline-variant rounded-xs">
+                    <table className="w-full text-left border-collapse font-body text-body-sm">
+                      <thead className="bg-light-surface-container-low border-b border-light-outline-variant font-label text-label-sm text-light-on-surface-variant sticky top-0">
+                        <tr>
+                          <th className="px-2.5 py-1.5">Reg No</th>
+                          <th className="px-2.5 py-1.5">Student</th>
+                          <th className="px-2.5 py-1.5">Course / Batch</th>
+                          <th className="px-2.5 py-1.5 text-right">Paid</th>
+                          <th className="px-2.5 py-1.5">Backlog Reason</th>
+                        </tr>
+                      </thead>
+                      <tbody className="divide-y divide-light-outline-variant">
+                        {readyAckPreview.items.map((item) => (
+                          <tr key={item.studentId}>
+                            <td className="px-2.5 py-1.5 font-mono">{item.regNo || 'Pending'}</td>
+                            <td className="px-2.5 py-1.5">{item.fullName}</td>
+                            <td className="px-2.5 py-1.5">
+                              {item.course} · {item.batch}
+                            </td>
+                            <td className="px-2.5 py-1.5 text-right font-mono tabular-nums">
+                              ₹{item.feePaid.toLocaleString('en-IN')}
+                            </td>
+                            <td className="px-2.5 py-1.5 text-light-on-surface-variant">
+                              {item.reason}
+                            </td>
+                          </tr>
+                        ))}
+                      </tbody>
+                    </table>
+                  </div>
+                )}
+
+                {readyAckPreview.readyCount > 0 && (
+                  <label className="flex flex-col gap-1">
+                    <span className="font-label text-label-sm text-light-on-surface-variant">
+                      Note / Reason (optional)
+                    </span>
+                    <input
+                      type="text"
+                      value={issueAllReadyReason}
+                      onChange={(e) => setIssueAllReadyReason(e.target.value)}
+                      placeholder="e.g. Issuing backlog acknowledgements for students paid before auto-issue cutoff"
+                      className="px-3 py-1.5 rounded-sm border border-light-outline-variant bg-white font-body text-body-sm"
+                    />
+                  </label>
+                )}
+
+                <div className="flex justify-end gap-2 pt-2 border-t border-light-outline-variant">
+                  <button
+                    type="button"
+                    onClick={() => setReadyAckPreview(null)}
+                    className="px-3.5 py-1.5 rounded-sm border border-light-outline-variant font-label text-label-md cursor-pointer"
+                  >
+                    Cancel
+                  </button>
+                  <button
+                    type="submit"
+                    disabled={issuingAllReady || readyAckPreview.readyCount === 0}
+                    className="px-4 py-1.5 rounded-sm bg-emerald-700 text-white font-label text-label-md cursor-pointer disabled:opacity-50"
+                  >
+                    {issuingAllReady
+                      ? 'Issuing Acknowledgements...'
+                      : `Confirm & Issue (${readyAckPreview.readyCount})`}
+                  </button>
+                </div>
+              </form>
             </div>
           )}
 

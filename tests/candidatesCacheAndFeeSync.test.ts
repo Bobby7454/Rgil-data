@@ -384,13 +384,13 @@ test('Candidates endpoint caches unchanged state, serves known_version fast-path
     assert.equal(data.candsDelta.body.mode, 'delta');
     assert.deepEqual(data.candsDelta.body.changedStudentIds, ['stu_0066']);
     assert.equal(data.candsDelta.body.changedRegular[0].studentId, 'stu_0066');
-    assert.equal(data.candsDelta.body.changedRegular[0].registrationStatus, 'Paid');
+    assert.equal(data.candsDelta.body.changedRegular[0].registrationStatus, 'Acknowledged');
     assert.equal(data.candsDelta.body.changedRegular[0].feePaid, 1000);
 
     assert.equal(data.candsAfterLive.status, 200);
     assert.equal(data.candsAfterLive.body.unchanged, undefined);
     assert.notEqual(data.candsAfterLive.body.cacheVersion, data.cands1.body.cacheVersion);
-    assert.equal(data.candsAfterLive.body.regular[0].registrationStatus, 'Paid');
+    assert.equal(data.candsAfterLive.body.regular[0].registrationStatus, 'Acknowledged');
     assert.equal(data.candsAfterLive.body.regular[0].feePaid, 1000);
     assert.deepEqual(data.candsAfterLive.body.regular[0].receiptNos, ['OTH-9101']);
 

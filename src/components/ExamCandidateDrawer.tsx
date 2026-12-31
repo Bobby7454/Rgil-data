@@ -1,7 +1,9 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import type {
+  CandidateAllocatedReceiptItem,
   CandidatePaymentExplanationPayload,
   CombinedExamCandidate,
+  CrossTypeSurplusSuggestion,
   ExamCandidateItem,
   ExamNotificationRecord,
 } from '../types/academic';
@@ -19,6 +21,7 @@ interface ExamCandidateDrawerProps {
   canNext: boolean;
   positionLabel: string;
   canAddOrEdit: boolean;
+  canEdit?: boolean;
   issuingAck: boolean;
   suppressKeyboard?: boolean;
   onIssueAck: (cand: CombinedExamCandidate) => void;
@@ -27,6 +30,16 @@ interface ExamCandidateDrawerProps {
   onOpenAckModal: (ackId: string) => void;
   onOpenProfile: (studentId: string) => void;
   fetchWhy: (notificationId: string, studentId: string) => Promise<CandidatePaymentExplanationPayload>;
+  onRecalculateAllocations?: (studentId: string) => Promise<void> | void;
+  recalculatingAllocations?: boolean;
+  onConfirmAllocation?: (allocationId: string) => Promise<void> | void;
+  onChangeAllocationSemester?: (
+    allocationId: string,
+    targetRegistrationId: string,
+  ) => Promise<void> | void;
+  onApplySurplusSuggestion?: (sugg: CrossTypeSurplusSuggestion) => Promise<void> | void;
+  allocationBusyId?: string | null;
+  liveRefreshKey?: number;
 }
 
 function formatInr(amount: number | null | undefined): string {
@@ -61,6 +74,7 @@ export const ExamCandidateDrawer: React.FC<ExamCandidateDrawerProps> = ({
   canNext,
   positionLabel,
   canAddOrEdit,
+  canEdit = canAddOrEdit,
   issuingAck,
   suppressKeyboard = false,
   onIssueAck,
@@ -69,39 +83,61 @@ export const ExamCandidateDrawer: React.FC<ExamCandidateDrawerProps> = ({
   onOpenAckModal,
   onOpenProfile,
   fetchWhy,
+  onRecalculateAllocations,
+  recalculatingAllocations = false,
+  onConfirmAllocation,
+  onChangeAllocationSemester,
+  onApplySurplusSuggestion,
+  allocationBusyId = null,
+  liveRefreshKey = 0,
 }) => {
   const [whyLoading, setWhyLoading] = useState(false);
   const [whyError, setWhyError] = useState<string | null>(null);
   const [whyData, setWhyData] = useState<CandidatePaymentExplanationPayload | null>(null);
+  const [selectedSemByAlloc, setSelectedSemByAlloc] = useState<Record<string, string>>({});
+  const loadedWhyTargetRef = useRef<string>('');
 
   const notificationId = notification?.id || '';
   const studentId = candidate?.studentId || activeItem?.studentId || '';
 
   useEffect(() => {
+    setSelectedSemByAlloc({});
+  }, [notificationId, studentId]);
+
+  useEffect(() => {
     if (!open || !notificationId || !studentId) {
+      loadedWhyTargetRef.current = '';
       setWhyData(null);
       setWhyError(null);
       return;
     }
+    const targetKey = `${notificationId}:${studentId}`;
+    const isSilentRefresh = loadedWhyTargetRef.current === targetKey;
+    loadedWhyTargetRef.current = targetKey;
     let cancelled = false;
-    setWhyLoading(true);
-    setWhyError(null);
+    if (!isSilentRefresh) {
+      setWhyLoading(true);
+      setWhyError(null);
+    }
     void fetchWhy(notificationId, studentId)
       .then((res) => {
-        if (!cancelled) setWhyData(res);
+        if (!cancelled) {
+          setWhyData(res);
+          setWhyError(null);
+        }
       })
       .catch((err) => {
-        if (!cancelled) {
+        if (!cancelled && !isSilentRefresh) {
           setWhyError(err instanceof Error ? err.message : 'Unable to load receipt explanation.');
         }
       })
       .finally(() => {
-        if (!cancelled) setWhyLoading(false);
+        if (!cancelled && !isSilentRefresh) setWhyLoading(false);
       });
     return () => {
       cancelled = true;
     };
-  }, [open, notificationId, studentId, fetchWhy]);
+  }, [open, notificationId, studentId, liveRefreshKey, fetchWhy]);
 
   // ArrowUp / ArrowDown navigation through the visible candidate list
   useEffect(() => {
@@ -151,6 +187,154 @@ export const ExamCandidateDrawer: React.FC<ExamCandidateDrawerProps> = ({
       ? [candidate.regularComponent]
       : [];
   const suppComps = candidate?.supplementaryComponents || [];
+
+  const allComponentTargets: Array<{
+    registrationId: string;
+    label: string;
+    kind: 'Regular' | 'Supplementary';
+    semester: number;
+  }> = [
+    ...regularComps
+      .filter((rc) => Boolean(rc.registrationId) && rc.registrationStatus !== 'Withdrawn')
+      .map((rc) => ({
+        registrationId: rc.registrationId!,
+        label: `Regular Sem ${rc.semester} (Due ${formatInr(rc.feeDue)})`,
+        kind: 'Regular' as const,
+        semester: rc.semester,
+      })),
+    ...suppComps
+      .filter((sc) => Boolean(sc.registrationId) && sc.registrationStatus !== 'Withdrawn')
+      .map((sc) => ({
+        registrationId: sc.registrationId!,
+        label: `Supplementary Sem ${sc.semester} (Due ${formatInr(sc.feeDue)})`,
+        kind: 'Supplementary' as const,
+        semester: sc.semester,
+      })),
+  ];
+
+  const hasIssuedAck = Boolean(candidate?.acknowledgement);
+  const isClosedNotif = notification?.status === 'closed';
+  const recalcDisabled = hasIssuedAck || isClosedNotif || recalculatingAllocations;
+  const recalcTitle = hasIssuedAck
+    ? 'Void the active acknowledgement first before recalculating allocations'
+    : isClosedNotif
+      ? 'Notification is closed; allocations are frozen'
+      : 'Re-run exact-fit allocation solver for this student';
+
+  const renderAllocatedReceipts = (
+    receipts: CandidateAllocatedReceiptItem[] | undefined,
+    currentRegId: string | null,
+  ) => {
+    if (!receipts || receipts.length === 0) return null;
+    return (
+      <div className="border-t border-light-outline-variant/60 pt-2 flex flex-col gap-1.5">
+        <div className="font-label text-[11px] text-light-on-surface-variant uppercase tracking-wide">
+          Allocated Receipts ({receipts.length})
+        </div>
+        {receipts.map((ar) => {
+          const isBusy = allocationBusyId === ar.allocationId;
+          const targetChoice = selectedSemByAlloc[ar.allocationId] ?? (currentRegId || '');
+          const canMutateAlloc = canEdit && !hasIssuedAck && !isClosedNotif;
+          return (
+            <div
+              key={ar.allocationId}
+              className={`px-2.5 py-1.5 rounded-xs border text-body-sm flex flex-col gap-1.5 ${
+                ar.needsConfirmation
+                  ? 'bg-amber-50/70 border-amber-300'
+                  : 'bg-light-surface-container-low/60 border-light-outline-variant/70'
+              }`}
+            >
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="flex flex-wrap items-center gap-1.5">
+                  <span className="font-mono font-label text-label-sm text-light-primary">
+                    {ar.receiptNo}
+                  </span>
+                  <span className="font-mono text-[11px] text-light-on-surface-variant tabular-nums">
+                    {ar.receiptDate}
+                  </span>
+                  <span className="font-mono font-label text-label-sm text-emerald-800 tabular-nums">
+                    {formatInr(ar.allocatedAmount)}
+                  </span>
+                  <span
+                    className={`px-1.5 py-0.5 rounded-xs border font-label text-[10px] uppercase ${
+                      ar.matchMode === 'manual'
+                        ? 'bg-indigo-50 text-indigo-800 border-indigo-200'
+                        : 'bg-emerald-50 text-emerald-900 border-emerald-200'
+                    }`}
+                  >
+                    {ar.matchMode}
+                  </span>
+                  {ar.needsConfirmation && (
+                    <span className="px-1.5 py-0.5 rounded-xs bg-amber-100 text-amber-950 border border-amber-400 font-label text-[10px] uppercase">
+                      Needs Confirmation
+                    </span>
+                  )}
+                  {!ar.needsConfirmation && ar.confirmedAt && (
+                    <span
+                      title={ar.confirmedBy ? `Confirmed by ${ar.confirmedBy}` : 'Confirmed'}
+                      className="px-1.5 py-0.5 rounded-xs bg-emerald-100 text-emerald-900 border border-emerald-300 font-label text-[10px] uppercase"
+                    >
+                      Confirmed
+                    </span>
+                  )}
+                </div>
+
+                {canMutateAlloc && ar.needsConfirmation && onConfirmAllocation && (
+                  <button
+                    type="button"
+                    disabled={isBusy}
+                    onClick={() => void onConfirmAllocation(ar.allocationId)}
+                    className="px-2 py-0.5 rounded-xs bg-emerald-700 text-white font-label text-[11px] cursor-pointer disabled:opacity-50"
+                  >
+                    {isBusy ? 'Saving...' : 'Confirm'}
+                  </button>
+                )}
+              </div>
+
+              {ar.confirmationReason && (
+                <div className="text-[11px] text-amber-950 leading-snug">
+                  {ar.confirmationReason}
+                </div>
+              )}
+
+              {canMutateAlloc && onChangeAllocationSemester && allComponentTargets.length > 1 && (
+                <div className="flex flex-wrap items-center gap-1.5 pt-0.5">
+                  <label className="text-[11px] text-light-on-surface-variant font-label">
+                    Change semester:
+                  </label>
+                  <select
+                    value={targetChoice}
+                    disabled={isBusy}
+                    onChange={(e) =>
+                      setSelectedSemByAlloc((prev) => ({
+                        ...prev,
+                        [ar.allocationId]: e.target.value,
+                      }))
+                    }
+                    className="px-2 py-0.5 rounded-xs border border-light-outline-variant bg-white font-body text-[11px]"
+                  >
+                    {allComponentTargets.map((opt) => (
+                      <option key={opt.registrationId} value={opt.registrationId}>
+                        {opt.label}
+                      </option>
+                    ))}
+                  </select>
+                  <button
+                    type="button"
+                    disabled={isBusy || !targetChoice}
+                    onClick={() => void onChangeAllocationSemester(ar.allocationId, targetChoice)}
+                    className="px-2 py-0.5 rounded-xs border border-light-outline-variant bg-white text-light-primary hover:bg-light-surface-container font-label text-[11px] cursor-pointer disabled:opacity-50"
+                  >
+                    {isBusy ? 'Moving...' : targetChoice === currentRegId ? 'Assign Here' : 'Move'}
+                  </button>
+                </div>
+              )}
+            </div>
+          );
+        })}
+      </div>
+    );
+  };
 
   return (
     <div
@@ -257,13 +441,26 @@ export const ExamCandidateDrawer: React.FC<ExamCandidateDrawerProps> = ({
               Why this status?
             </button>
           </div>
-          <button
-            type="button"
-            onClick={() => onOpenProfile(studentId)}
-            className="mb-1 px-2.5 py-1 rounded-xs border border-light-outline-variant bg-white font-label text-label-sm text-light-primary hover:bg-light-surface-container-low cursor-pointer"
-          >
-            Open Full Profile
-          </button>
+          <div className="flex items-center gap-2 mb-1">
+            {canAddOrEdit && candidate && onRecalculateAllocations && (
+              <button
+                type="button"
+                disabled={recalcDisabled}
+                title={recalcTitle}
+                onClick={() => void onRecalculateAllocations(studentId)}
+                className="px-2.5 py-1 rounded-xs border border-light-outline-variant bg-white font-label text-label-sm text-light-primary hover:bg-light-surface-container-low cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed"
+              >
+                {recalculatingAllocations ? 'Recalculating...' : 'Recalculate allocations'}
+              </button>
+            )}
+            <button
+              type="button"
+              onClick={() => onOpenProfile(studentId)}
+              className="px-2.5 py-1 rounded-xs border border-light-outline-variant bg-white font-label text-label-sm text-light-primary hover:bg-light-surface-container-low cursor-pointer"
+            >
+              Open Full Profile
+            </button>
+          </div>
         </div>
 
         {/* Body */}
@@ -339,6 +536,56 @@ export const ExamCandidateDrawer: React.FC<ExamCandidateDrawerProps> = ({
                 <div className="p-3 rounded-xs bg-amber-50 border border-amber-300 text-amber-950 font-body text-body-sm">
                   <strong className="font-label">Unallocated / Overpaid:</strong>{' '}
                   {formatInr(candidate?.unallocatedSurplusAmount)} in-window receipt balance exceeds allocated due.
+                </div>
+              )}
+
+              {candidate?.crossTypeSurplusSuggestions &&
+                candidate.crossTypeSurplusSuggestions.length > 0 && (
+                  <div className="flex flex-col gap-2">
+                    {candidate.crossTypeSurplusSuggestions.map((sugg, idx) => (
+                      <div
+                        key={`${sugg.sourceFeeId}-${sugg.targetRegistrationId}-${idx}`}
+                        className="p-3 rounded-xs bg-indigo-50 border border-indigo-300 text-indigo-950 font-body text-body-sm flex flex-wrap items-center justify-between gap-2"
+                      >
+                        <div className="flex-1 min-w-[200px]">
+                          <strong className="font-label block">
+                            Cross-Type Surplus Suggestion
+                          </strong>
+                          <span>{sugg.message}</span>
+                        </div>
+                        {canEdit && !hasIssuedAck && !isClosedNotif && onApplySurplusSuggestion && (
+                          <button
+                            type="button"
+                            disabled={allocationBusyId === `surplus-${sugg.sourceFeeId}-${sugg.targetRegistrationId}`}
+                            onClick={() => void onApplySurplusSuggestion(sugg)}
+                            className="px-3 py-1 rounded-xs bg-indigo-700 text-white font-label text-label-sm cursor-pointer disabled:opacity-50"
+                          >
+                            {allocationBusyId === `surplus-${sugg.sourceFeeId}-${sugg.targetRegistrationId}`
+                              ? 'Applying...'
+                              : 'Apply'}
+                          </button>
+                        )}
+                      </div>
+                    ))}
+                  </div>
+                )}
+
+              {candidate?.autoIssueBlockedReason && (
+                <div
+                  role="alert"
+                  className="p-3 rounded-xs bg-amber-50 border border-amber-400 text-amber-950 font-body text-body-sm"
+                >
+                  <strong className="font-label block">
+                    Not issued automatically
+                  </strong>
+                  <span>{candidate.autoIssueBlockedReason}</span>
+                </div>
+              )}
+
+              {candidate?.readyToIssueReason && !candidate.autoIssueBlockedReason && !candidate.acknowledgement && (
+                <div className="p-3 rounded-xs bg-emerald-50 border border-emerald-300 text-emerald-950 font-body text-body-sm">
+                  <strong className="font-label block">Ready to Issue</strong>
+                  <span>{candidate.readyToIssueReason}</span>
                 </div>
               )}
 
@@ -474,6 +721,7 @@ export const ExamCandidateDrawer: React.FC<ExamCandidateDrawerProps> = ({
                           </span>
                         )}
                       </div>
+                      {renderAllocatedReceipts(rc.allocatedReceipts, rc.registrationId)}
                       {rc.papers.length > 0 && (
                         <ul className="divide-y divide-light-outline-variant/60 border-t border-light-outline-variant/60 pt-1.5 text-body-sm">
                           {rc.papers.map((p) => (
@@ -540,6 +788,7 @@ export const ExamCandidateDrawer: React.FC<ExamCandidateDrawerProps> = ({
                             </span>
                           )}
                         </div>
+                        {renderAllocatedReceipts(sc.allocatedReceipts, sc.registrationId)}
                         {sc.papers.length > 0 && (
                           <ul className="divide-y divide-light-outline-variant/60 border-t border-light-outline-variant/60 pt-1.5 text-body-sm">
                             {sc.papers.map((p) => (

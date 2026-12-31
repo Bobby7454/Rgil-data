@@ -16,13 +16,20 @@ import {
   DEFAULT_WALKIN_TYPO_NAME_THRESHOLD,
   listFeeCounterCorrections,
   listFeeMatchReviews,
+  loadActiveStudentMetaMap,
   rejectFeeMatchReview,
   resolveIncomingRollNo,
   saveWalkinTypoVariantAlias,
   unlinkFeeMatch,
   upsertFeeMatchReviewForReceipt,
+  type ActiveCandidateMeta,
   type RollResolutionResult,
 } from './studentIdentity.ts';
+import {
+  getExamFeePushDiagnostics,
+  publishExamLiveEvent,
+  recordExamFeePushTiming,
+} from './liveEvents.ts';
 import {
   recalculateRevaluationApplicationFromAllocations,
   reconcileOpenNotificationsForFeePush,
@@ -87,6 +94,7 @@ interface DbExamFeeRow {
   academic_year: string;
   fee_head: ExamFeeHead;
   fee_type: ExamFeeType;
+  fee_type_note?: string;
   entry_kind?: string;
   amount: number;
   payment_mode: string;
@@ -554,6 +562,7 @@ function mapDbExamFeeRow(
     academicYear,
     feeHead: row.fee_head,
     feeType: row.fee_type,
+    feeTypeNote: String(row.fee_type_note || '') || undefined,
     entryKind: String(row.entry_kind || '') === 'walkin' ? 'walkin' : 'regular',
     amount,
     paymentMode: row.payment_mode,
@@ -1354,6 +1363,13 @@ export function softDeleteExamFees(params: {
     };
   });
 
+  publishExamLiveEvent({
+    type: 'fee_deleted',
+    studentIds: deletedStudentIds,
+    feeIds: targetFeeRows.map((f) => f.id),
+    count: targetFeeRows.length,
+  });
+
   return {
     deletedCount: targetFeeRows.length,
     tombstonedCount: targetFeeRows.length,
@@ -1458,6 +1474,13 @@ export function restoreExamFee(params: {
     }
   });
 
+  publishExamLiveEvent({
+    type: 'fee_restored',
+    studentIds: row.matched_student_id ? [row.matched_student_id] : [],
+    feeIds: [cleanId],
+    count: 1,
+  });
+
   return {
     restoredId: cleanId,
     receiptNo: row.receipt_no || row.receipt_id,
@@ -1550,6 +1573,7 @@ export function registerExamFeeRoutes({
     }
 
     try {
+      const pushStartMs = performance.now();
       const tombstones = loadActiveTombstoneLookup();
       const prefs = getAutomationSettings().prefs;
       const autoLinkNameThreshold =
@@ -1569,6 +1593,7 @@ export function registerExamFeeRoutes({
       let autoLinkedAadhaar = 0;
       let pendingReviewCount = 0;
       let conflictCount = 0;
+      let feeTypeOverriddenCount = 0;
 
       const results: ExamFeePushItemResult[] = [];
 
@@ -1583,6 +1608,7 @@ export function registerExamFeeRoutes({
         academic_year: string;
         fee_head: string;
         fee_type: string;
+        fee_type_note: string;
         entry_kind: string;
         amount: number;
         payment_mode: string;
@@ -1597,22 +1623,33 @@ export function registerExamFeeRoutes({
         matched_student_id: string;
         matched: number;
         capture: string;
+        semester_hint: number | null;
       }
 
-      const existingActiveRows = db
-        .prepare(
-          `SELECT id, receipt_id, receipt_no, receipt_date, academic_year,
-                  fee_head, fee_type, entry_kind, amount, payment_mode, payment_ref,
-                  counter, roll_no, student_name, father_name, course, batch,
-                  fee_student_id, matched_student_id, matched, capture
-           FROM exam_fees
-           WHERE deleted_at IS NULL`,
-        )
-        .all() as unknown as ExistingFeeMatchRow[];
+      const candidateReceiptIds = new Set<string>();
+      const candidateReceiptNos = new Set<string>();
+      for (const rawItem of body.items) {
+        if (!rawItem || typeof rawItem !== 'object' || Array.isArray(rawItem)) continue;
+        const it = rawItem as Record<string, unknown>;
+        const rNo = truncateStr(it.receipt_no, 64);
+        const rId = truncateStr(it.receipt_id, 64);
+        const cName = truncateStr(it.counter, 60);
+        const headRaw = truncateStr(it.fee_head, 60).replace(/\s+/g, ' ');
+        const headSpec = VALID_EXAM_FEE_HEAD_MAP.get(headRaw.toLowerCase());
+        if (rId) candidateReceiptIds.add(rId);
+        if (rNo) {
+          candidateReceiptNos.add(rNo);
+          if (headSpec) {
+            candidateReceiptIds.add(
+              `wk:${rNo.toLowerCase()}::${cName.toLowerCase()}::${headSpec.head.toLowerCase()}`.slice(0, 160),
+            );
+          }
+        }
+      }
 
       const existingByReceiptHead = new Map<string, ExistingFeeMatchRow>();
       const existingByNoHeadCounter = new Map<string, ExistingFeeMatchRow>();
-      for (const er of existingActiveRows) {
+      const recordExistingFeeRow = (er: ExistingFeeMatchRow): void => {
         existingByReceiptHead.set(
           `${String(er.receipt_id || '').toLowerCase()}::${String(er.fee_head || '').toLowerCase()}`,
           er,
@@ -1621,7 +1658,47 @@ export function registerExamFeeRoutes({
           `${String(er.receipt_no || '').trim().toLowerCase()}::${String(er.fee_head || '').trim().toLowerCase()}::${String(er.counter || '').trim().toLowerCase()}`,
           er,
         );
+      };
+
+      const candIdsList = Array.from(candidateReceiptIds);
+      if (candIdsList.length > 0) {
+        const idPh = candIdsList.map(() => '?').join(', ');
+        const rowsById = db
+          .prepare(
+            `SELECT id, receipt_id, receipt_no, receipt_date, academic_year,
+                    fee_head, fee_type, fee_type_note, entry_kind, amount, payment_mode, payment_ref,
+                    counter, roll_no, student_name, father_name, course, batch,
+                    fee_student_id, matched_student_id, matched, capture, semester_hint
+             FROM exam_fees
+             WHERE deleted_at IS NULL AND receipt_id IN (${idPh})`,
+          )
+          .all(...candIdsList) as unknown as ExistingFeeMatchRow[];
+        for (const er of rowsById) recordExistingFeeRow(er);
       }
+
+      const candNosList = Array.from(candidateReceiptNos);
+      if (candNosList.length > 0) {
+        const noPh = candNosList.map(() => '?').join(', ');
+        const rowsByNo = db
+          .prepare(
+            `SELECT id, receipt_id, receipt_no, receipt_date, academic_year,
+                    fee_head, fee_type, fee_type_note, entry_kind, amount, payment_mode, payment_ref,
+                    counter, roll_no, student_name, father_name, course, batch,
+                    fee_student_id, matched_student_id, matched, capture, semester_hint
+             FROM exam_fees
+             WHERE deleted_at IS NULL AND receipt_no IN (${noPh})`,
+          )
+          .all(...candNosList) as unknown as ExistingFeeMatchRow[];
+        for (const er of rowsByNo) recordExistingFeeRow(er);
+      }
+
+      let lazyActiveStudents: Map<string, ActiveCandidateMeta> | null = null;
+      const getActiveStudentsById = (): Map<string, ActiveCandidateMeta> => {
+        if (!lazyActiveStudents) {
+          lazyActiveStudents = loadActiveStudentMetaMap();
+        }
+        return lazyActiveStudents;
+      };
 
       interface PreparedFeeRow {
         id: string;
@@ -1631,6 +1708,7 @@ export function registerExamFeeRoutes({
         academicYear: string;
         feeHead: ExamFeeHead;
         feeType: ExamFeeType;
+        feeTypeNote: string;
         entryKind: 'regular' | 'walkin';
         amount: number;
         paymentMode: string;
@@ -1645,6 +1723,7 @@ export function registerExamFeeRoutes({
         matchedStudentId: string;
         matched: number;
         capture: ExamFeeCaptureMode;
+        semesterHint: number | null;
         resolution: RollResolutionResult;
         isWalkinTypoAuto: boolean;
       }
@@ -1770,15 +1849,15 @@ export function registerExamFeeRoutes({
             : 'regular';
 
         const academicYear = normalizeAcademicYear(truncateStr(item.academic_year, 24), receiptDate);
-        const feeTypeRaw = truncateStr(item.fee_type, 24).toLowerCase();
-        const feeType: ExamFeeType =
-          feeTypeRaw === 'revaluation'
-            ? 'Revaluation'
-            : feeTypeRaw === 'supplementary'
-              ? 'Supplementary'
-              : feeTypeRaw === 'regular'
-                ? 'Regular'
-                : headSpec.defaultType;
+        const rawFeeTypeTrimmed = truncateStr(item.fee_type, 24);
+        const feeType: ExamFeeType = headSpec.defaultType;
+        const feeTypeNote =
+          rawFeeTypeTrimmed && rawFeeTypeTrimmed.toLowerCase() !== feeType.toLowerCase()
+            ? `Fee type overridden from "${rawFeeTypeTrimmed}" to "${feeType}" based on fee head "${headSpec.head}".`
+            : '';
+        if (feeTypeNote) {
+          feeTypeOverriddenCount++;
+        }
 
         const itemCaptureRaw = truncateStr(item.capture, 20).toLowerCase();
         const capture: ExamFeeCaptureMode =
@@ -1794,6 +1873,9 @@ export function registerExamFeeRoutes({
         const rawBatch = truncateStr(item.batch, 32);
         const paymentMode = truncateStr(item.payment_mode, 40);
         const feeStudentId = truncateStr(item.fee_student_id, 40);
+        const rawSemHint = Number(item.semester_hint ?? item.semesterHint ?? item.semester);
+        const semesterHint =
+          Number.isInteger(rawSemHint) && rawSemHint >= 1 && rawSemHint <= 10 ? rawSemHint : null;
 
         const batchDedupKey = `${receiptNo.toLowerCase()}::${headSpec.head.toLowerCase()}::${counter.toLowerCase()}`;
         const batchIdKey = `${incomingReceiptId.toLowerCase()}::${headSpec.head.toLowerCase()}`;
@@ -1822,6 +1904,7 @@ export function registerExamFeeRoutes({
           walkinExactNameThreshold,
           walkinConflictNameThreshold,
           walkinTypoNameThreshold,
+          getActiveStudentsById,
         });
 
         // Look up existing row by (receipt_id, fee_head) OR (receipt_no, fee_head, counter)
@@ -1853,6 +1936,7 @@ export function registerExamFeeRoutes({
             existingRow.receipt_date === receiptDate &&
             existingRow.academic_year === academicYear &&
             existingRow.fee_type === feeType &&
+            String(existingRow.fee_type_note || '') === feeTypeNote &&
             Math.abs(Number(existingRow.amount) - amount) < 0.005 &&
             existingRow.payment_mode === paymentMode &&
             existingRow.payment_ref === paymentRef &&
@@ -1861,7 +1945,8 @@ export function registerExamFeeRoutes({
             existingRow.student_name === studentName &&
             existingRow.father_name === fatherName &&
             (existingRow.entry_kind || 'regular') === entryKind &&
-            existingRow.capture === capture;
+            existingRow.capture === capture &&
+            (existingRow.semester_hint ?? null) === semesterHint;
 
           if (samePayload) {
             ignored++;
@@ -1916,12 +2001,20 @@ export function registerExamFeeRoutes({
           itemReason = 'No matching student record found; stored as unmatched.';
         }
 
-        results.push({
+        if (feeTypeNote) {
+          itemReason = `${itemReason} ${feeTypeNote}`;
+        }
+
+        const itemRes: ExamFeePushItemResult = {
           receipt_no: receiptNo,
           fee_head: headSpec.head,
           status: itemStatus,
           reason: itemReason,
-        });
+        };
+        if (feeTypeNote) {
+          itemRes.fee_type_note = feeTypeNote;
+        }
+        results.push(itemRes);
 
         toUpsert.set(rowId, {
           id: rowId,
@@ -1931,6 +2024,7 @@ export function registerExamFeeRoutes({
           academicYear,
           feeHead: headSpec.head,
           feeType,
+          feeTypeNote,
           entryKind,
           amount,
           paymentMode,
@@ -1945,6 +2039,7 @@ export function registerExamFeeRoutes({
           matchedStudentId: resolution.matchedStudentId,
           matched: resolution.matched ? 1 : 0,
           capture,
+          semesterHint,
           resolution,
           isWalkinTypoAuto,
         });
@@ -1956,11 +2051,11 @@ export function registerExamFeeRoutes({
         const upsertStmt = db.prepare(`
           INSERT INTO exam_fees (
             id, receipt_id, receipt_no, receipt_date, academic_year,
-            fee_head, fee_type, entry_kind, amount, payment_mode, payment_ref,
+            fee_head, fee_type, fee_type_note, entry_kind, amount, payment_mode, payment_ref,
             counter, roll_no, student_name, father_name, course,
             batch, fee_student_id, matched_student_id, matched, source,
-            capture, received_at, synced_at, created_at, updated_at
-          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            capture, semester_hint, received_at, synced_at, created_at, updated_at
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
           ON CONFLICT(id) DO UPDATE SET
             receipt_id = excluded.receipt_id,
             receipt_no = excluded.receipt_no,
@@ -1968,6 +2063,7 @@ export function registerExamFeeRoutes({
             academic_year = excluded.academic_year,
             fee_head = excluded.fee_head,
             fee_type = excluded.fee_type,
+            fee_type_note = excluded.fee_type_note,
             entry_kind = excluded.entry_kind,
             amount = excluded.amount,
             payment_mode = excluded.payment_mode,
@@ -1992,6 +2088,7 @@ export function registerExamFeeRoutes({
               WHEN excluded.capture = 'resync' THEN 'resync'
               ELSE exam_fees.capture
             END,
+            semester_hint = COALESCE(excluded.semester_hint, exam_fees.semester_hint),
             received_at = CASE
               WHEN exam_fees.received_at != '' THEN exam_fees.received_at
               ELSE excluded.received_at
@@ -2010,6 +2107,7 @@ export function registerExamFeeRoutes({
               row.academicYear,
               row.feeHead,
               row.feeType,
+              row.feeTypeNote,
               row.entryKind,
               row.amount,
               row.paymentMode,
@@ -2025,6 +2123,7 @@ export function registerExamFeeRoutes({
               row.matched,
               source,
               row.capture,
+              row.semesterHint,
               nowIso,
               nowIso,
               nowIso,
@@ -2064,7 +2163,7 @@ export function registerExamFeeRoutes({
             actorRole: 'integration',
             action: 'EXAM_FEES_SYNCED',
             target: `${toUpsert.size} receipt item(s)`,
-            details: `Synced ${toUpsert.size} exam fee item(s) [capture=${defaultCapture}] from ${source} (${unmatched} unmatched, ${autoLinkedAadhaar} auto-linked by Aadhaar, ${pendingReviewCount} pending review, ${conflictCount} conflict, ${ignored} ignored, ${tombstoneIgnored} tombstoned, ${invalid} invalid).`,
+            details: `Synced ${toUpsert.size} exam fee item(s) [capture=${defaultCapture}] from ${source} (${unmatched} unmatched, ${autoLinkedAadhaar} auto-linked by Aadhaar, ${pendingReviewCount} pending review, ${conflictCount} conflict, ${feeTypeOverriddenCount} fee_type overridden from fee_head, ${ignored} ignored, ${tombstoneIgnored} tombstoned, ${invalid} invalid).`,
             ipAddress: extractClientIp(req),
           });
 
@@ -2100,6 +2199,33 @@ export function registerExamFeeRoutes({
         });
       }
 
+      const processingMs = Number((performance.now() - pushStartMs).toFixed(2));
+      recordExamFeePushTiming({
+        durationMs: processingMs,
+        itemCount: body.items.length,
+        at: nowIso,
+      });
+      console.warn(
+        `[exam-fees] push received=${body.items.length} upserted=${toUpsert.size} ignored=${ignored} invalid=${invalid} fee_type_overridden=${feeTypeOverriddenCount} processing_ms=${processingMs}`,
+      );
+
+      if (toUpsert.size > 0) {
+        const eventStudentIds = Array.from(
+          new Set(
+            Array.from(toUpsert.values())
+              .map((r) => r.matchedStudentId)
+              .filter(Boolean),
+          ),
+        );
+        publishExamLiveEvent({
+          type: 'fee_push',
+          studentIds: eventStudentIds,
+          feeIds: Array.from(toUpsert.keys()),
+          count: toUpsert.size,
+          timestamp: nowIso,
+        });
+      }
+
       res.json({
         ok: true,
         received: body.items.length,
@@ -2111,8 +2237,10 @@ export function registerExamFeeRoutes({
         autoLinkedAadhaar,
         pendingReviewCount,
         conflictCount,
+        feeTypeOverriddenCount,
         reconciledNotifications,
         capture: defaultCapture,
+        processing_ms: processingMs,
         lastSynced: nowIso,
         results,
       });
@@ -2418,6 +2546,10 @@ export function registerExamFeeRoutes({
           actor,
           ipAddress: extractClientIp(req),
         });
+        publishExamLiveEvent({
+          type: 'fee_review',
+          studentIds: [studentId],
+        });
         res.json({ ok: true, ...out });
       } catch (err) {
         const msg = err instanceof Error ? err.message : 'Failed to confirm fee match.';
@@ -2445,6 +2577,7 @@ export function registerExamFeeRoutes({
           actor,
           ipAddress: extractClientIp(req),
         });
+        publishExamLiveEvent({ type: 'fee_review' });
         res.json({ ok: true, ...out });
       } catch (err) {
         const msg = err instanceof Error ? err.message : 'Failed to reject fee match.';
@@ -2480,6 +2613,10 @@ export function registerExamFeeRoutes({
           actor,
           ipAddress: extractClientIp(req),
         });
+        publishExamLiveEvent({
+          type: 'fee_review',
+          studentIds: out.student?.id ? [String(out.student.id)] : [],
+        });
         res.status(201).json({ ok: true, ...out });
       } catch (err) {
         const msg = err instanceof Error ? err.message : 'Failed to create student from fee review.';
@@ -2503,6 +2640,7 @@ export function registerExamFeeRoutes({
         actor,
         ipAddress: extractClientIp(req),
       });
+      publishExamLiveEvent({ type: 'fee_review' });
       res.json({ ok: true, ...out });
     } catch (err) {
       const msg = err instanceof Error ? err.message : 'Failed to unlink fee match.';
@@ -2516,6 +2654,22 @@ export function registerExamFeeRoutes({
 
   app.post('/api/fee-matches/reviews/:id/unlink', requireAuth, requirePermission('canEdit'), handleUnlink);
   app.post('/api/exam-fees/:id/unlink', requireAuth, requirePermission('canEdit'), handleUnlink);
+
+  app.get('/api/exam-fees/diagnostics', requireAuth, requirePermission('canView'), (_req: Request, res: Response) => {
+    try {
+      res.json({
+        ok: true,
+        ...getExamFeePushDiagnostics(),
+      });
+    } catch (err) {
+      res.status(500).json({
+        ok: false,
+        error: redactAadhaarInString(
+          err instanceof Error ? err.message : 'Failed to load push diagnostics.',
+        ),
+      });
+    }
+  });
 
   app.get('/api/exam-fees/corrections-report', requireAuth, requirePermission('canView'), (_req: Request, res: Response) => {
     try {

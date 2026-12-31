@@ -89,6 +89,7 @@ import {
   type ActiveCohortLookup,
 } from './server/examTimetableParser.ts';
 import { registerExamFeeRoutes } from './server/examFees.ts';
+import { subscribeExamLiveEvents } from './server/liveEvents.ts';
 import {
   autoLinkUnmatchedFeesToStudents,
   buildAndSaveDailySummary,
@@ -3376,6 +3377,15 @@ async function startServer(): Promise<void> {
     extractClientIp,
     verifyExamFeeApiKey,
   });
+
+  app.get(
+    '/api/exams/live-events',
+    requireAuth,
+    requirePermission('canView'),
+    (_req: AuthenticatedRequest, res: Response) => {
+      subscribeExamLiveEvents(res);
+    },
+  );
 
   // --- University Readmission & On-TC Order Processing Routes ---
 

@@ -46,6 +46,7 @@ test('Walk-in auto-allocation: first-year Sem 1 creation, same-tx triggers, FIFO
         reconcileOpenNotificationsForFeePush,
         registerExamNotificationRoutes,
         unlinkExamFeeAllocation,
+        voidNotificationAcknowledgement,
       } from './server/examNotifications.ts';
       import {
         applyRegNoMappings,
@@ -100,11 +101,12 @@ test('Walk-in auto-allocation: first-year Sem 1 creation, same-tx triggers, FIFO
         };
 
         try {
-          const nowIso = '2026-12-26T05:00:00.000Z';
-          const receiptDate = '2026-12-26';
-          const applyFrom = '2026-12-20';
-          const lastDateNoFine = '2027-01-10';
-          const lastDateWithFine = '2027-01-20';
+          const todayStr = new Date().toISOString().slice(0, 10);
+          const nowIso = todayStr + 'T05:00:00.000Z';
+          const receiptDate = todayStr;
+          const applyFrom = new Date(Date.now() - 6 * 86_400_000).toISOString().slice(0, 10);
+          const lastDateNoFine = new Date(Date.now() + 15 * 86_400_000).toISOString().slice(0, 10);
+          const lastDateWithFine = new Date(Date.now() + 25 * 86_400_000).toISOString().slice(0, 10);
 
           const aadZzTwo = makeVerhoeffAadhaar('51928374651');
           const aadTypoStu = makeVerhoeffAadhaar('62938475102');
@@ -472,7 +474,18 @@ test('Walk-in auto-allocation: first-year Sem 1 creation, same-tx triggers, FIFO
             .prepare('SELECT id, allocated_amount, match_mode, status FROM exam_fee_allocations WHERE notification_id = ? AND student_id = ?')
             .all(notifId, 'stu_map_wait');
 
-          // 7. Manual Unlink stays unlinked on re-run, and Manual Attach sets match_mode = 'manual' + appears in Why this status?
+          // 7. Void auto-issued ack first (ack protection), then manual Unlink stays unlinked on re-run, and Manual Attach sets match_mode = 'manual'
+          const zzTwoAck = db
+            .prepare("SELECT id FROM exam_acknowledgements WHERE notification_id = ? AND student_id = 'stu_zz_two' AND status = 'Issued'")
+            .get(notifId);
+          if (zzTwoAck?.id) {
+            voidNotificationAcknowledgement({
+              notificationId: notifId,
+              ackId: zzTwoAck.id,
+              reason: 'Void auto-issued ack to test manual unlink hold',
+              actor: { id: 'usr_admin', username: 'exam_admin', role: 'super_admin' },
+            });
+          }
           const firstAllocId = allocsZzTwo[0].id;
           unlinkExamFeeAllocation({
             allocationId: firstAllocId,
@@ -659,7 +672,7 @@ test('Walk-in auto-allocation: first-year Sem 1 creation, same-tx triggers, FIFO
     assert.equal(data.regsAfterZzTwo[0].semester, 1);
     assert.equal(data.regsAfterZzTwo[0].fee_due, 1000);
     assert.equal(data.regsAfterZzTwo[0].fee_paid, 1000);
-    assert.equal(data.regsAfterZzTwo[0].status, 'Paid');
+    assert.equal(data.regsAfterZzTwo[0].status, 'Acknowledged');
 
     assert.equal(data.allocsZzTwo.length, 1);
     assert.equal(data.allocsZzTwo[0].match_mode, 'auto');

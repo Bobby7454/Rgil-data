@@ -686,12 +686,12 @@ test('1, 3, 5, 8, 9. Windowed matching, fee-head separation, ascending order, no
   const cStu1 = candRes.data.combined.find((c) => c.studentId === 'stu_acct_1')!;
   assert.equal(cStu1.regularComponent?.feeDue, 1000);
   assert.equal(cStu1.regularComponent?.feePaid, 1000, 'Overpayment must cap at feeDue=1000');
-  assert.equal(cStu1.regularComponent?.registrationStatus, 'Paid');
+  assert.equal(cStu1.regularComponent?.registrationStatus, 'Acknowledged');
   assert.equal(cStu1.supplementaryComponents[0].semester, 1);
   assert.equal(cStu1.supplementaryComponents[0].allocatedReceipts?.[0]?.receiptNo, 'R-9102');
   assert.equal(cStu1.supplementaryComponents[1].semester, 3);
   assert.equal(cStu1.supplementaryComponents[1].allocatedReceipts?.[0]?.receiptNo, 'R-9103');
-  assert.equal(cStu1.overallStatus, 'Paid');
+  assert.equal(cStu1.overallStatus, 'Acknowledged');
 
   // Verify overpayment receipt breakdown on GET /api/exam-fees
   const stu1Receipts = await fetchReceipts('249028400101');
@@ -715,7 +715,7 @@ test('1, 3, 5, 8, 9. Windowed matching, fee-head separation, ascending order, no
   // Verify stu_acct_3 resync receipt inside highest fine window auto-matched with timingClassification='Backfilled'
   const cStu3 = candRes.data.combined.find((c) => c.studentId === 'stu_acct_3')!;
   assert.equal(cStu3.feePaid, 1000);
-  assert.equal(cStu3.overallStatus, 'Paid');
+  assert.equal(cStu3.overallStatus, 'Acknowledged');
   const stu3Receipts = await fetchReceipts('249028400103');
   const resyncWinRcpt = stu3Receipts.find((r) => r.receiptId === 'RCPT-A3-RESYNC-WIN')!;
   assert.equal(resyncWinRcpt.timingClassification, 'Backfilled');
@@ -819,15 +819,22 @@ test('10, 11, 12. Closing freezes notification; unlink blocks non-partial Issued
   const notifA = examNotifsMod.getAllExamNotifications('active').find((n) => n.reference === 'ANUR/2026/WIN-A')!;
   assert.ok(notifA);
 
-  // Issue non-partial acknowledgement for stu_acct_3 (who paid 1000/1000)
-  const ackRes = await apiJson<{ ok: boolean; acknowledgement: { id: string } }>(
+  // Verify stu_acct_3 already received auto-issued acknowledgement; manual duplicate issue returns 409
+  const autoAckRow = dbRef
+    .prepare(
+      `SELECT id FROM exam_acknowledgements WHERE notification_id = ? AND student_id = 'stu_acct_3' AND status = 'Issued'`,
+    )
+    .get(notifA.id) as { id: string } | undefined;
+  assert.ok(autoAckRow?.id, 'stu_acct_3 must have auto-issued active acknowledgement');
+
+  const ackRes = await apiJson<{ ok: boolean; error?: string }>(
     `/api/exam-notifications/${notifA.id}/acknowledgements/issue`,
     {
       method: 'POST',
       body: { studentId: 'stu_acct_3' },
     },
   );
-  assert.equal(ackRes.status, 201);
+  assert.equal(ackRes.status, 409);
 
   const stu3Receipts = await fetchReceipts('249028400103');
   const stu3AllocId = stu3Receipts.find((r) => r.receiptId === 'RCPT-A3-RESYNC-WIN')!.allocations![0].id;
@@ -841,7 +848,7 @@ test('10, 11, 12. Closing freezes notification; unlink blocks non-partial Issued
 
   // Void acknowledgement first, then unlink stu_acct_3 allocation -> 200 OK
   const voidRes = await apiJson(
-    `/api/exam-notifications/${notifA.id}/acknowledgements/${ackRes.data.acknowledgement.id}/void`,
+    `/api/exam-notifications/${notifA.id}/acknowledgements/${autoAckRow.id}/void`,
     {
       method: 'POST',
       body: { reason: 'Correction required before unlink' },
@@ -1414,7 +1421,7 @@ test('14. Stage 2 Reconcile Preview/Apply/Undo, real 249029700006 Historical bug
   const fixedReal = (applyRes.data.combined || []).find((c) => c.studentId === stuReal.id)!;
   assert.equal(fixedReal.feeDue, 1000);
   assert.equal(fixedReal.feePaid, 1000);
-  assert.equal(fixedReal.overallStatus, 'Paid');
+  assert.equal(fixedReal.overallStatus, 'Acknowledged');
   assert.equal(fixedReal.unallocatedSurplusAmount, 1000);
   assert.equal(fixedReal.hasOverpaymentWarning, true);
   assert.ok(fixedReal.needsAttentionReasons?.some((r) => r.includes('Unallocated / Overpaid')));
@@ -1450,6 +1457,15 @@ test('14. Stage 2 Reconcile Preview/Apply/Undo, real 249029700006 Historical bug
   assert.equal(previewSecond.status, 200);
   assert.equal(previewSecond.data.preview.hasChanges, false);
   assert.equal(previewSecond.data.preview.affectedReceipts.length, 0);
+
+  // Void stuReal's auto-issued ack so subsequent Undo + PUT historical-prune check is not blocked by ack protection
+  if (fixedReal.acknowledgement?.id) {
+    const voidRealAck = await apiJson(
+      `/api/exam-notifications/${notif.id}/acknowledgements/${fixedReal.acknowledgement.id}/void`,
+      { method: 'POST', body: { reason: 'Void auto-issued ack before testing undo & re-prune' } },
+    );
+    assert.equal(voidRealAck.status, 200);
+  }
 
   // Verify Undo Reconcile Batch restores exact previous state
   const undoRes = await apiJson<{ ok: boolean; restoredCount: number }>(
