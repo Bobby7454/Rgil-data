@@ -22,7 +22,7 @@ import {
   type SolverReceiptInput,
 } from './examAllocationsEngine.ts';
 import { parseNotificationPdfBuffer } from './examNotificationParser.ts';
-import { publishExamLiveEvent } from './liveEvents.ts';
+import { applyFeeCounterCors, publishExamLiveEvent } from './liveEvents.ts';
 import {
   courseKeyOf,
   normalizeResultDateIso,
@@ -10827,6 +10827,7 @@ function resolveStudentForCounterQuery(params: {
   rollNo?: string;
   regNo?: string;
   aadhaarNo?: string;
+  receiptNo?: string;
 }): CounterResolvedStudent | null {
   const selectSql = `SELECT id, reg_no, admission_no, course, batch, status, aadhaar_last4, data_json
                      FROM students
@@ -10931,16 +10932,72 @@ function resolveStudentForCounterQuery(params: {
     }
   }
 
+  const cleanReceiptNo = safeTruncate(params.receiptNo, 80);
+  if (cleanReceiptNo) {
+    const feeRow = db
+      .prepare(
+        `SELECT matched_student_id, roll_no
+         FROM exam_fees
+         WHERE deleted_at IS NULL
+           AND (receipt_no = ? OR UPPER(TRIM(receipt_no)) = UPPER(?))
+         ORDER BY matched DESC, received_at DESC, created_at DESC
+         LIMIT 1`,
+      )
+      .get(cleanReceiptNo, cleanReceiptNo) as unknown as
+      | { matched_student_id?: string; roll_no?: string }
+      | undefined;
+    if (feeRow) {
+      const matchedStuId = safeTruncate(feeRow.matched_student_id, 100);
+      if (matchedStuId) {
+        const byId = db.prepare(`${selectSql} AND id = ? LIMIT 1`).get(matchedStuId) as unknown as
+          | Record<string, unknown>
+          | undefined;
+        if (byId) return hydrate(byId);
+      }
+      const feeRoll = safeTruncate(feeRow.roll_no, 60);
+      if (feeRoll) {
+        const viaRoll = resolveStudentForCounterQuery({ rollNo: feeRoll });
+        if (viaRoll) return viaRoll;
+      }
+    }
+  }
+
   return null;
 }
 
 function pickNotificationForCounterQuery(
   studentId: string,
   requestedNotificationId?: string,
+  receiptNo?: string,
 ): ExamNotificationRecord | null {
   const cleanNotifId = safeTruncate(requestedNotificationId, 100);
   if (cleanNotifId) {
     return getExamNotificationById(cleanNotifId);
+  }
+
+  const cleanReceiptNo = safeTruncate(receiptNo, 80);
+  if (cleanReceiptNo) {
+    const allocNotifRow = db
+      .prepare(
+        `SELECT efa.notification_id
+         FROM exam_fee_allocations efa
+         INNER JOIN exam_fees ef ON ef.id = efa.exam_fee_id
+         INNER JOIN exam_notifications en ON en.id = efa.notification_id
+         WHERE ef.deleted_at IS NULL
+           AND (ef.receipt_no = ? OR UPPER(TRIM(ef.receipt_no)) = UPPER(?))
+           AND efa.student_id = ?
+           AND efa.status = 'active'
+           AND en.deleted_at IS NULL
+         ORDER BY efa.created_at DESC
+         LIMIT 1`,
+      )
+      .get(cleanReceiptNo, cleanReceiptNo, studentId) as unknown as
+      | { notification_id: string }
+      | undefined;
+    if (allocNotifRow) {
+      const n = getExamNotificationById(String(allocNotifRow.notification_id));
+      if (n) return n;
+    }
   }
 
   const ackNotifRow = db
@@ -10982,10 +11039,14 @@ export function buildCounterAcknowledgementStatus(params: {
   rollNo?: string;
   regNo?: string;
   aadhaarNo?: string;
+  receiptNo?: string;
   notificationId?: string;
 }): {
   ok: boolean;
   status: 'issued' | 'voided' | 'not_issued' | 'not_found';
+  state: 'issued' | 'ready' | 'voided' | 'not_ready' | 'not_found';
+  can_issue: boolean;
+  message: string;
   readyToPrint: boolean;
   canCounterIssue: boolean;
   student: CounterResolvedStudent | null;
@@ -11011,9 +11072,24 @@ export function buildCounterAcknowledgementStatus(params: {
   const canCounterIssue = process.env.COUNTER_CAN_ISSUE_ACK === 'true';
   const student = resolveStudentForCounterQuery(params);
   if (!student) {
+    let notFoundMsg = 'Student record not found.';
+    const cleanReceiptNo = safeTruncate(params.receiptNo, 80);
+    if (cleanReceiptNo) {
+      const feeExists = db
+        .prepare(
+          `SELECT id, matched FROM exam_fees WHERE deleted_at IS NULL AND (receipt_no = ? OR UPPER(TRIM(receipt_no)) = UPPER(?)) LIMIT 1`,
+        )
+        .get(cleanReceiptNo, cleanReceiptNo) as unknown as { id: string; matched: number } | undefined;
+      notFoundMsg = feeExists
+        ? 'Receipt received; student match is pending review in Records app.'
+        : `Receipt "${cleanReceiptNo}" or student record not found in Records app.`;
+    }
     return {
       ok: true,
       status: 'not_found',
+      state: 'not_found',
+      can_issue: false,
+      message: notFoundMsg,
       readyToPrint: false,
       canCounterIssue,
       student: null,
@@ -11024,11 +11100,14 @@ export function buildCounterAcknowledgementStatus(params: {
     };
   }
 
-  const notif = pickNotificationForCounterQuery(student.id, params.notificationId);
+  const notif = pickNotificationForCounterQuery(student.id, params.notificationId, params.receiptNo);
   if (!notif) {
     return {
       ok: true,
       status: 'not_found',
+      state: 'not_found',
+      can_issue: false,
+      message: 'No active exam notification found for this student.',
       readyToPrint: false,
       canCounterIssue,
       student,
@@ -11084,10 +11163,38 @@ export function buildCounterAcknowledgementStatus(params: {
     : voidedAck
       ? 'voided'
       : 'not_issued';
+  const isReady = Boolean(comb && comb.overallStatus === 'Paid' && !comb.autoIssueBlockedReason);
+  const state: 'issued' | 'ready' | 'voided' | 'not_ready' =
+    status === 'issued'
+      ? 'issued'
+      : status === 'voided'
+        ? 'voided'
+        : isReady
+          ? 'ready'
+          : 'not_ready';
+  const can_issue = state === 'ready' ? canCounterIssue : false;
+  const message =
+    state === 'issued'
+      ? 'Acknowledgement is ready to print.'
+      : state === 'voided'
+        ? voidedAck
+          ? `Acknowledgement ${voidedAck.acknowledgementNo} is voided (${voidedAck.voidReason || 'Voided by office'}).`
+          : 'Previous acknowledgement was voided.'
+        : state === 'ready'
+          ? canCounterIssue
+            ? 'Ready to issue acknowledgement.'
+            : 'Full fee paid; issue acknowledgement from Records app or enable counter issuing.'
+          : comb?.autoIssueBlockedReason ||
+            (comb && comb.balance > 0
+              ? `Fee balance Rs ${comb.balance} remaining.`
+              : 'Acknowledgement is not ready yet.');
 
   return {
     ok: true,
     status,
+    state,
+    can_issue,
+    message,
     readyToPrint: Boolean(issuedAck),
     canCounterIssue,
     student,
@@ -11112,12 +11219,13 @@ function renderCounterAcknowledgementPrintSlip(params: {
   rollNo?: string;
   regNo?: string;
   aadhaarNo?: string;
+  receiptNo?: string;
   notificationId?: string;
 }): { statusCode: number; html: string } {
   const statusData = buildCounterAcknowledgementStatus(params);
   if (!statusData.student || !statusData.notification || !statusData.acknowledgement) {
     const reason = !statusData.student
-      ? 'Student record not found.'
+      ? statusData.message || 'Student record not found.'
       : !statusData.notification
         ? 'No exam notification found.'
         : statusData.voidedAcknowledgement
@@ -12919,7 +13027,13 @@ export function registerExamNotificationRoutes({
     },
   );
 
+  app.options('/api/exams/eligibility', (req: Request, res: Response) => {
+    applyFeeCounterCors(req, res);
+    res.status(204).end();
+  });
+
   app.get('/api/exams/eligibility', (req: Request, res: Response, next: NextFunction) => {
+    applyFeeCounterCors(req, res);
     const runHandler = () => {
       const rollNo = safeTruncate(req.query.roll_no ?? req.query.rollNo, 40);
       if (!rollNo) {
@@ -12963,10 +13077,11 @@ export function registerExamNotificationRoutes({
     next: NextFunction,
     handler: (actor?: { id: string | null; username: string; role: string }) => void,
   ): void => {
+    applyFeeCounterCors(req, res);
     if (req.headers['x-api-key'] !== undefined && verifyExamFeeApiKey) {
       const keyRes = verifyExamFeeApiKey(req);
       if (!keyRes.ok) {
-        res.status(keyRes.status).json({ ok: false, error: keyRes.error });
+        res.status(keyRes.status).json({ ok: false, error: keyRes.error, message: keyRes.error });
         return;
       }
       handler({ id: null, username: 'fee-counter', role: 'system' });
@@ -12983,6 +13098,11 @@ export function registerExamNotificationRoutes({
     });
   };
 
+  app.options('/api/exams/acknowledgement/status', (req: Request, res: Response) => {
+    applyFeeCounterCors(req, res);
+    res.status(204).end();
+  });
+
   app.get('/api/exams/acknowledgement/status', (req: Request, res: Response, next: NextFunction) => {
     runWithCounterKeyOrAuth(req, res, next, () => {
       res.setHeader('Cache-Control', 'no-store');
@@ -12990,11 +13110,15 @@ export function registerExamNotificationRoutes({
       const rollNo = safeTruncate(req.query.roll_no ?? req.query.rollNo, 60);
       const regNo = safeTruncate(req.query.reg_no ?? req.query.regNo, 60);
       const aadhaarNo = safeTruncate(req.query.aadhaar_no ?? req.query.aadhaarNo, 40);
+      const receiptNo = safeTruncate(req.query.receipt_no ?? req.query.receiptNo, 80);
       const notificationId = safeTruncate(req.query.notification_id ?? req.query.notificationId, 100);
-      if (!studentId && !rollNo && !regNo && !aadhaarNo) {
+      if (!studentId && !rollNo && !regNo && !aadhaarNo && !receiptNo) {
+        const errMsg =
+          'At least one identifier (student_id, roll_no, reg_no, aadhaar_no, or receipt_no) is required.';
         res.status(400).json({
           ok: false,
-          error: 'At least one student identifier (student_id, roll_no, reg_no, or aadhaar_no) is required.',
+          error: errMsg,
+          message: errMsg,
         });
         return;
       }
@@ -13003,10 +13127,16 @@ export function registerExamNotificationRoutes({
         rollNo: rollNo || undefined,
         regNo: regNo || undefined,
         aadhaarNo: aadhaarNo || undefined,
+        receiptNo: receiptNo || undefined,
         notificationId: notificationId || undefined,
       });
       res.json(data);
     });
+  });
+
+  app.options('/api/exams/acknowledgement/print', (req: Request, res: Response) => {
+    applyFeeCounterCors(req, res);
+    res.status(204).end();
   });
 
   app.get('/api/exams/acknowledgement/print', (req: Request, res: Response, next: NextFunction) => {
@@ -13018,25 +13148,35 @@ export function registerExamNotificationRoutes({
       const rollNo = safeTruncate(req.query.roll_no ?? req.query.rollNo, 60);
       const regNo = safeTruncate(req.query.reg_no ?? req.query.regNo, 60);
       const aadhaarNo = safeTruncate(req.query.aadhaar_no ?? req.query.aadhaarNo, 40);
+      const receiptNo = safeTruncate(req.query.receipt_no ?? req.query.receiptNo, 80);
       const notificationId = safeTruncate(req.query.notification_id ?? req.query.notificationId, 100);
       const { statusCode, html } = renderCounterAcknowledgementPrintSlip({
         studentId: studentId || undefined,
         rollNo: rollNo || undefined,
         regNo: regNo || undefined,
         aadhaarNo: aadhaarNo || undefined,
+        receiptNo: receiptNo || undefined,
         notificationId: notificationId || undefined,
       });
       res.status(statusCode).send(html);
     });
   });
 
+  app.options('/api/exams/acknowledgement/issue', (req: Request, res: Response) => {
+    applyFeeCounterCors(req, res);
+    res.status(204).end();
+  });
+
   app.post('/api/exams/acknowledgement/issue', (req: Request, res: Response, next: NextFunction) => {
     runWithCounterKeyOrAuth(req, res, next, (actor) => {
       res.setHeader('Cache-Control', 'no-store');
       if (process.env.COUNTER_CAN_ISSUE_ACK !== 'true') {
+        const errMsg =
+          'Counter acknowledgement issuing is disabled (COUNTER_CAN_ISSUE_ACK is not enabled).';
         res.status(403).json({
           ok: false,
-          error: 'Counter acknowledgement issuing is disabled (COUNTER_CAN_ISSUE_ACK is not enabled).',
+          error: errMsg,
+          message: errMsg,
         });
         return;
       }
@@ -13045,20 +13185,30 @@ export function registerExamNotificationRoutes({
       const rollNo = safeTruncate(body.roll_no ?? body.rollNo, 60);
       const regNo = safeTruncate(body.reg_no ?? body.regNo, 60);
       const aadhaarNo = safeTruncate(body.aadhaar_no ?? body.aadhaarNo, 40);
+      const receiptNo = safeTruncate(body.receipt_no ?? body.receiptNo, 80);
       const resolved = resolveStudentForCounterQuery({
         studentId: studentIdParam || undefined,
         rollNo: rollNo || undefined,
         regNo: regNo || undefined,
         aadhaarNo: aadhaarNo || undefined,
+        receiptNo: receiptNo || undefined,
       });
       if (!resolved) {
-        res.status(404).json({ ok: false, error: 'Active student not found.' });
+        const errMsg = receiptNo
+          ? `Active student not found for receipt "${receiptNo}".`
+          : 'Active student not found.';
+        res.status(404).json({ ok: false, error: errMsg, message: errMsg });
         return;
       }
       const notifId = safeTruncate(body.notification_id ?? body.notificationId, 100);
-      const notif = pickNotificationForCounterQuery(resolved.id, notifId || undefined);
+      const notif = pickNotificationForCounterQuery(
+        resolved.id,
+        notifId || undefined,
+        receiptNo || undefined,
+      );
       if (!notif) {
-        res.status(404).json({ ok: false, error: 'Exam notification not found.' });
+        const errMsg = 'Exam notification not found.';
+        res.status(404).json({ ok: false, error: errMsg, message: errMsg });
         return;
       }
       try {
@@ -13074,9 +13224,11 @@ export function registerExamNotificationRoutes({
       } catch (err) {
         const msg = err instanceof Error ? err.message : 'Unable to issue acknowledgement.';
         const status = msg.startsWith('NOT_FOUND:') ? 404 : msg.startsWith('CONFLICT:') ? 409 : 400;
+        const cleanMsg = msg.replace(/^(NOT_FOUND|CONFLICT|BAD_REQUEST):\s*/, '');
         res.status(status).json({
           ok: false,
-          error: msg.replace(/^(NOT_FOUND|CONFLICT|BAD_REQUEST):\s*/, ''),
+          error: cleanMsg,
+          message: cleanMsg,
         });
       }
     });

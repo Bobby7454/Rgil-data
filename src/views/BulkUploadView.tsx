@@ -12,6 +12,7 @@ import type {
 import { parseEnumParam } from '../utils/navigationState';
 import {
   downloadFirstYearTemplate,
+  downloadPendingRegNoAlphabeticalWorksheet,
   downloadRegNoMappingTemplate,
   downloadResultsTemplate,
   downloadStudentsTemplate,
@@ -30,6 +31,7 @@ type UploadTab = (typeof VALID_UPLOAD_TABS)[number];
 
 export const BulkUploadView: React.FC = () => {
   const {
+    students,
     bulkImportStudents,
     bulkImportResults,
     fetchAadhaarKeyStatus,
@@ -46,6 +48,10 @@ export const BulkUploadView: React.FC = () => {
     currentRoute,
     updateRouteQuery,
   } = useRecords();
+  const pendingRegNoCount = useMemo(
+    () => students.filter((s) => !s.deleted && !String(s.regNo || '').trim()).length,
+    [students],
+  );
   const canBulkUpload = hasPermission('canBulkUpload');
   const canProcessReadmissions = hasPermission('canEdit') || hasPermission('canBulkUpload');
 
@@ -818,19 +824,40 @@ export const BulkUploadView: React.FC = () => {
                   Upload AKNU&apos;s newly allotted Register Numbers and match pending students via Admission Number, Aadhaar, or Name + Father&apos;s Name + DOB. All existing Aadhaar and Admission aliases remain preserved.
                 </p>
               </div>
-              <button
-                type="button"
-                onClick={() => {
-                  downloadRegNoMappingTemplate();
-                  showToast('Downloaded rgil-reg-no-mapping-template.xlsx');
-                }}
-                className="inline-flex items-center gap-gutter-xs px-4 py-2 rounded-sm bg-light-surface-container-lowest text-light-primary border border-light-outline-variant hover:bg-light-surface-container-low font-label text-label-lg cursor-pointer shrink-0"
-              >
-                <span className="material-symbols-outlined text-[18px]" aria-hidden="true">
-                  download
-                </span>
-                <span>Download Mapping Template</span>
-              </button>
+              <div className="flex flex-wrap items-center gap-gutter-sm shrink-0">
+                {pendingRegNoCount > 0 && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const count = downloadPendingRegNoAlphabeticalWorksheet(students);
+                      if (count > 0) {
+                        showToast(
+                          `Exported ${count} pending student(s) in A–Z name order with YY90297/YY90296 format.`,
+                        );
+                      }
+                    }}
+                    className="inline-flex items-center gap-gutter-xs px-4 py-2 rounded-sm bg-light-surface-container-lowest text-light-primary border border-light-outline-variant hover:bg-light-surface-container-low font-label text-label-lg cursor-pointer"
+                  >
+                    <span className="material-symbols-outlined text-[18px]" aria-hidden="true">
+                      sort_by_alpha
+                    </span>
+                    <span>Pending A–Z Sheet ({pendingRegNoCount})</span>
+                  </button>
+                )}
+                <button
+                  type="button"
+                  onClick={() => {
+                    downloadRegNoMappingTemplate();
+                    showToast('Downloaded rgil-reg-no-mapping-template.xlsx');
+                  }}
+                  className="inline-flex items-center gap-gutter-xs px-4 py-2 rounded-sm bg-light-surface-container-lowest text-light-primary border border-light-outline-variant hover:bg-light-surface-container-low font-label text-label-lg cursor-pointer"
+                >
+                  <span className="material-symbols-outlined text-[18px]" aria-hidden="true">
+                    download
+                  </span>
+                  <span>Download Mapping Template</span>
+                </button>
+              </div>
             </header>
 
             <label

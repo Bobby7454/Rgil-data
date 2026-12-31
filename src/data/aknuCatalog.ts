@@ -1,25 +1,21 @@
-import type {
-  NotificationProgrammeKey,
-  PaperResultRecord,
-  ResultStatus,
-} from '../types/academic';
+import type { PaperResultRecord } from '../types/academic';
 
 export type CourseKey = 'LLB' | 'BALLB';
-export type GradeScale = 'new' | 'old';
 export type AttemptMode = 'Regular' | 'Supplementary' | 'Revaluation';
 
-export interface CatalogPaperSpec {
+export interface AknuCatalogPaper {
+  no: number;
   name: string;
-  ext: number;
   int: number;
+  ext: number;
   credits: number;
+  optional?: boolean;
 }
 
-export interface CourseCatalogSpec {
+export interface AknuCourseCatalog {
   label: string;
-  programme: 'LL.B. (3-Year)' | 'B.A. LL.B. (5-Year)';
-  classes: Array<[number, string]>;
-  sems: CatalogPaperSpec[][];
+  programme: string;
+  sems: AknuCatalogPaper[][];
 }
 
 export interface AknuIncomingRow {
@@ -35,273 +31,185 @@ export interface AknuIncomingRow {
 }
 
 export interface CohortProgressInfo {
-  cohortKey: string;
-  courseKey: CourseKey;
-  batch: string;
   completedSemester: number;
   publishedSemesters: number[];
-  studentCount: number;
+  totalStudents?: number;
 }
 
-export interface DecodedRegNo {
-  valid: boolean;
-  regNo: string;
-  batchYear: string;
-  batchLabel: string;
-  collegeCode: string;
-  course: CourseKey | null;
-  courseDisplay: 'LL.B. (3-Year)' | 'B.A. LL.B. (5-Year)' | '';
-  serialNo: string;
-  summary: string;
+export interface MinimalPaperForEvaluation {
+  semester: number;
+  status: 'Pass' | 'Fail' | 'AB';
+  grade?: string;
+  history?: string;
+  paperCode?: string;
+  subject?: string;
 }
 
-const T = (name: string): CatalogPaperSpec => ({ name, ext: 75, int: 25, credits: 6 });
-const SEMINAR: CatalogPaperSpec = {
-  name: 'Seminar & Clinical Legal Education',
-  ext: 0,
-  int: 100,
-  credits: 2,
-};
-const PT1: CatalogPaperSpec = {
-  name: 'Practical Training-I (Drafting, Pleading and Conveyancing)',
-  ext: 0,
-  int: 100,
-  credits: 3,
-};
-const PT2: CatalogPaperSpec = {
-  name: 'Practical Training-II (Professional Ethics and Professional Accounting System)',
-  ext: 50,
-  int: 50,
-  credits: 3,
-};
-const PT3: CatalogPaperSpec = {
-  name: 'Practical Training-III (Alternate Dispute Resolution)',
-  ext: 50,
-  int: 50,
-  credits: 3,
-};
-const PT4: CatalogPaperSpec = {
-  name: 'Practical Training-IV (Moot Court Exercise and Internship)',
-  ext: 0,
-  int: 100,
-  credits: 3,
-};
-
-const S3_COMMON: CatalogPaperSpec[] = [
-  T('Property Laws including Transfer of Property Act and Easements Act'),
-  T('Labour and Industrial Law-I'),
-  T('Company Law'),
-  T('Administrative Law'),
-  T('Interpretation of Statutes and Principles of Legislation'),
-  SEMINAR,
+const UPPER_SEMS_COMMON = (
+  _prefix: string,
+): [AknuCatalogPaper[], AknuCatalogPaper[], AknuCatalogPaper[], AknuCatalogPaper[]] => [
+  // Sem 3 / 7
+  [
+    { no: 1, name: 'Property Laws including Transfer of Property Act and Easements Act', int: 25, ext: 75, credits: 6 },
+    { no: 2, name: 'Labour and Industrial Law-I', int: 25, ext: 75, credits: 6 },
+    { no: 3, name: 'Company Law', int: 25, ext: 75, credits: 6 },
+    { no: 4, name: 'Administrative Law', int: 25, ext: 75, credits: 6 },
+    { no: 5, name: 'Interpretation of Statutes and Principles of Legislation', int: 25, ext: 75, credits: 6 },
+    { no: 6, name: 'Seminar & Clinical Legal Education', int: 0, ext: 100, credits: 2 },
+  ],
+  // Sem 4 / 8
+  [
+    { no: 1, name: 'Labour and Industrial Law-II', int: 25, ext: 75, credits: 6 },
+    { no: 2, name: 'Public International Law', int: 25, ext: 75, credits: 6 },
+    { no: 3, name: 'Principles of Taxation Law', int: 25, ext: 75, credits: 6 },
+    { no: 4, name: 'Intellectual Property Rights Litigation', int: 25, ext: 75, credits: 6 },
+    { no: 5, name: 'Land Laws', int: 25, ext: 75, credits: 6 },
+    { no: 6, name: 'Seminar & Clinical Legal Education', int: 0, ext: 100, credits: 2 },
+  ],
+  // Sem 5 / 9
+  [
+    { no: 1, name: 'Civil Procedure Code and Limitation Act', int: 25, ext: 75, credits: 6 },
+    {
+      no: 2,
+      name: 'Law of Crimes-II (Bharatiya Nagarika Suraksha Sanhita, Juvenile Justice Act and Probation of Offenders Act)',
+      int: 25,
+      ext: 75,
+      credits: 6,
+    },
+    { no: 3, name: 'Law of Evidence (Bharatiya Sakshya Adhiniyam)', int: 25, ext: 75, credits: 6 },
+    { no: 4, name: 'Insurance Law', int: 25, ext: 75, credits: 6 },
+    { no: 5, name: 'Media Law including Right to Information', int: 25, ext: 75, credits: 6, optional: true },
+    { no: 6, name: 'International Human Rights', int: 25, ext: 75, credits: 6, optional: true },
+    { no: 7, name: 'Seminar & Clinical Legal Education', int: 0, ext: 100, credits: 2 },
+  ],
+  // Sem 6 / 10
+  [
+    { no: 1, name: 'Practical Training-I (Drafting, Pleading, Conveyancing)', int: 100, ext: 0, credits: 3 },
+    {
+      no: 2,
+      name: 'Practical Training-II (Professional Ethics and Professional Accounting System)',
+      int: 50,
+      ext: 50,
+      credits: 3,
+    },
+    { no: 3, name: 'Practical Training-III (Alternate Dispute Resolution)', int: 50, ext: 50, credits: 3 },
+    { no: 4, name: 'Practical Training-IV (Moot Court Exercise and Internship)', int: 100, ext: 0, credits: 3 },
+    { no: 5, name: 'Penology and Victimology', int: 25, ext: 75, credits: 6, optional: true },
+    { no: 6, name: 'Women and Criminal Law', int: 25, ext: 75, credits: 6, optional: true },
+    { no: 7, name: 'Seminar & Clinical Legal Education', int: 0, ext: 100, credits: 2 },
+  ],
 ];
 
-const S4_COMMON: CatalogPaperSpec[] = [
-  T('Labour and Industrial Law-II'),
-  T('Public International Law'),
-  T('Principles of Taxation Law'),
-  T('Intellectual Property Rights Litigation'),
-  T('Land Laws /or/ Investment Law (Optional)'),
-  SEMINAR,
-];
-
-const S5_COMMON: CatalogPaperSpec[] = [
-  T('Civil Procedure Code and Limitation Act'),
-  T('Law of Crimes-II (Bharatiya Nagarika Suraksha Sanhita, Juvenile Justice Act and Probation of Offenders Act)'),
-  T('Law of Evidence (Bharatiya Sakshya Adhiniyam)'),
-  T('Insurance Law'),
-  T('Media Law including Right to Information /or/ International Human Rights (Optional)'),
-  SEMINAR,
-];
-
-const LAST_COMMON: CatalogPaperSpec[] = [
-  PT1,
-  PT2,
-  PT3,
-  PT4,
-  T('Penology and Victimology /or/ Women and Criminal Law (Optional)'),
-  SEMINAR,
-];
-
-export const AKNU_CATALOG: Record<CourseKey, CourseCatalogSpec> = {
+export const AKNU_CATALOG: Record<CourseKey, AknuCourseCatalog> = {
   LLB: {
-    label: 'LL.B. (3 Years, 6 Semesters)',
+    label: 'LL.B. (3-Year)',
     programme: 'LL.B. (3-Year)',
-    classes: [
-      [7, 'Distinction'],
-      [6, 'First Class'],
-      [5, 'Second Class'],
-      [4, 'Pass'],
-    ],
     sems: [
+      // Sem 1
       [
-        T('Law of Contracts-I (General Principles of Contract (Secs 1 to 75) including Specific Relief Act)'),
-        T('Constitutional Law-I'),
-        T('Law of Torts including M.V. Act and Consumer Law'),
-        T('Law of Crimes-I (Bharatiya Nyaya Sanhita)'),
-        T('Family Law-I (Family Relations)'),
-        SEMINAR,
+        { no: 1, name: 'Law of Contracts-I (General Principles of Contract (Secs 1 to 75) including Specific Relief Act)', int: 25, ext: 75, credits: 6 },
+        { no: 2, name: 'Constitutional Law-I', int: 25, ext: 75, credits: 6 },
+        { no: 3, name: 'Law of Torts including M.V. Act and Consumer Law', int: 25, ext: 75, credits: 6 },
+        { no: 4, name: 'Law of Crimes-I (Bharatiya Nyaya Sanhita)', int: 25, ext: 75, credits: 6 },
+        { no: 5, name: 'Family Law-I (Family Relations)', int: 25, ext: 75, credits: 6 },
+        { no: 6, name: 'Seminar & Clinical Legal Education', int: 0, ext: 100, credits: 2 },
       ],
+      // Sem 2
       [
-        T('Law of Contracts-II (Special Contracts)'),
-        T('Constitutional Law-II'),
-        T('Environmental Law'),
-        T('Jurisprudence'),
-        T('Family Law-II (Succession Law)'),
-        SEMINAR,
+        { no: 1, name: 'Law of Contracts-II (Special Contracts)', int: 25, ext: 75, credits: 6 },
+        { no: 2, name: 'Constitutional Law-II', int: 25, ext: 75, credits: 6 },
+        { no: 3, name: 'Environmental Law', int: 25, ext: 75, credits: 6 },
+        { no: 4, name: 'Jurisprudence', int: 25, ext: 75, credits: 6 },
+        { no: 5, name: 'Family Law-II (Succession Law)', int: 25, ext: 75, credits: 6 },
+        { no: 6, name: 'Seminar & Clinical Legal Education', int: 0, ext: 100, credits: 2 },
       ],
-      S3_COMMON,
-      S4_COMMON,
-      S5_COMMON,
-      LAST_COMMON,
+      ...UPPER_SEMS_COMMON('BL'),
     ],
   },
   BALLB: {
-    label: 'B.A. LL.B. (5 Years, 10 Semesters)',
+    label: 'B.A. LL.B. (5-Year)',
     programme: 'B.A. LL.B. (5-Year)',
-    classes: [
-      [7, 'Distinction'],
-      [6, 'First Class'],
-      [5, 'Second Class'],
-      [4, 'Pass'],
-    ],
     sems: [
+      // Sem 1
       [
-        T('General English-I'),
-        T('Political Science-I (Principles of Political Science Theory and Organization)'),
-        T('Economics-I (General Principles of Economics)'),
-        T('Law of Contracts-I (General Principles of Contract (Secs 1 to 75) including Specific Relief Act)'),
-        SEMINAR,
+        { no: 1, name: 'General English-I', int: 25, ext: 75, credits: 6 },
+        { no: 2, name: 'Political Science-I (Principles of Political Science Theory and Organization)', int: 25, ext: 75, credits: 6 },
+        { no: 3, name: 'Economics-I (General Principles of Economics)', int: 25, ext: 75, credits: 6 },
+        { no: 4, name: 'Law of Contracts-I (General Principles of Contract (Secs 1 to 75) including Specific Relief Act)', int: 25, ext: 75, credits: 6 },
+        { no: 5, name: 'Seminar & Clinical Legal Education', int: 0, ext: 100, credits: 2 },
       ],
+      // Sem 2
       [
-        T('General English-II'),
-        T('Political Science-II (Foundations of Political Obligations)'),
-        T('Sociology-I (General Principles of Sociology)'),
-        T('Law of Contracts-II (Special Contracts)'),
-        SEMINAR,
+        { no: 1, name: 'General English-II', int: 25, ext: 75, credits: 6 },
+        { no: 2, name: 'Political Science-II (Foundations of Political Obligations)', int: 25, ext: 75, credits: 6 },
+        { no: 3, name: 'Sociology-I (General Principles of Sociology)', int: 25, ext: 75, credits: 6 },
+        { no: 4, name: 'Law of Contracts-II (Special Contracts)', int: 25, ext: 75, credits: 6 },
+        { no: 5, name: 'Seminar & Clinical Legal Education', int: 0, ext: 100, credits: 2 },
       ],
+      // Sem 3
       [
-        T('Political Science-III (Indian Political Thought)'),
-        T('Economics-II (Indian Economic Policy)'),
-        T('Law of Torts including M.V. Act and Consumer Law'),
-        T('Constitutional Law-I'),
-        SEMINAR,
+        { no: 1, name: 'Political Science-III (Indian Political Thought)', int: 25, ext: 75, credits: 6 },
+        { no: 2, name: 'Economics-II (Indian Economic Policy)', int: 25, ext: 75, credits: 6 },
+        { no: 3, name: 'Law of Torts including M.V. Act and Consumer Law', int: 25, ext: 75, credits: 6 },
+        { no: 4, name: 'Constitutional Law-I', int: 25, ext: 75, credits: 6 },
+        { no: 5, name: 'Seminar & Clinical Legal Education', int: 0, ext: 100, credits: 2 },
       ],
+      // Sem 4
       [
-        T('Political Science-IV (Principles of Public Administration)'),
-        T('Sociology-II (Sociology Theories)'),
-        T('Constitutional Law-II'),
-        T('Law of Crimes-I (Bharatiya Nyaya Sanhita)'),
-        SEMINAR,
+        { no: 1, name: 'Political Science-IV (Principles of Public Administration)', int: 25, ext: 75, credits: 6 },
+        { no: 2, name: 'Sociology-II (Sociology Theories)', int: 25, ext: 75, credits: 6 },
+        { no: 3, name: 'Constitutional Law-II', int: 25, ext: 75, credits: 6 },
+        { no: 4, name: 'Law of Crimes-I (Bharatiya Nyaya Sanhita)', int: 25, ext: 75, credits: 6 },
+        { no: 5, name: 'Seminar & Clinical Legal Education', int: 0, ext: 100, credits: 2 },
       ],
+      // Sem 5
       [
-        T('Political Science-V (International Relations and Organization)'),
-        T('Economics-III (Money, Banking and Fiscal Policy)'),
-        T('Family Law-I (Family Relations)'),
-        T('Environmental Law'),
-        T('History of Courts, Legislatures and Legal Profession in India'),
-        SEMINAR,
+        { no: 1, name: 'Political Science-V (International Relations and Organization)', int: 25, ext: 75, credits: 6 },
+        { no: 2, name: 'Economics-III (Money, Banking and Fiscal Policy)', int: 25, ext: 75, credits: 6 },
+        { no: 3, name: 'Family Law-I (Family Relations)', int: 25, ext: 75, credits: 6 },
+        { no: 4, name: 'Environmental Law', int: 25, ext: 75, credits: 6 },
+        { no: 5, name: 'History of Courts, Legislatures and Legal Profession in India', int: 25, ext: 75, credits: 6 },
+        { no: 6, name: 'Seminar & Clinical Legal Education', int: 0, ext: 100, credits: 2 },
       ],
+      // Sem 6
       [
-        T('Political Science-VI (Local Self Government)'),
-        T('Sociology-III (Rural, Urban and Tribal Sociology of India)'),
-        T('Family Law-II (Succession)'),
-        T('Jurisprudence'),
-        T('Local Legal Language (Introduction of Law in Telugu)'),
-        SEMINAR,
+        { no: 1, name: 'Political Science-VI (Local Self Government)', int: 25, ext: 75, credits: 6 },
+        { no: 2, name: 'Sociology-III (Rural, Urban and Tribal Sociology of India)', int: 25, ext: 75, credits: 6 },
+        { no: 3, name: 'Family Law-II (Succession)', int: 25, ext: 75, credits: 6 },
+        { no: 4, name: 'Jurisprudence', int: 25, ext: 75, credits: 6 },
+        { no: 5, name: 'Local Legal Language (Introduction of Law in Telugu)', int: 25, ext: 75, credits: 6 },
+        { no: 6, name: 'Seminar & Clinical Legal Education', int: 0, ext: 100, credits: 2 },
       ],
-      S3_COMMON,
-      S4_COMMON,
-      S5_COMMON,
-      LAST_COMMON,
+      ...UPPER_SEMS_COMMON('BA'),
     ],
   },
 };
 
 export const AKNU_RULES: string[] = [
-  'Theory papers: 75 external (semester-end) + 25 internal (two tests 15, assignment 5, attendance 5). Practical papers follow syllabus weights.',
-  'Pass mark is 40% of the paper (40 out of 100). Below 40 is grade F. Absent (AB / ABS) counts as Fail.',
-  'Credits: 6 per theory paper, 2 for Seminar & Clinical Legal Education, 3 for each Practical Training paper (PT-I to PT-IV).',
-  'SGPA = sum of (credits × grade point) / sum of credits for the semester. CGPA is computed across all semesters, and Percentage = CGPA × 10.',
-  'Grading (w.e.f. 2024–25): O (91–100, 10 pts), A (81–90, 9 pts), B (71–80, 8 pts), C (61–70, 7 pts), D (51–60, 6 pts), E (40–50, 5 pts), F (<40, 0 pts).',
-  'Degree Classification: Distinction (CGPA ≥ 7.00, all papers cleared), First Class (6.00–6.99), Second Class (5.00–5.99), Pass (4.00–4.99).',
+  'Theory papers carry 75 External + 25 Internal marks (100 total). Passing requires a minimum of 40% overall (and minimum 30/75 in External university examination where applicable).',
+  'Seminar & Clinical Legal Education papers are evaluated purely externally for 100 marks (2 credits).',
+  'Practical Training I & IV (final semester) are evaluated internally for 100 marks (3 credits); Practical Training II & III carry 50 Internal + 50 External marks (3 credits).',
+  '2024–25+ Grading Scale: O (10 pts, >=90), A (9 pts, 80–89), B (8 pts, 70–79), C (7 pts, 60–69), D (6 pts, 50–59), E (5 pts, 40–49), F (0 pts, <40), AB (0 pts, Absent).',
+  'Pre-2024 Grading Scale: O (10), A+ (9), A (8), B+ (7), B (6), C (5), P (4), F (0), AB (0).',
+  'CGPA Classification (all papers cleared): Distinction (>= 7.00), First Class (6.00–6.99), Second Class (5.00–5.99), Pass Class (4.00–4.99).',
 ];
 
 export const AKNU_READMISSION_NOTES: string[] = [
-  'AKNU Rule 3 (Attendance & Examination): Students who discontinue before completing a semester or fail to put in required attendance are marked Discontinued until formally readmitted.',
-  'AKNU Rule 9 Clarification (6 June 2023): A student is eligible for promotion to the next semester if they registered and appeared for at least one paper in the current semester examinations.',
-  'Break of Study / Readmission: Students with an approved AKNU CDC Readmission Order resume into their continuing cohort starting from the target semester while retaining original batch lineage.',
-  'Transfer-In / Transfer-Out: College transfers recorded via AKNU CDC Transfer Orders update continuing cohort, status, and original college details automatically.',
+  'Rule 9 (Promotion): A student is eligible for promotion to the next semester provided they appeared in at least one paper of the semester examination (even if failed in all/some papers).',
+  'Discontinuation: A student who does not appear for ANY paper (marked AB in all papers of the latest semester or completely absent from published regular examinations) is flagged as Discontinued.',
+  'Break of Study & Readmission: A discontinued student or one availing break-of-study may rejoin a subsequent batch only with an official AKNU CDC Readmission / Break-of-Study order.',
+  'Transfers: Inter-college transfers into or out of RGIL require formal AKNU CDC approval and update the student batch/status accordingly.',
 ];
 
 export const DISCONTINUATION_REASONS: string[] = [
-  'Discontinued — Not appeared in regular semester exams (AKNU Rule 3 / Rule 9)',
-  'Discontinued — Long absence / attendance shortage',
-  'Discontinued — Break of study (awaiting AKNU readmission)',
-  'Discontinued — Transferred out to another institution',
-  'Discontinued — Voluntary withdrawal / personal reasons',
-  'Discontinued — Fee non-payment',
+  'Absent for all papers in semester examination (Rule 9)',
+  'Long absence / shortage of attendance',
+  'Personal / financial / medical break of study',
+  'Transferred out to another college',
+  'Course abandoned / admission cancelled',
 ];
 
-export const STUDENT_FORM_ORDER = [
-  'regNo',
-  'admissionNo',
-  'course',
-  'batch',
-  'lawcetHallTicket',
-  'lawcetRank',
-  'fullName',
-  'gender',
-  'dob',
-  'aadhaarMasked',
-  'aadhaarName',
-  'identificationMarks',
-  'apaarId',
-  'bloodGroup',
-  'caste',
-  'subCaste',
-  'scholarship',
-  'admissionCategory',
-  'specialCategory',
-  'fatherName',
-  'motherName',
-  'parentMobile',
-  'occupation',
-  'degreeCourseName',
-  'degreeBranch',
-  'degreeHallTicket',
-  'degreeCgpaPercentage',
-  'degreePassedYearMonth',
-  'degreeCollegeName',
-  'degreeUniversity',
-  'interBoardName',
-  'interOtherBoardName',
-  'interHallTicket',
-  'interMarks',
-  'interPassedYearMonth',
-  'interInstitution',
-  'sscBoardName',
-  'sscOtherBoardName',
-  'sscHallTicket',
-  'sscGpa',
-  'sscPassedYearMonth',
-  'sscSchool',
-  'mobile',
-  'alternateMobile',
-  'email',
-  'doorNo',
-  'street',
-  'areaLocation',
-  'villageTown',
-  'mandal',
-  'district',
-  'state',
-  'pinCode',
-] as const;
-
-export type StudentFormField = (typeof STUDENT_FORM_ORDER)[number];
-
-export const STUDENT_FORM_HEADERS: Record<StudentFormField, string> = {
+export const STUDENT_FORM_HEADERS: Record<string, string> = {
   regNo: 'Register Number',
   admissionNo: 'Admission Number',
   course: 'COURSE',
@@ -357,541 +265,610 @@ export const STUDENT_FORM_HEADERS: Record<StudentFormField, string> = {
   pinCode: 'PIN Code',
 };
 
-export const STUDENT_HEADER_RULES: Array<[string, RegExp]> = [
-  ['lawcetHallTicket', /^(ap)?lawcethallticket/],
-  ['lawcetRank', /lawcetrank/],
-  ['regNo', /^(registernumber|registrationno|registrationnumber|regno|regnumber|regdno|regdnumber|universityregisternumber|rollno|reg)$/],
-  ['fullName', /^(fullnameasperssc.*|students?name|nameofthestudent|candidatename|fullname|name)$/],
-  ['admissionNo', /^admission(no|number)/],
-  ['gender', /^(gender|sex)$/],
-  ['dob', /^(dateofbirth|dob)/],
-  ['aadhaarName', /^(nameasperaa?dhaa?r|aa?dhaa?rname)/],
-  ['aadhaarMasked', /^(aadhaar|aadhar)/],
-  ['identificationMarks', /^(identificationmar|idmarks)/],
-  ['apaarId', /^apaar/],
-  ['bloodGroup', /^bloodgroup/],
-  ['subCaste', /^subcaste/],
-  ['caste', /^caste$/],
-  ['scholarship', /^(eligibleforscholarship|scholarship)/],
-  ['admissionCategory', /^(admissioncategory|admissionquota|quota)/],
-  ['specialCategory', /^specialcategory/],
-  ['fatherName', /^fathers?name/],
-  ['motherName', /^mothers?name/],
-  ['parentMobile', /^(parentmobile|parentphone)/],
-  ['occupation', /^(parentoccupation|occupation)/],
-  ['course', /^(course|coursename|programme|program)$/],
-  ['batch', /^(batch|academicyear|admissionyear)$/],
-  ['degreeCourseName', /^nameofthedegreecourse|^degreecourse/],
-  ['degreeBranch', /^degreebranch/],
-  ['degreeHallTicket', /^degreehallticket/],
-  ['degreeCgpaPercentage', /^degreecgpa/],
-  ['degreePassedYearMonth', /^degreepassedout/],
-  ['degreeCollegeName', /^degreecollege/],
-  ['degreeUniversity', /^(nameoftheuniversity|degreeuniversity)/],
-  ['interBoardName', /^(intermediatediplomaboardname|boardname)$/],
-  ['interOtherBoardName', /^(intermediatediplomaotherboardname|ifother)/],
-  ['interHallTicket', /^intermediatediplomahallticket/],
-  ['interMarks', /^intermediatediploma(cgpa|marks)/],
-  ['interPassedYearMonth', /^intermediatediplomapassedout/],
-  ['interInstitution', /^intermediatediplomacollege/],
-  ['sscBoardName', /^(10thsscboardname|nameoftheboard)$/],
-  ['sscOtherBoardName', /^(10thsscotherboardname|otherthanap)/],
-  ['sscHallTicket', /^10thsschallticket/],
-  ['sscGpa', /^10thssc(cgpa|gpa|marks)/],
-  ['sscPassedYearMonth', /^10thsscpassedout/],
-  ['sscSchool', /^10thsscschool/],
-  ['mobile', /^(mobilenumber|mobileno|phone|mobile)$/],
-  ['alternateMobile', /^alternatemobile/],
-  ['email', /^(emailid|email|formemail)/],
-  ['doorNo', /^doorno/],
-  ['street', /^street/],
-  ['areaLocation', /^area/],
-  ['villageTown', /^villagetown/],
-  ['mandal', /^mandal/],
-  ['district', /^district/],
-  ['state', /^state$/],
-  ['pinCode', /^pincode|^pin$/],
+export const STUDENT_FORM_ORDER: string[] = [
+  'regNo',
+  'admissionNo',
+  'course',
+  'batch',
+  'lawcetHallTicket',
+  'lawcetRank',
+  'fullName',
+  'gender',
+  'dob',
+  'aadhaarMasked',
+  'aadhaarName',
+  'identificationMarks',
+  'apaarId',
+  'bloodGroup',
+  'caste',
+  'subCaste',
+  'scholarship',
+  'admissionCategory',
+  'specialCategory',
+  'fatherName',
+  'motherName',
+  'parentMobile',
+  'occupation',
+  'degreeCourseName',
+  'degreeBranch',
+  'degreeHallTicket',
+  'degreeCgpaPercentage',
+  'degreePassedYearMonth',
+  'degreeCollegeName',
+  'degreeUniversity',
+  'interBoardName',
+  'interOtherBoardName',
+  'interHallTicket',
+  'interMarks',
+  'interPassedYearMonth',
+  'interInstitution',
+  'sscBoardName',
+  'sscOtherBoardName',
+  'sscHallTicket',
+  'sscGpa',
+  'sscPassedYearMonth',
+  'sscSchool',
+  'mobile',
+  'alternateMobile',
+  'email',
+  'doorNo',
+  'street',
+  'areaLocation',
+  'villageTown',
+  'mandal',
+  'district',
+  'state',
+  'pinCode',
 ];
 
-export function normKey(v: unknown): string {
-  return String(v ?? '')
+export function normKey(raw: unknown): string {
+  return String(raw ?? '')
     .toLowerCase()
     .replace(/[^a-z0-9]/g, '');
 }
 
-const GRADES_NEW: Array<[number, string, number]> = [
-  [91, 'O', 10],
-  [81, 'A', 9],
-  [71, 'B', 8],
-  [61, 'C', 7],
-  [51, 'D', 6],
-  [40, 'E', 5],
+export const STUDENT_HEADER_RULES: Array<[string, RegExp]> = [
+  ['regNo', /^(registernumber|registerno|regno|regdno|registrationnumber|hallticketno)$/],
+  ['admissionNo', /^(admissionnumber|admissionno|admno)$/],
+  ['course', /^(course|programme|program)$/],
+  ['batch', /^(batch|academicbatch|cohort)$/],
+  ['lawcetHallTicket', /^(aplawcethallticketnumber|aplawcethallticket|lawcethallticket|lawcetht|cetrankcardno)$/],
+  ['lawcetRank', /^(aplawcetrank|lawcetrank|cetrank|rank)$/],
+  ['aadhaarName', /^(nameasperaadhaarcard|nameasperaadhaar|aadhaarname|aadharname)$/],
+  ['fullName', /^(fullnameaspersscincapitalletters|fullnameasperssc|studentname|fullname|name|candidatename)$/],
+  ['gender', /^(gender|sex)$/],
+  ['dob', /^(dateofbirthddmmyyyy|dateofbirth|dob|birthdate)$/],
+  ['aadhaarMasked', /^(aadhaarnumber|aadhaarno|aadhaar|aadharnumber|aadharno|aadhar|uidai)$/],
+  ['identificationMarks', /^(identificationmarksmolesasperssc|identificationmarks|moles)$/],
+  ['apaarId', /^(apaarid|apaarno|apaar|abcid)$/],
+  ['bloodGroup', /^(bloodgroup|blood)$/],
+  ['subCaste', /^(subcaste)$/],
+  ['caste', /^(caste|socialstatus|community)$/],
+  ['scholarship', /^(eligibleforscholarshipyesno|eligibleforscholarship|scholarship|jvd)$/],
+  ['admissionCategory', /^(admissionquota|admissioncategory|quota|category)$/],
+  ['specialCategory', /^(specialcategory|specialquota)$/],
+  ['fatherName', /^(fathersnameasperapplicantssc10thboard|fathersnameasperssc10thboard|fathersnameasperapplicantsssc10thboard|fathersname|fathername)$/],
+  ['motherName', /^(mothersnameasperapplicantssc10thboard|mothersnameasperssc10thboard|mothersnameasperapplicantsssc10thboard|mothersname|mothername)$/],
+  ['parentMobile', /^(parentmobilenumber|parentmobile|parentsnumber|fathermobile)$/],
+  ['occupation', /^(parentoccupation|occupation|fatheroccupation)$/],
+  ['degreeCourseName', /^(nameofthedegreecourse|degreecoursename|degreecourse)$/],
+  ['degreeBranch', /^(degreebranchspecialization|degreebranch|specialization)$/],
+  ['degreeHallTicket', /^(degreehallticketnumber|degreehallticket)$/],
+  ['degreeCgpaPercentage', /^(degreecgpapercentage|degreecgpa|degreepercentage|degreemarks)$/],
+  ['degreePassedYearMonth', /^(degreepassedoutyearmonth|degreepassedyear)$/],
+  ['degreeCollegeName', /^(degreecollegename|degreecollege)$/],
+  ['degreeUniversity', /^(nameoftheuniversity|degreeuniversity|university)$/],
+  ['interOtherBoardName', /^(intermediatediplomaotherboardname|interotherboardname)$/],
+  ['interBoardName', /^(intermediatediplomaboardname|interboardname|interboard)$/],
+  ['interHallTicket', /^(intermediatediplomahallticketnumber|interhallticket)$/],
+  ['interMarks', /^(intermediatediplomacgpamarks|intermarks|intermediatemarks)$/],
+  ['interPassedYearMonth', /^(intermediatediplomapassedoutyearmonth|interpassedyearmonth|interyear)$/],
+  ['interInstitution', /^(intermediatediplomacollegename|interinstitution|intercollege)$/],
+  ['sscOtherBoardName', /^(10thsscotherboardname|sscotherboardname)$/],
+  ['sscBoardName', /^(10thsscboardname|sscboardname|sscboard)$/],
+  ['sscHallTicket', /^(10thsschallticketnumber|sschallticket)$/],
+  ['sscGpa', /^(10thssccgpamarks|sscgpa|sscmarks)$/],
+  ['sscPassedYearMonth', /^(10thsscpassedoutyearmonth|sscpassedyearmonth|sscyear)$/],
+  ['sscSchool', /^(10thsscschoolname|sscschool|schoolname)$/],
+  ['alternateMobile', /^(alternatemobilenumberwhatsappnumber|alternatemobile|whatsappnumber|whatsapp)$/],
+  ['mobile', /^(mobilenumber|mobile|phoneno|phone|studentmobile)$/],
+  ['email', /^(emailid|email|mailid)$/],
+  ['doorNo', /^(doorno|houseno|hno)$/],
+  ['street', /^(street|streetname|road)$/],
+  ['areaLocation', /^(arealocation|area|locality|colony)$/],
+  ['villageTown', /^(villagetown|village|town|city)$/],
+  ['mandal', /^(mandal|taluk)$/],
+  ['district', /^(district|dist)$/],
+  ['state', /^(state)$/],
+  ['pinCode', /^(pincode|pin|zipcode|postalcode)$/],
 ];
 
-const GRADES_OLD: Array<[string, number, number]> = [
-  ['O', 10, 95],
-  ['A+', 9, 85],
-  ['A', 8, 75],
-  ['B+', 7, 65],
-  ['B', 6, 58],
-  ['C', 5, 50],
-  ['P', 4, 42],
-];
-
-export function decodeRegNo(rawRegNo: string): DecodedRegNo {
-  const regNo = String(rawRegNo || '')
-    .trim()
-    .toUpperCase()
-    .replace(/\s+/g, '');
-  const m = /^(\d{2})(\d{3})(\d{2})(\d{3,6})$/.exec(regNo);
-  if (!m) {
-    return {
-      valid: false,
-      regNo,
-      batchYear: '',
-      batchLabel: '',
-      collegeCode: '',
-      course: null,
-      courseDisplay: '',
-      serialNo: '',
-      summary: '',
-    };
+export function courseKeyOf(course?: unknown, regNo?: unknown): CourseKey {
+  const c = String(course ?? '').trim().toLowerCase();
+  if (c) {
+    if (c.includes('5') || c.includes('b.a') || c.includes('ba ll') || c.includes('ballb') || c.includes('bba')) {
+      return 'BALLB';
+    }
+    if (c.includes('3') || c.includes('ll.b') || c.includes('llb')) {
+      return 'LLB';
+    }
   }
-  const batchYear = `20${m[1]}`;
-  const collegeCode = m[2];
-  const courseCode = m[3];
-  const serialNo = m[4];
-  const course: CourseKey | null =
-    courseCode === '97' ? 'LLB' : courseCode === '96' ? 'BALLB' : null;
-  const courseDisplay: DecodedRegNo['courseDisplay'] =
-    course === 'LLB'
-      ? 'LL.B. (3-Year)'
-      : course === 'BALLB'
-        ? 'B.A. LL.B. (5-Year)'
-        : '';
-  const startY = Number(batchYear);
-  const span = course === 'BALLB' ? 5 : 3;
-  const endTwo = String((startY + span) % 100).padStart(2, '0');
-  const batchLabel = course ? `${startY}–${endTwo}` : '';
-  const summaryParts = [
-    batchLabel ? `Batch ${batchLabel}` : `${batchYear} intake`,
-    courseDisplay || `Course ${courseCode}`,
-    `Col ${collegeCode}`,
-    `#${parseInt(serialNo, 10) || serialNo}`,
-  ];
-  return {
-    valid: true,
-    regNo,
-    batchYear,
-    batchLabel,
-    collegeCode,
-    course,
-    courseDisplay,
-    serialNo,
-    summary: summaryParts.join(' · '),
-  };
-}
-
-export function courseKeyOf(
-  course?: string | null,
-  regNo?: string | null,
-): CourseKey {
-  const c = String(course || '')
-    .toUpperCase()
-    .replace(/[^A-Z0-9]/g, '');
-  if (c.includes('BALLB') || c.includes('BBALLB') || c.includes('5Y') || c.includes('FIVE')) {
-    return 'BALLB';
-  }
-  if (c.includes('LLB') || c.includes('3Y') || c.includes('THREE')) {
-    return 'LLB';
-  }
-  if (regNo) {
-    const decoded = decodeRegNo(regNo);
-    if (decoded.course) return decoded.course;
+  const r = String(regNo ?? '').replace(/\s+/g, '');
+  if (/^\d{7,14}$/.test(r)) {
+    const code2 = r.slice(5, 7);
+    if (code2 === '96' || code2 === '82') return 'BALLB';
+    if (code2 === '97' || code2 === '84') return 'LLB';
   }
   return 'LLB';
 }
 
-export function notificationProgrammeKeyOf(
-  course?: string | null,
-  regNo?: string | null,
-): NotificationProgrammeKey {
-  const c = String(course || '')
-    .toUpperCase()
-    .replace(/[^A-Z0-9]/g, '');
-  if (c.includes('BALLB') || c.includes('BBALLB') || c.includes('5Y') || c.includes('FIVE')) {
-    return 'BALLB';
-  }
-  if (c.includes('LLB') || c.includes('3Y') || c.includes('THREE')) return 'LLB';
-  if (regNo) {
-    const decoded = decodeRegNo(regNo);
-    if (decoded.course === 'BALLB') return 'BALLB';
-  }
-  return 'LLB';
+export function normProgramme(course?: unknown, regNo?: unknown): 'LL.B. (3-Year)' | 'B.A. LL.B. (5-Year)' {
+  return courseKeyOf(course, regNo) === 'BALLB' ? 'B.A. LL.B. (5-Year)' : 'LL.B. (3-Year)';
 }
 
-export function normProgramme(
-  course?: string | null,
-  regNo?: string | null,
-): string {
-  const raw = String(course || '').trim();
-  const c = raw.toUpperCase().replace(/[^A-Z0-9]/g, '');
-  if (c.includes('BALLB') || c.includes('BBALLB') || c.includes('5Y') || c.includes('FIVE')) {
-    return 'B.A. LL.B. (5-Year)';
-  }
-  if (c.includes('LLB') || c.includes('3Y') || c.includes('THREE')) {
-    return 'LL.B. (3-Year)';
-  }
-  if (regNo) {
-    const decoded = decodeRegNo(regNo);
-    if (decoded.courseDisplay) return decoded.courseDisplay;
-  }
-  return raw || 'LL.B. (3-Year)';
+export function notificationProgrammeKeyOf(course?: unknown, regNo?: unknown): 'LLB' | 'BALLB' | 'BBALLB' {
+  const c = String(course ?? '').trim().toLowerCase();
+  if (c.includes('bba')) return 'BBALLB';
+  return courseKeyOf(course, regNo);
 }
 
-export function totalSemestersForCourse(
-  course?: string | null,
-  regNo?: string | null,
-): number {
+export function totalSemestersForCourse(course?: unknown, regNo?: unknown): number {
   return courseKeyOf(course, regNo) === 'BALLB' ? 10 : 6;
 }
 
-export function parseBatchSpan(
-  rawBatch?: string | null,
-): { startYear: number; endYear: number } | null {
-  const clean = String(rawBatch || '').trim();
-  if (!clean) return null;
-  const m = /^(20\d{2})\s*[-–—/]\s*(\d{2,4})$/.exec(clean);
+export function parseBatchSpan(batch?: unknown): { startYear: number; endYear: number; span: number } | null {
+  const s = String(batch ?? '').trim();
+  const m = /^(20\d{2})\s*[-–—/]\s*(\d{2,4})$/.exec(s);
   if (!m) return null;
   const startYear = Number(m[1]);
   const rawEnd = m[2];
-  const endYear =
-    rawEnd.length === 4
-      ? Number(rawEnd)
-      : Math.floor(startYear / 100) * 100 + Number(rawEnd);
-  if (!Number.isFinite(startYear) || !Number.isFinite(endYear) || endYear <= startYear) {
-    return null;
-  }
-  return { startYear, endYear };
+  const endYear = rawEnd.length === 2 ? Math.floor(startYear / 100) * 100 + Number(rawEnd) : Number(rawEnd);
+  const span = endYear - startYear;
+  if (!Number.isFinite(startYear) || !Number.isFinite(endYear) || span < 1 || span > 8) return null;
+  return { startYear, endYear, span };
 }
 
-export function formatBatchForStartYear(
-  startYear: number,
-  course?: string | null,
-): string {
-  const span = courseKeyOf(course) === 'BALLB' ? 5 : 3;
-  const endTwo = String((startYear + span) % 100).padStart(2, '0');
-  return `${startYear}–${endTwo}`;
+export function formatBatchForStartYear(startYear: number, course?: unknown): string {
+  const dur = courseKeyOf(course) === 'BALLB' ? 5 : 3;
+  const endYear = startYear + dur;
+  return `${startYear}–${String(endYear % 100).padStart(2, '0')}`;
+}
+
+export function defaultBatchForCourse(course?: unknown): string {
+  const now = new Date();
+  const year = now.getMonth() >= 6 ? now.getFullYear() : now.getFullYear() - 1;
+  return formatBatchForStartYear(year, course);
+}
+
+export function isBatchValidForCourse(arg1: unknown, arg2: unknown): boolean {
+  const s1 = String(arg1 ?? '').trim();
+  const s2 = String(arg2 ?? '').trim();
+  let batchStr = s1;
+  let courseStr = s2;
+  const p1 = parseBatchSpan(s1);
+  const p2 = parseBatchSpan(s2);
+  if (!p1 && p2) {
+    batchStr = s2;
+    courseStr = s1;
+  }
+  const parsed = parseBatchSpan(batchStr);
+  if (!parsed) return false;
+  const expectedSpan = courseKeyOf(courseStr) === 'BALLB' ? 5 : 3;
+  return parsed.span === expectedSpan;
+}
+
+export function generateBatchOptionsForCourse(course: unknown, existing: string[] = []): string[] {
+  const cKey = courseKeyOf(course);
+  const curYear = new Date().getFullYear();
+  const set = new Set<string>();
+  for (let y = curYear; y >= 2018; y--) {
+    set.add(formatBatchForStartYear(y, cKey));
+  }
+  for (const b of existing) {
+    const clean = String(b || '').trim();
+    if (!clean) continue;
+    const p = parseBatchSpan(clean);
+    if (p) {
+      if (isBatchValidForCourse(clean, cKey)) {
+        set.add(formatBatchForStartYear(p.startYear, cKey));
+      } else {
+        set.add(clean);
+      }
+    }
+  }
+  return Array.from(set).sort((a, b) => b.localeCompare(a));
+}
+
+export function generateBatchOptions(existing: string[] = []): string[] {
+  const curYear = new Date().getFullYear();
+  const set = new Set<string>();
+  for (let y = curYear; y >= 2018; y--) {
+    set.add(formatBatchForStartYear(y, 'LLB'));
+    set.add(formatBatchForStartYear(y, 'BALLB'));
+  }
+  for (const b of existing) {
+    const clean = String(b || '').trim();
+    if (clean) set.add(clean);
+  }
+  return Array.from(set).sort((a, b) => b.localeCompare(a));
 }
 
 export function batchIntakeLabel(batch: string): string {
   const parsed = parseBatchSpan(batch);
   if (parsed) return String(parsed.startYear);
-  const m = /(20\d{2})/.exec(String(batch || ''));
+  const m = /^(20\d{2})/.exec(String(batch || '').trim());
   return m ? m[1] : String(batch || '').trim();
 }
 
-export function defaultBatchForCourse(course?: string | null): string {
-  const now = new Date();
-  const startYear = now.getMonth() >= 5 ? now.getFullYear() : now.getFullYear() - 1;
-  return formatBatchForStartYear(startYear, course);
+export const RGIL_COLLEGE_CODE = '902';
+export const RGIL_COLLEGE_NAME = 'Rajiv Gandhi Institute of Law';
+export const AKNU_COURSE_CODES: Record<CourseKey, string> = {
+  LLB: '97',
+  BALLB: '96',
+};
+
+export interface DecodedRegNo {
+  valid: boolean;
+  batchYear: string;
+  collegeCode: string;
+  collegeName: string;
+  courseCode: string;
+  course: CourseKey | null;
+  courseDisplay: string;
+  batchLabel: string;
+  serial: string;
+  summary: string;
 }
 
-export function isBatchValidForCourse(a: string, b: string): boolean {
-  const first = String(a || '').trim();
-  const second = String(b || '').trim();
-  const firstIsBatch = /^20\d{2}\s*[-–—/]\s*\d{2,4}$/.test(first);
-  const secondIsBatch = /^20\d{2}\s*[-–—/]\s*\d{2,4}$/.test(second);
-  const batchStr = firstIsBatch ? first : secondIsBatch ? second : first;
-  const courseStr = firstIsBatch ? second : secondIsBatch ? first : second;
-  const parsed = parseBatchSpan(batchStr);
-  if (!parsed) return false;
-  const expectedSpan = courseKeyOf(courseStr) === 'BALLB' ? 5 : 3;
-  return parsed.endYear - parsed.startYear === expectedSpan;
-}
-
-export function generateBatchOptions(existing: string[] = []): string[] {
-  const set = new Set<string>();
-  for (const b of existing) {
-    const t = String(b || '').trim();
-    if (t) set.add(t);
+export function decodeRegNo(regNo?: unknown): DecodedRegNo {
+  const digits = String(regNo ?? '').replace(/\D/g, '');
+  if (!/^\d{8,14}$/.test(digits)) {
+    return {
+      valid: false,
+      batchYear: '',
+      collegeCode: '',
+      collegeName: '',
+      courseCode: '',
+      course: null,
+      courseDisplay: '',
+      batchLabel: '',
+      serial: '',
+      summary: '',
+    };
   }
-  const nowYear = new Date().getFullYear();
-  for (let y = nowYear; y >= 2018; y--) {
-    set.add(formatBatchForStartYear(y, 'LLB'));
-    set.add(formatBatchForStartYear(y, 'BALLB'));
-  }
-  return Array.from(set).sort((a, b) => b.localeCompare(a));
+  const yy = Number(digits.slice(0, 2));
+  const batchYearNum = 2000 + yy;
+  const collegeCode = digits.slice(2, 5);
+  const collegeName = collegeCode === RGIL_COLLEGE_CODE ? RGIL_COLLEGE_NAME : '';
+  const courseCode = digits.slice(5, 7);
+  const course: CourseKey | null =
+    courseCode === '96' || courseCode === '82'
+      ? 'BALLB'
+      : courseCode === '97' || courseCode === '84'
+        ? 'LLB'
+        : null;
+  const valid =
+    batchYearNum >= 2010 &&
+    batchYearNum <= 2039 &&
+    (course !== null || collegeCode === RGIL_COLLEGE_CODE);
+  const courseDisplay =
+    course === 'BALLB' ? 'B.A. LL.B. (5-Year)' : course === 'LLB' ? 'LL.B. (3-Year)' : '';
+  const batchLabel = course ? formatBatchForStartYear(batchYearNum, course) : '';
+  const serial = digits.slice(7);
+  const collegeTag = collegeCode === RGIL_COLLEGE_CODE ? ' · RGIL (902)' : '';
+  const summary =
+    valid && courseDisplay ? `${courseDisplay} · ${batchLabel}${collegeTag} · Roll #${serial}` : '';
+  return {
+    valid,
+    batchYear: String(batchYearNum),
+    collegeCode,
+    collegeName,
+    courseCode,
+    course,
+    courseDisplay,
+    batchLabel,
+    serial,
+    summary,
+  };
 }
 
-export function generateBatchOptionsForCourse(
-  course: string,
-  existing: string[] = [],
-): string[] {
-  const cKey = courseKeyOf(course);
-  const set = new Set<string>();
-  for (const b of existing) {
-    const t = String(b || '').trim();
-    if (t && (!parseBatchSpan(t) || isBatchValidForCourse(t, cKey))) {
-      set.add(t);
-    }
-  }
-  const nowYear = new Date().getFullYear();
-  for (let y = nowYear; y >= 2018; y--) {
-    set.add(formatBatchForStartYear(y, cKey));
-  }
-  return Array.from(set).sort((a, b) => b.localeCompare(a));
+export function buildAknuRegisterNo(params: {
+  admissionYear: number | string;
+  course: CourseKey | string;
+  rollNumber: number;
+  collegeCode?: string;
+}): string {
+  const yrNum = Number(String(params.admissionYear).trim());
+  const yy = Number.isFinite(yrNum)
+    ? String(yrNum >= 100 ? yrNum % 100 : yrNum).padStart(2, '0')
+    : '00';
+  const cKey =
+    params.course === 'BALLB' || params.course === 'LLB'
+      ? params.course
+      : courseKeyOf(params.course);
+  const collegeCode = (params.collegeCode || RGIL_COLLEGE_CODE).replace(/\D/g, '').slice(0, 3).padStart(3, '0');
+  const courseCode = AKNU_COURSE_CODES[cKey];
+  const serial = String(Math.max(1, Math.floor(params.rollNumber))).padStart(5, '0');
+  return `${yy}${collegeCode}${courseCode}${serial}`;
 }
 
-export function currentAcademicSession(): string {
-  const now = new Date();
-  const months = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
-  return `${months[now.getMonth()]} ${now.getFullYear()}`;
+export function compareAlphabeticalStudentName(a: unknown, b: unknown): number {
+  const normA = String(a ?? '')
+    .trim()
+    .replace(/\s+/g, ' ')
+    .toUpperCase();
+  const normB = String(b ?? '')
+    .trim()
+    .replace(/\s+/g, ' ')
+    .toUpperCase();
+  return normA.localeCompare(normB, 'en', { sensitivity: 'base' });
 }
 
-export function canonicalCohortKey(
-  course: string,
-  batch: string,
-  regNo?: string,
-): string {
+export function canonicalCohortKey(course?: unknown, batch?: unknown, regNo?: unknown): string {
   const cKey = courseKeyOf(course, regNo);
   const parsed = parseBatchSpan(batch);
   const normBatch = parsed
     ? formatBatchForStartYear(parsed.startYear, cKey)
-    : decodeRegNo(regNo || '').batchLabel || String(batch || '').trim();
+    : decodeRegNo(regNo).batchLabel || String(batch ?? '').trim();
   if (!normBatch) return '';
   return `${cKey}|${normBatch}`;
 }
 
-export function extractPaperNoFromCode(paperCode: string): number | null {
-  const s = String(paperCode || '').trim().toUpperCase();
-  if (!s) return null;
-  // Matches e.g. BA401 -> 1, BL103 -> 3, P4 -> 4, LLB-S5-02 -> 2
-  const m1 = /[A-Z]{2}\d{1,2}(\d{2})$/.exec(s);
-  if (m1) return Number(m1[1]) || null;
-  const m2 = /-0?(\d+)$/.exec(s);
-  if (m2) return Number(m2[1]) || null;
-  const m3 = /^P(\d+)$/.exec(s);
-  if (m3) return Number(m3[1]) || null;
-  if (/SEM/i.test(s)) return 6;
-  return null;
+export function currentAcademicSession(): string {
+  const now = new Date();
+  const y = now.getFullYear();
+  const mo = now.getMonth() + 1;
+  const start = mo >= 6 ? y : y - 1;
+  return `${start}-${String((start + 1) % 100).padStart(2, '0')}`;
 }
 
-const STOP_WORDS = new Set(['principles', 'including', 'general', 'paper']);
+const MONTH_MAP: Record<string, number> = {
+  jan: 1, january: 1,
+  feb: 2, february: 2,
+  mar: 3, march: 3,
+  apr: 4, april: 4,
+  may: 5,
+  jun: 6, june: 6,
+  jul: 7, july: 7,
+  aug: 8, august: 8,
+  sep: 9, sept: 9, september: 9,
+  oct: 10, october: 10,
+  nov: 11, november: 11,
+  dec: 12, december: 12,
+};
 
-function wordTokens(s: string): string[] {
-  return (String(s || '').toLowerCase().match(/[a-z]{4,}/g) || []).filter(
-    (w) => !STOP_WORDS.has(w),
-  );
+export function normalizeResultDateIso(raw?: unknown): string {
+  const s = String(raw ?? '').trim();
+  if (!s) return '';
+  if (/^\d{4}-\d{2}-\d{2}$/.test(s)) return s;
+
+  // ISO datetime (convert to IST +05:30 to preserve university release day)
+  if (/^\d{4}-\d{2}-\d{2}T/.test(s)) {
+    const ms = Date.parse(s);
+    if (Number.isFinite(ms)) {
+      const ist = new Date(ms + 330 * 60 * 1000);
+      return ist.toISOString().slice(0, 10);
+    }
+  }
+
+  const dmy = /^(\d{1,2})[-/.](\d{1,2})[-/.](\d{4})$/.exec(s);
+  if (dmy) {
+    const d = Number(dmy[1]);
+    const m = Number(dmy[2]);
+    const y = Number(dmy[3]);
+    if (y >= 2000 && m >= 1 && m <= 12 && d >= 1 && d <= 31) {
+      return `${y}-${String(m).padStart(2, '0')}-${String(d).padStart(2, '0')}`;
+    }
+  }
+
+  const dMonY = /^(\d{1,2})[\s,-]+([A-Za-z]{3,9})[\s,-]+(20\d{2})$/.exec(s);
+  if (dMonY) {
+    const d = Number(dMonY[1]);
+    const m = MONTH_MAP[dMonY[2].toLowerCase()];
+    const y = Number(dMonY[3]);
+    if (m && d >= 1 && d <= 31) {
+      return `${y}-${String(m).padStart(2, '0')}-${String(d).padStart(2, '0')}`;
+    }
+  }
+
+  return '';
+}
+
+export function gradePointForLetter(grade: string, scale: 'old' | 'new' = 'new'): number {
+  const g = String(grade || '').trim().toUpperCase().replace(/\.+$/, '');
+  if (scale === 'old') {
+    switch (g) {
+      case 'O': return 10;
+      case 'A+': return 9;
+      case 'A': return 8;
+      case 'B+': return 7;
+      case 'B': return 6;
+      case 'C': return 5;
+      case 'P':
+      case 'D':
+      case 'E': return 4;
+      default: return 0;
+    }
+  }
+  switch (g) {
+    case 'O': return 10;
+    case 'A': return 9;
+    case 'A+': return 9;
+    case 'B': return 8;
+    case 'B+': return 7;
+    case 'C': return 7;
+    case 'D': return 6;
+    case 'E': return 5;
+    case 'P': return 4;
+    default: return 0;
+  }
+}
+
+export function approximateMarksForGrade(grade: string): number {
+  const g = String(grade || '').trim().toUpperCase().replace(/\.+$/, '');
+  switch (g) {
+    case 'O': return 92;
+    case 'A+': return 85;
+    case 'A': return 82;
+    case 'B+': return 75;
+    case 'B': return 72;
+    case 'C': return 63;
+    case 'D': return 54;
+    case 'E': return 45;
+    case 'P': return 42;
+    case 'F':
+    case 'FAIL': return 25;
+    case 'AB':
+    case 'ABS': return 0;
+    default: return 50;
+  }
+}
+
+function resolveScale(regNo?: string, batch?: string): 'old' | 'new' {
+  const batchYear = parseBatchSpan(batch)?.startYear || Number(decodeRegNo(regNo).batchYear) || 2024;
+  return batchYear < 2024 ? 'old' : 'new';
+}
+
+export function gradeFromMarks(
+  totalMarks: number,
+  regNo = '',
+  batch = '',
+  isAbsent = false,
+): { grade: string; gradePoint: number; status: 'Pass' | 'Fail' | 'AB'; scale: 'old' | 'new' } {
+  const scale = resolveScale(regNo, batch);
+  if (isAbsent) {
+    return { grade: 'AB', gradePoint: 0, status: 'AB', scale };
+  }
+  const m = Math.max(0, Math.min(100, Number(totalMarks) || 0));
+  if (m < 40) {
+    return { grade: 'F', gradePoint: 0, status: 'Fail', scale };
+  }
+  if (scale === 'old') {
+    if (m >= 90) return { grade: 'O', gradePoint: 10, status: 'Pass', scale };
+    if (m >= 80) return { grade: 'A+', gradePoint: 9, status: 'Pass', scale };
+    if (m >= 70) return { grade: 'A', gradePoint: 8, status: 'Pass', scale };
+    if (m >= 60) return { grade: 'B+', gradePoint: 7, status: 'Pass', scale };
+    if (m >= 50) return { grade: 'B', gradePoint: 6, status: 'Pass', scale };
+    if (m >= 45) return { grade: 'C', gradePoint: 5, status: 'Pass', scale };
+    return { grade: 'P', gradePoint: 4, status: 'Pass', scale };
+  }
+  if (m >= 90) return { grade: 'O', gradePoint: 10, status: 'Pass', scale };
+  if (m >= 80) return { grade: 'A', gradePoint: 9, status: 'Pass', scale };
+  if (m >= 70) return { grade: 'B', gradePoint: 8, status: 'Pass', scale };
+  if (m >= 60) return { grade: 'C', gradePoint: 7, status: 'Pass', scale };
+  if (m >= 50) return { grade: 'D', gradePoint: 6, status: 'Pass', scale };
+  return { grade: 'E', gradePoint: 5, status: 'Pass', scale };
+}
+
+export function extractPaperNoFromCode(paperCode?: string): number | null {
+  const s = String(paperCode || '').trim().toUpperCase();
+  if (!s) return null;
+  if (/SEM/i.test(s)) return 6;
+  const m = /(\d)$/.exec(s);
+  if (m) return Number(m[1]);
+  const m2 = /(\d+)$/.exec(s);
+  return m2 ? Number(m2[1]) % 10 : null;
 }
 
 export function findCatalogPaper(
   courseKey: CourseKey,
-  sem: number,
-  name?: string | null,
-  paperNo?: number | string | null,
-): (CatalogPaperSpec & { no: number }) | null {
-  const list = AKNU_CATALOG[courseKey]?.sems?.[sem - 1];
-  if (!list) return null;
-  const n = typeof paperNo === 'number' ? paperNo : parseInt(String(paperNo ?? ''), 10);
-  if (Number.isFinite(n) && n >= 1 && n <= list.length) {
-    return { ...list[n - 1], no: n };
+  semester: number,
+  subject?: string,
+  paperNo?: number | null,
+): AknuCatalogPaper | undefined {
+  const papers = AKNU_CATALOG[courseKey]?.sems?.[semester - 1] || [];
+  if (papers.length === 0) return undefined;
+  if (subject) {
+    const nq = normKey(subject);
+    const exact = papers.find((p) => normKey(p.name) === nq);
+    if (exact) return exact;
+    const partial = papers.find((p) => normKey(p.name).includes(nq) || nq.includes(normKey(p.name)));
+    if (partial) return partial;
   }
-  const q = normKey(name || '');
-  if (q.length < 4) return null;
-  let idx = list.findIndex((p) => normKey(p.name) === q);
-  if (idx < 0) {
-    idx = list.findIndex((p) => {
-      const k = normKey(p.name);
-      return k.includes(q) || q.includes(k);
-    });
+  if (paperNo && paperNo >= 1) {
+    return papers.find((p) => p.no === paperNo) || papers[paperNo - 1];
   }
-  if (idx < 0) {
-    const qt = wordTokens(name || '');
-    let best = 0;
-    let tie = false;
-    list.forEach((p, i) => {
-      const pt = wordTokens(p.name);
-      const score = qt.filter((w) => pt.includes(w)).length;
-      if (score > best) {
-        best = score;
-        idx = i;
-        tie = false;
-      } else if (score === best && score > 0) {
-        tie = true;
-      }
-    });
-    if (best === 0 || tie) idx = -1;
-  }
-  return idx >= 0 ? { ...list[idx], no: idx + 1 } : null;
+  return undefined;
 }
 
 export function resolvePaperMaxMarks(
   courseKey: CourseKey,
-  sem: number,
-  subject?: string | null,
+  semester: number,
+  subject?: string,
   paperNo?: number | null,
-): { maxInternal: number; maxExternal: number; maxTotal: number; credits: number } {
-  const cat = findCatalogPaper(courseKey, sem, subject, paperNo);
-  if (cat) {
-    return {
-      maxInternal: cat.int,
-      maxExternal: cat.ext,
-      maxTotal: cat.int + cat.ext,
-      credits: cat.credits,
-    };
+): { maxInternal: number; maxExternal: number; credits: number } {
+  const found = findCatalogPaper(courseKey, semester, subject, paperNo);
+  if (found) {
+    return { maxInternal: found.int, maxExternal: found.ext, credits: found.credits };
   }
-  const low = String(subject || '').toLowerCase();
-  if (low.includes('seminar') || low.includes('clinical legal education')) {
-    return { maxInternal: 100, maxExternal: 0, maxTotal: 100, credits: 2 };
+  const subj = String(subject || '').toLowerCase();
+  if (subj.includes('seminar') || subj.includes('clinical legal education')) {
+    return { maxInternal: 0, maxExternal: 100, credits: 2 };
   }
-  if (low.includes('practical training')) {
-    if (low.includes('ethics') || low.includes('alternate dispute') || low.includes('adr')) {
-      return { maxInternal: 50, maxExternal: 50, maxTotal: 100, credits: 3 };
-    }
-    return { maxInternal: 100, maxExternal: 0, maxTotal: 100, credits: 3 };
+  if (subj.includes('practical training-i ') || subj.includes('drafting') || subj.includes('moot court')) {
+    return { maxInternal: 100, maxExternal: 0, credits: 3 };
   }
-  return { maxInternal: 25, maxExternal: 75, maxTotal: 100, credits: 6 };
+  if (subj.includes('practical training-ii') || subj.includes('practical training-iii') || subj.includes('ethics') || subj.includes('alternate dispute')) {
+    return { maxInternal: 50, maxExternal: 50, credits: 3 };
+  }
+  return { maxInternal: 25, maxExternal: 75, credits: 6 };
 }
 
 export function splitMarksByPaperSpec(
   totalMarks: number,
   spec: { maxInternal: number; maxExternal: number },
-  isAb = false,
+  forceZero = false,
 ): { internalMarks: number; externalMarks: number; totalMarks: number } {
-  if (isAb) {
-    return { internalMarks: 0, externalMarks: 0, totalMarks: 0 };
-  }
-  const total = Math.max(0, Math.min(spec.maxInternal + spec.maxExternal || 100, Math.round(totalMarks)));
+  if (forceZero) return { internalMarks: 0, externalMarks: 0, totalMarks: 0 };
+  const clamped = Math.max(0, Math.min(100, Math.round(Number(totalMarks) || 0)));
   if (spec.maxInternal === 0) {
-    return { internalMarks: 0, externalMarks: total, totalMarks: total };
+    return {
+      internalMarks: 0,
+      externalMarks: Math.min(spec.maxExternal, clamped),
+      totalMarks: clamped,
+    };
   }
   if (spec.maxExternal === 0) {
-    return { internalMarks: total, externalMarks: 0, totalMarks: total };
+    return {
+      internalMarks: Math.min(spec.maxInternal, clamped),
+      externalMarks: 0,
+      totalMarks: clamped,
+    };
   }
-  const maxSum = spec.maxInternal + spec.maxExternal;
-  const intPortion = Math.min(
-    spec.maxInternal,
-    Math.round((total * spec.maxInternal) / maxSum),
-  );
-  const extPortion = Math.min(spec.maxExternal, Math.max(0, total - intPortion));
+  const intPart = Math.min(spec.maxInternal, Math.round((clamped * spec.maxInternal) / 100));
+  const extPart = Math.max(0, Math.min(spec.maxExternal, clamped - intPart));
   return {
-    internalMarks: intPortion,
-    externalMarks: extPortion,
-    totalMarks: intPortion + extPortion,
+    internalMarks: intPart,
+    externalMarks: extPart,
+    totalMarks: intPart + extPart,
   };
 }
 
-function resolveGradeScale(regNo?: string, batch?: string): GradeScale {
-  const parsed = parseBatchSpan(batch);
-  if (parsed) {
-    return parsed.startYear < 2024 ? 'old' : 'new';
-  }
-  if (regNo) {
-    const d = decodeRegNo(regNo);
-    const y = Number(d.batchYear);
-    if (Number.isFinite(y) && y > 0) {
-      return y < 2024 ? 'old' : 'new';
-    }
-  }
-  return 'new';
-}
-
-export function gradePointForLetter(
-  letter: string,
-  scale: GradeScale = 'new',
-): number {
-  const up = String(letter || '').trim().toUpperCase();
-  if (scale === 'old') {
-    const found = GRADES_OLD.find((g) => g[0] === up);
-    if (found) return found[1];
-  }
-  const foundNew = GRADES_NEW.find((g) => g[1] === up);
-  if (foundNew) return foundNew[2];
-  const fallbackOld = GRADES_OLD.find((g) => g[0] === up);
-  return fallbackOld ? fallbackOld[1] : 0;
-}
-
-export function approximateMarksForGrade(
-  letter: string,
-  scale: GradeScale = 'new',
-): number {
-  const up = String(letter || '').trim().toUpperCase();
-  if (up === 'AB' || up === 'ABS' || up === 'ABSENT') return 0;
-  if (up === 'F' || up === 'FAIL') return 25;
-  if (scale === 'old') {
-    const found = GRADES_OLD.find((g) => g[0] === up);
-    if (found) return found[2];
-  }
-  const mapNew: Record<string, number> = {
-    O: 95,
-    'A+': 88,
-    A: 85,
-    'B+': 78,
-    B: 75,
-    C: 65,
-    D: 55,
-    E: 45,
-    P: 42,
-  };
-  return mapNew[up] ?? 50;
-}
-
-export function gradeFromMarks(
-  totalMarks: number,
-  regNo?: string,
-  batch?: string,
-  isAb = false,
-): { grade: string; gradePoint: number; status: ResultStatus; scale: GradeScale } {
-  const scale = resolveGradeScale(regNo, batch);
-  if (isAb) {
-    return { grade: 'AB', gradePoint: 0, status: 'AB', scale };
-  }
-  const marks = Number(totalMarks) || 0;
-  if (marks < 40) {
-    return { grade: 'F', gradePoint: 0, status: 'Fail', scale };
-  }
-  if (scale === 'old') {
-    if (marks >= 90) return { grade: 'O', gradePoint: 10, status: 'Pass', scale };
-    if (marks >= 80) return { grade: 'A+', gradePoint: 9, status: 'Pass', scale };
-    if (marks >= 70) return { grade: 'A', gradePoint: 8, status: 'Pass', scale };
-    if (marks >= 60) return { grade: 'B+', gradePoint: 7, status: 'Pass', scale };
-    if (marks >= 55) return { grade: 'B', gradePoint: 6, status: 'Pass', scale };
-    if (marks >= 45) return { grade: 'C', gradePoint: 5, status: 'Pass', scale };
-    return { grade: 'P', gradePoint: 4, status: 'Pass', scale };
-  }
-  const found = GRADES_NEW.find((g) => marks >= g[0]) || GRADES_NEW[GRADES_NEW.length - 1];
-  return { grade: found[1], gradePoint: found[2], status: 'Pass', scale };
-}
-
-export function classifyCgpa(cgpa: number, courseKey: CourseKey = 'LLB'): string {
-  const val = Number(cgpa) || 0;
-  if (val <= 0) return 'Not evaluated';
-  const rounded = Math.floor(val * 100 + 1e-9) / 100;
-  const thresholds = AKNU_CATALOG[courseKey]?.classes || AKNU_CATALOG.LLB.classes;
-  for (const [minCgpa, label] of thresholds) {
-    if (rounded >= minCgpa) return label;
-  }
-  return 'Not evaluated';
+export function classifyCgpa(cgpa: number): string {
+  if (!cgpa || cgpa <= 0) return 'Not evaluated';
+  if (cgpa >= 7.0) return 'Distinction';
+  if (cgpa >= 6.0) return 'First Class';
+  if (cgpa >= 5.0) return 'Second Class';
+  if (cgpa >= 4.0) return 'Pass';
+  return 'Fail';
 }
 
 export function classifyStudentClass(
-  courseKey: CourseKey,
+  _courseKey: CourseKey,
   cgpa: number,
   arrearsCount: number,
   semestersEntered: number,
 ): string {
   if (semestersEntered <= 0) return 'Not evaluated';
-  if (arrearsCount > 0) return 'Fail';
-  if (cgpa <= 0) return 'Not evaluated';
-  return classifyCgpa(cgpa, courseKey);
+  if (arrearsCount > 0) return 'Arrears Pending';
+  return classifyCgpa(cgpa);
 }
 
 export function summarizeStudentPapers(
   papers: PaperResultRecord[],
   course: string,
-  regNo?: string,
-  batch?: string,
+  regNo: string,
+  batch: string,
 ): {
   semestersEntered: number;
   totalSemesters: number;
@@ -901,8 +878,8 @@ export function summarizeStudentPapers(
   studentClass: string;
 } {
   const cKey = courseKeyOf(course, regNo);
-  const totalSemesters = totalSemestersForCourse(course, regNo);
-  if (!papers.length) {
+  const totalSemesters = totalSemestersForCourse(cKey, regNo);
+  if (papers.length === 0) {
     return {
       semestersEntered: 0,
       totalSemesters,
@@ -912,152 +889,49 @@ export function summarizeStudentPapers(
       studentClass: 'Not evaluated',
     };
   }
-  const sems = new Set<number>();
+  const semSet = new Set<number>();
   let arrearsCount = 0;
   let totalCredits = 0;
   let weightedPoints = 0;
   for (const p of papers) {
-    if (p.semester > 0) sems.add(p.semester);
-    const credits = Math.max(1, Number(p.credits) || 6);
+    if (p.semester > 0) semSet.add(p.semester);
+    if (p.status !== 'Pass') arrearsCount++;
+    const credits = Number(p.credits) || 6;
     totalCredits += credits;
     if (p.status === 'Pass') {
       const gp =
         typeof p.gradePoint === 'number' && p.gradePoint > 0
           ? p.gradePoint
-          : gradePointForLetter(p.grade, resolveGradeScale(regNo, batch)) ||
-            gradeFromMarks(p.totalMarks, regNo, batch, false).gradePoint;
+          : gradeFromMarks(p.totalMarks, regNo, batch, false).gradePoint;
       weightedPoints += credits * gp;
-    } else {
-      arrearsCount++;
     }
   }
-  const semestersEntered = sems.size;
-  const rawCgpa = totalCredits > 0 ? weightedPoints / totalCredits : 0;
-  const cgpa = Number(Math.min(10, rawCgpa).toFixed(2));
-  const percentage = Number((cgpa * 10).toFixed(2));
-  const studentClass = classifyStudentClass(
-    cKey,
-    cgpa,
-    arrearsCount,
-    semestersEntered,
-  );
+  const cgpa = totalCredits > 0 ? Number((weightedPoints / totalCredits).toFixed(2)) : 0;
+  const percentage = cgpa > 0 ? Number((cgpa * 10).toFixed(2)) : 0;
+  const semestersEntered = semSet.size;
   return {
     semestersEntered,
     totalSemesters,
     arrearsCount,
     cgpa,
     percentage,
-    studentClass,
+    studentClass: classifyStudentClass(cKey, cgpa, arrearsCount, semestersEntered),
   };
 }
 
 export function releaseGroupLabel(row: AknuIncomingRow): string {
-  const g = String(row.group || '').trim();
-  const t = String(row.title || '').trim();
-  const combined = `${g} ${t}`.toLowerCase();
-  if (/\brv\b|reval/.test(combined)) return 'Revaluation';
-  if (/backlog|supp/.test(combined) && !/regular/.test(combined)) {
-    return 'Supplementary';
-  }
-  if (/regular\s*&?\s*backlog|regular\s+and\s+backlog/.test(combined)) {
-    return 'Regular & Backlog';
-  }
-  return g || 'Regular';
-}
-
-export function classifyAttemptMode(
-  row: AknuIncomingRow,
-  prevNonRvTries: number,
-): AttemptMode {
-  const g = `${row.group || ''} ${row.title || ''}`.toLowerCase();
-  if (/\brv\b|reval/.test(g)) return 'Revaluation';
-  if (prevNonRvTries > 0 || (/(backlog|supp)/.test(g) && !/regular/.test(g))) {
-    return 'Supplementary';
-  }
+  const g = String(row.group || '').toUpperCase();
+  const t = String(row.title || '').toUpperCase();
+  if (g === 'RV' || g === 'REVAL' || /\bREVAL|\bRV\b/.test(t)) return 'Revaluation';
+  if (g === 'SUPP' || /\bSUPP|\bBACKLOG/.test(t)) return 'Supplementary';
   return 'Regular';
 }
 
-const RESULT_DATE_MONTH_MAP: Record<string, string> = {
-  jan: '01',
-  january: '01',
-  feb: '02',
-  february: '02',
-  mar: '03',
-  march: '03',
-  apr: '04',
-  april: '04',
-  may: '05',
-  jun: '06',
-  june: '06',
-  jul: '07',
-  july: '07',
-  aug: '08',
-  august: '08',
-  sep: '09',
-  sept: '09',
-  september: '09',
-  oct: '10',
-  october: '10',
-  nov: '11',
-  november: '11',
-  dec: '12',
-  december: '12',
-};
-
-export function normalizeResultDateIso(raw?: string | null): string {
-  const s = String(raw || '').trim();
-  if (!s) return '';
-  if (/^\d{4}-\d{2}-\d{2}$/.test(s)) return s;
-
-  // Handle full ISO timestamps (e.g. "2026-03-18T18:30:00.000Z" -> IST calendar date YYYY-MM-DD)
-  if (/^\d{4}-\d{2}-\d{2}T/.test(s)) {
-    if (/(?:Z|[+-]\d{2}:?\d{2})$/i.test(s)) {
-      const parsed = new Date(s);
-      if (!Number.isNaN(parsed.getTime())) {
-        try {
-          const istDate = new Intl.DateTimeFormat('en-CA', {
-            timeZone: 'Asia/Kolkata',
-            year: 'numeric',
-            month: '2-digit',
-            day: '2-digit',
-          }).format(parsed);
-          if (/^\d{4}-\d{2}-\d{2}$/.test(istDate)) return istDate;
-        } catch {
-          // fallback below
-        }
-      }
-    }
-    return s.slice(0, 10);
-  }
-
-  const dmy = /^(\d{1,2})[-/.](\d{1,2})[-/.](20\d{2})$/.exec(s);
-  if (dmy) {
-    const dd = dmy[1].padStart(2, '0');
-    const mm = dmy[2].padStart(2, '0');
-    const yyyy = dmy[3];
-    if (Number(mm) >= 1 && Number(mm) <= 12 && Number(dd) >= 1 && Number(dd) <= 31) {
-      return `${yyyy}-${mm}-${dd}`;
-    }
-  }
-
-  const dMonY = /^(\d{1,2})\s+([A-Za-z]{3,9})[,\s]+(20\d{2})$/.exec(s);
-  if (dMonY) {
-    const dd = dMonY[1].padStart(2, '0');
-    const monKey = dMonY[2].toLowerCase();
-    const mm = RESULT_DATE_MONTH_MAP[monKey] || RESULT_DATE_MONTH_MAP[monKey.slice(0, 3)];
-    if (mm && Number(dd) >= 1 && Number(dd) <= 31) {
-      return `${dMonY[3]}-${mm}-${dd}`;
-    }
-  }
-
-  return '';
-}
-
-function normalizeIncomingGradeCategory(rawGrade: string): 'pass' | 'ab' | 'fail' {
-  const g = String(rawGrade || '').trim().toUpperCase().replace(/\.+$/, '');
-  if (g === 'AB' || g === 'ABS' || g === 'ABSENT') return 'ab';
-  if (g === 'F' || g === 'FAIL' || g === 'I' || g === 'NC' || !g) return 'fail';
-  return 'pass';
+export function classifyAttemptMode(row: AknuIncomingRow, prevNonRvTries: number): AttemptMode {
+  const label = releaseGroupLabel(row);
+  if (label === 'Revaluation') return 'Revaluation';
+  if (label === 'Supplementary' || prevNonRvTries > 0) return 'Supplementary';
+  return 'Regular';
 }
 
 export function foldAknuRowsToPapers(
@@ -1068,166 +942,117 @@ export function foldAknuRowsToPapers(
   batch: string,
   rows: AknuIncomingRow[],
   existingPapers: PaperResultRecord[] = [],
-): { papers: PaperResultRecord[]; added: number; updated: number; kept: number } {
+): {
+  papers: PaperResultRecord[];
+  added: number;
+  updated: number;
+  kept: number;
+} {
   const cKey = courseKeyOf(course, regNo);
   const prefix = cKey === 'BALLB' ? 'BA' : 'BL';
   const existingById = new Map(existingPapers.map((p) => [p.id, p]));
-  const scale = resolveGradeScale(regNo, batch);
 
-  interface GroupedAttempt {
-    semester: number;
-    subject: string;
-    paperNo: number | null;
-    paperCode: string;
-    credits: number;
-    attempts: Array<{
-      mode: AttemptMode;
-      exam: string;
-      grade: string;
-      date: string;
-      cat: 'pass' | 'ab' | 'fail';
-    }>;
-  }
-
-  const grouped = new Map<string, GroupedAttempt>();
-
+  // Group incoming rows by paper identity (semester + subject/order)
+  const groups = new Map<string, AknuIncomingRow[]>();
   for (const r of rows) {
-    const sem = Number(r.semester) || 0;
-    if (sem <= 0) continue;
-    const catPaper = findCatalogPaper(cKey, sem, r.subjectName, r.order);
-    const pNo = catPaper?.no ?? r.order ?? null;
-    const subject = catPaper?.name || r.subjectName || `Paper ${pNo || ''}`.trim();
-    const paperCode = `${prefix}${sem}${String(pNo || 1).padStart(2, '0')}`;
-    const key = `${sem}|${paperCode}`;
-
-    let entry = grouped.get(key);
-    if (!entry) {
-      entry = {
-        semester: sem,
-        subject,
-        paperNo: pNo,
-        paperCode,
-        credits: Number(r.credits) || catPaper?.credits || 6,
-        attempts: [],
-      };
-      grouped.set(key, entry);
-    }
-    const prevNonRv = entry.attempts.filter((a) => a.mode !== 'Revaluation').length;
-    const mode = classifyAttemptMode(r, prevNonRv);
-    const cat = normalizeIncomingGradeCategory(r.grade);
-    entry.attempts.push({
-      mode,
-      exam: r.session || '',
-      grade: String(r.grade || '').trim().toUpperCase(),
-      date: r.date || '',
-      cat,
-    });
+    const sem = Number(r.semester) || 1;
+    const subjKey = normKey(r.subjectName) || `order${r.order || 1}`;
+    const gk = `${sem}|${subjKey}`;
+    const list = groups.get(gk) || [];
+    list.push(r);
+    groups.set(gk, list);
   }
 
-  const shortMode = (m: AttemptMode) =>
-    m === 'Regular' ? 'Reg' : m === 'Supplementary' ? 'Supp' : 'RV';
-
-  const papers: PaperResultRecord[] = [];
+  const outPapers: PaperResultRecord[] = [];
   let added = 0;
   let updated = 0;
   let kept = 0;
 
-  for (const entry of grouped.values()) {
-    const id = `${regNo}-${entry.paperCode}`.replace(/[^a-zA-Z0-9_-]/g, '_');
+  for (const [, attempts] of groups.entries()) {
+    const first = attempts[0];
+    const sem = Number(first.semester) || 1;
+    const catalogMatch = findCatalogPaper(cKey, sem, first.subjectName, first.order);
+    const paperNo = catalogMatch?.no || first.order || 1;
+    const paperCode = `${prefix}${sem}0${paperNo}`;
+    const id = `${regNo}-${paperCode}`.replace(/[^a-zA-Z0-9_-]/g, '_');
     const existing = existingById.get(id);
-    const latest = entry.attempts[entry.attempts.length - 1];
-    const clearedAttempt = entry.attempts.find((a) => a.cat === 'pass') || null;
-    const finalAttempt = clearedAttempt || latest;
-    const status: ResultStatus =
-      finalAttempt.cat === 'pass'
-        ? 'Pass'
-        : finalAttempt.cat === 'ab'
-          ? 'AB'
-          : 'Fail';
-    const gp = status === 'Pass' ? gradePointForLetter(finalAttempt.grade, scale) : 0;
-    const spec = resolvePaperMaxMarks(cKey, entry.semester, entry.subject, entry.paperNo);
-    const approxTotal =
-      status === 'AB'
-        ? 0
-        : approximateMarksForGrade(finalAttempt.grade, scale);
-    const split =
-      existing && existing.totalMarks > 0 && existing.grade === finalAttempt.grade
-        ? {
-            internalMarks: existing.internalMarks,
-            externalMarks: existing.externalMarks,
-            totalMarks: existing.totalMarks,
-          }
-        : splitMarksByPaperSpec(approxTotal, spec, status === 'AB');
 
-    const historyStr = entry.attempts
-      .map((a) => `${a.grade} (${shortMode(a.mode)}${a.exam ? ` ${a.exam}` : ''})`)
-      .join(' → ');
+    const spec = resolvePaperMaxMarks(cKey, sem, first.subjectName || catalogMatch?.name, paperNo);
+    const credits = Number(first.credits) || spec.credits;
 
-    const nonRvAttempts = Math.max(
-      1,
-      entry.attempts.filter((a) => a.mode !== 'Revaluation').length,
-    );
+    let chosenAttempt = attempts[attempts.length - 1];
+    let clearedThrough: PaperResultRecord['clearedThrough'] = 'Not cleared';
+    let clearedDate = 'Not cleared';
+    let latestResultDate = '';
+    let nonRvTries = 0;
+    const histParts: string[] = [];
 
-    const attemptIsoDates = entry.attempts
-      .map((a) => normalizeResultDateIso(a.date))
-      .filter(Boolean);
-    const latestAttemptIso =
-      normalizeResultDateIso(latest.date) ||
-      (attemptIsoDates.length > 0 ? attemptIsoDates[attemptIsoDates.length - 1] : '');
-    const clearedAttemptIso = clearedAttempt ? normalizeResultDateIso(clearedAttempt.date) : '';
-    const resolvedResultDate = latestAttemptIso || clearedAttemptIso || existing?.resultDate || '';
+    for (const att of attempts) {
+      const mode = classifyAttemptMode(att, nonRvTries);
+      if (mode !== 'Revaluation') nonRvTries++;
+      const g = String(att.grade || '').trim().toUpperCase().replace(/\.+$/, '');
+      const iso = normalizeResultDateIso(att.date);
+      if (iso) latestResultDate = iso;
+      const tag = mode === 'Regular' ? 'Reg' : mode === 'Supplementary' ? 'Supp' : 'RV';
+      histParts.push(`${g} (${tag}${att.session ? ` ${att.session}` : ''})`);
+
+      const isFailOrAb = g === 'F' || g === 'FAIL' || g === 'AB' || g === 'ABS' || g === 'ABSENT' || g === 'I' || g === 'NC';
+      if (!isFailOrAb) {
+        chosenAttempt = att;
+        clearedThrough = mode;
+        clearedDate = att.session || iso || 'Cleared';
+      }
+    }
+
+    const gClean = String(chosenAttempt.grade || '').trim().toUpperCase().replace(/\.+$/, '');
+    const isAb = gClean === 'AB' || gClean === 'ABS' || gClean === 'ABSENT';
+    const isFail = !isAb && (gClean === 'F' || gClean === 'FAIL' || gClean === 'I' || gClean === 'NC');
+    const status: PaperResultRecord['status'] = isAb ? 'AB' : isFail ? 'Fail' : 'Pass';
+    const approx = isAb ? 0 : approximateMarksForGrade(isFail ? 'F' : gClean);
+    const split = splitMarksByPaperSpec(approx, spec, isAb);
+    const gp = status === 'Pass' ? gradePointForLetter(gClean, resolveScale(regNo, batch)) || gradePointForLetter(gClean, 'old') : 0;
 
     const record: PaperResultRecord = {
       id,
+      ownerId: existing?.ownerId,
       studentId,
       regNo,
       studentName,
-      course,
-      semester: entry.semester,
-      session: latest.exam || '',
-      paperCode: entry.paperCode,
-      subject: entry.subject,
+      course: normProgramme(course, regNo),
+      semester: sem,
+      session: chosenAttempt.session || first.session || '',
+      paperCode,
+      subject: first.subjectName || catalogMatch?.name || `Paper ${paperNo}`,
       internalMarks: split.internalMarks,
       externalMarks: split.externalMarks,
       totalMarks: split.totalMarks,
-      credits: entry.credits,
-      grade: finalAttempt.grade || (status === 'AB' ? 'AB' : 'F'),
+      credits,
+      grade: isAb ? 'AB' : isFail ? 'F' : gClean,
       status,
-      clearedThrough: clearedAttempt ? clearedAttempt.mode : 'Not cleared',
-      clearedDate: clearedAttempt
-        ? clearedAttempt.exam || clearedAttemptIso || 'Cleared'
-        : 'Not cleared',
-      ...(resolvedResultDate ? { resultDate: resolvedResultDate } : {}),
-      attempts: nonRvAttempts,
-      history: historyStr,
+      clearedThrough,
+      clearedDate,
+      ...(latestResultDate ? { resultDate: latestResultDate } : existing?.resultDate ? { resultDate: existing.resultDate } : {}),
+      attempts: Math.max(attempts.length, existing?.attempts || 1),
+      history: histParts.join(' -> '),
       gradePoint: gp,
-      ownerId: existing?.ownerId,
     };
 
-    if (!existing) added++;
-    else if (
+    outPapers.push(record);
+    if (!existing) {
+      added++;
+    } else if (
       existing.grade !== record.grade ||
       existing.status !== record.status ||
       existing.attempts !== record.attempts ||
-      existing.history !== record.history ||
       (record.resultDate && existing.resultDate !== record.resultDate)
     ) {
       updated++;
     } else {
       kept++;
     }
-    papers.push(record);
   }
 
-  return { papers, added, updated, kept };
-}
-
-export interface MinimalPaperForEvaluation {
-  studentId?: string;
-  regNo?: string;
-  semester: number;
-  status: ResultStatus;
-  grade: string;
+  return { papers: outPapers, added, updated, kept };
 }
 
 export function computeCohortProgressMap(
@@ -1239,132 +1064,58 @@ export function computeCohortProgressMap(
     deleted?: boolean;
     transferStatus?: string;
   }>,
-  results: MinimalPaperForEvaluation[],
+  results: Array<{
+    studentId?: string;
+    regNo?: string;
+    semester: number;
+  }>,
   extraSemestersByReg?: Map<string, Set<number>>,
 ): Map<string, CohortProgressInfo> {
-  const byStudent = new Map<string, MinimalPaperForEvaluation[]>();
+  const semsByStuKey = new Map<string, Set<number>>();
+  const addSem = (key: string, sem: number) => {
+    if (!key || !Number.isInteger(sem) || sem < 1) return;
+    const s = semsByStuKey.get(key) || new Set<number>();
+    s.add(sem);
+    semsByStuKey.set(key, s);
+  };
   for (const r of results) {
-    if (r.studentId) {
-      const arr = byStudent.get(r.studentId) || [];
-      arr.push(r);
-      byStudent.set(r.studentId, arr);
-    }
-    if (r.regNo) {
-      const rk = `reg:${r.regNo.trim().toUpperCase()}`;
-      const arr = byStudent.get(rk) || [];
-      arr.push(r);
-      byStudent.set(rk, arr);
+    if (r.studentId) addSem(`id:${r.studentId}`, r.semester);
+    if (r.regNo) addSem(`reg:${r.regNo.trim().toUpperCase()}`, r.semester);
+  }
+  if (extraSemestersByReg) {
+    for (const [reg, semSet] of extraSemestersByReg.entries()) {
+      for (const sem of semSet) addSem(`reg:${reg.trim().toUpperCase()}`, sem);
     }
   }
 
-  const cohortMap = new Map<
-    string,
-    {
-      courseKey: CourseKey;
-      batch: string;
-      studentCount: number;
-      semSet: Set<number>;
-      semCounts: Map<number, number>;
-    }
-  >();
-
+  const cohortMap = new Map<string, { pub: Set<number>; count: number }>();
   for (const s of students) {
     if (s.deleted || s.transferStatus === 'Transferred Out') continue;
     const ck = canonicalCohortKey(s.course, s.batch, s.regNo);
     if (!ck) continue;
-    const cKey = courseKeyOf(s.course, s.regNo);
-    const [, normBatch = s.batch] = ck.split('|');
-    let info = cohortMap.get(ck);
-    if (!info) {
-      info = {
-        courseKey: cKey,
-        batch: normBatch,
-        studentCount: 0,
-        semSet: new Set<number>(),
-        semCounts: new Map<number, number>(),
-      };
-      cohortMap.set(ck, info);
-    }
-    info.studentCount++;
-    const pById = s.id ? byStudent.get(s.id) || [] : [];
-    const pByReg = s.regNo ? byStudent.get(`reg:${s.regNo.trim().toUpperCase()}`) || [] : [];
-    const papers = pById.length >= pByReg.length ? pById : pByReg;
-    const stuSems = new Set<number>();
-    for (const p of papers) {
-      if (p.semester > 0) stuSems.add(p.semester);
-    }
-    const extraSems = extraSemestersByReg?.get(s.regNo);
-    if (extraSems) {
-      for (const sem of extraSems) {
-        if (sem > 0) stuSems.add(sem);
-      }
-    }
-    for (const sem of stuSems) {
-      info.semSet.add(sem);
-      info.semCounts.set(sem, (info.semCounts.get(sem) || 0) + 1);
-    }
+    const entry = cohortMap.get(ck) || { pub: new Set<number>(), count: 0 };
+    entry.count++;
+    const byId = semsByStuKey.get(`id:${s.id}`);
+    const byReg = s.regNo ? semsByStuKey.get(`reg:${s.regNo.trim().toUpperCase()}`) : undefined;
+    if (byId) for (const sem of byId) entry.pub.add(sem);
+    if (byReg) for (const sem of byReg) entry.pub.add(sem);
+    cohortMap.set(ck, entry);
   }
 
   const out = new Map<string, CohortProgressInfo>();
-  for (const [ck, info] of cohortMap.entries()) {
-    const published = Array.from(info.semSet).sort((a, b) => a - b);
-    const threshold = Math.max(2, Math.ceil(info.studentCount * 0.25));
-    let completed = 0;
-    for (const sem of published) {
-      if ((info.semCounts.get(sem) || 0) >= threshold) {
-        completed = Math.max(completed, sem);
-      }
-    }
-    if (completed === 0 && published.length > 0 && info.studentCount <= 2) {
-      completed = published[published.length - 1];
-    }
+  for (const [ck, entry] of cohortMap.entries()) {
+    const publishedSemesters = Array.from(entry.pub).sort((a, b) => a - b);
+    const completedSemester = publishedSemesters.length > 0 ? publishedSemesters[publishedSemesters.length - 1] : 0;
     out.set(ck, {
-      cohortKey: ck,
-      courseKey: info.courseKey,
-      batch: info.batch,
-      completedSemester: completed,
-      publishedSemesters: published,
-      studentCount: info.studentCount,
+      completedSemester,
+      publishedSemesters,
+      totalStudents: entry.count,
     });
   }
   return out;
 }
 
-export interface MinimalPaperForEvaluation {
-  studentId?: string;
-  regNo?: string;
-  semester: number;
-  status: ResultStatus;
-  grade: string;
-  attempts?: number;
-  history?: string;
-  clearedThrough?: string;
-}
-
-function wasPaperAttemptedRegularlyOrPartially(p: MinimalPaperForEvaluation): boolean {
-  if (p.status !== 'AB') return true;
-  const hist = String(p.history || '').trim();
-  if (hist) {
-    const segments = hist.split('→').map((s) => s.trim()).filter(Boolean);
-    const hasNonAbPriorAttempt = segments.some((seg) => {
-      const gradeToken = seg.split(/[\s(]/)[0]?.trim().toUpperCase() || '';
-      return Boolean(gradeToken) && !['AB', 'ABS', 'ABSENT'].includes(gradeToken);
-    });
-    if (hasNonAbPriorAttempt) return true;
-  }
-  return false;
-}
-
-function isPureBacklogAbsentPaper(p: MinimalPaperForEvaluation): boolean {
-  if (p.status !== 'AB') return false;
-  const hist = String(p.history || '').trim();
-  if (hist && /\((?:Supp|Backlog)\b/i.test(hist) && !/\(Reg\b/i.test(hist)) {
-    return true;
-  }
-  return false;
-}
-
-export interface DiscontinuationSemesterStatus {
+export interface SemesterDiscontinuationSummary {
   semester: number;
   attendedCount: number;
   totalPapers: number;
@@ -1389,97 +1140,62 @@ export function evaluateStudentDiscontinuation(
   reason: string;
   semester: number;
   rule9EligibleSemesters: number[];
-  semesters: DiscontinuationSemesterStatus[];
+  semesters: SemesterDiscontinuationSummary[];
 } {
   const bySem = new Map<number, MinimalPaperForEvaluation[]>();
   for (const p of papers) {
-    if (p.semester <= 0) continue;
-    const list = bySem.get(p.semester) || [];
+    const sem = Number(p.semester);
+    if (!Number.isInteger(sem) || sem < 1) continue;
+    const list = bySem.get(sem) || [];
     list.push(p);
-    bySem.set(p.semester, list);
+    bySem.set(sem, list);
   }
 
-  const semesters: DiscontinuationSemesterStatus[] = Array.from(bySem.entries())
-    .sort((a, b) => a[0] - b[0])
-    .map(([semester, list]) => {
-      const attendedCount = list.filter((p) => wasPaperAttemptedRegularlyOrPartially(p)).length;
-      const pureBacklogAbsentOnly =
-        list.length > 0 &&
-        attendedCount === 0 &&
-        list.every((p) => isPureBacklogAbsentPaper(p));
-      return {
-        semester,
-        attendedCount,
-        totalPapers: list.length,
-        allAbsent: list.length > 0 && attendedCount === 0 && !pureBacklogAbsentOnly,
-      };
-    });
-
-  const rule9EligibleSemesters = semesters
-    .filter((s) => !s.allAbsent && s.attendedCount > 0)
-    .map((s) => s.semester);
-
-  if (options.isRegularBatchCheck && options.fetchNotFound && options.allowZeroPaperCohortCheck) {
-    const sem = options.expectedSemester || options.cohortCompletedSemester || 1;
-    return {
-      discontinued: true,
-      reason: `Discontinued — No regular result record found on AKNU portal for Sem ${sem} (AKNU Rule 3 / Rule 9)`,
+  const sems = Array.from(bySem.keys()).sort((a, b) => a - b);
+  const rule9EligibleSemesters: number[] = [];
+  const semesters: SemesterDiscontinuationSummary[] = [];
+  for (const sem of sems) {
+    const semPapers = bySem.get(sem)!;
+    const attendedCount = semPapers.filter((p) => p.status !== 'AB').length;
+    const allAbsent = semPapers.length > 0 && attendedCount === 0;
+    semesters.push({
       semester: sem,
-      rule9EligibleSemesters,
-      semesters,
-    };
+      attendedCount,
+      totalPapers: semPapers.length,
+      allAbsent,
+    });
+    if (attendedCount > 0) rule9EligibleSemesters.push(sem);
   }
 
-  // Only treat an all-AB semester as discontinuing if the student did NOT attend any later semester.
-  // Otherwise (e.g., partial/backlog-only rows in Sem II or III followed by active Sem IV–VI exams),
-  // the student continued under AKNU Rule 9 and must not be retroactively marked Discontinued.
-  const highestAttendedSem = rule9EligibleSemesters.reduce(
-    (maxSem, sem) => Math.max(maxSem, sem),
-    0,
-  );
-  const allAbsentSem = semesters.find(
-    (s) =>
-      s.allAbsent &&
-      s.semester > highestAttendedSem &&
-      (!options.readmittedSemester || s.semester >= options.readmittedSemester),
-  );
-  if (allAbsentSem) {
-    return {
-      discontinued: true,
-      reason: `Discontinued — Marked AB in all papers for Sem ${allAbsentSem.semester} (AKNU Rule 9)`,
-      semester: allAbsentSem.semester,
-      rule9EligibleSemesters,
-      semesters,
-    };
-  }
-
-  const cohortDone = options.cohortCompletedSemester || 0;
-  const highestStudentSem = semesters.reduce((m, s) => Math.max(m, s.semester), 0);
-  if (cohortDone > 0 && options.allowZeroPaperCohortCheck) {
-    if (papers.length === 0) {
+  if (papers.length === 0) {
+    if (options.fetchNotFound && options.allowZeroPaperCohortCheck && (options.cohortCompletedSemester || 0) >= 1) {
+      const sem = options.expectedSemester || options.cohortCompletedSemester || 1;
       return {
         discontinued: true,
-        reason: `Discontinued — Cohort reached Sem ${cohortDone}, student has no published AKNU papers`,
-        semester: cohortDone,
+        reason: `Discontinued — Marked AB in all papers / No result found for Sem ${sem}`,
+        semester: sem,
+        rule9EligibleSemesters: [],
+        semesters: [],
+      };
+    }
+    return { discontinued: false, reason: '', semester: 0, rule9EligibleSemesters: [], semesters: [] };
+  }
+
+  const latestSem = sems[sems.length - 1];
+  const latestPapers = bySem.get(latestSem) || [];
+  const allAbInLatest = latestPapers.length > 0 && latestPapers.every((p) => p.status === 'AB');
+
+  if (allAbInLatest) {
+    // Only mark discontinued when no later semester was attended
+    const hasLaterAttended = rule9EligibleSemesters.some((s) => s > latestSem);
+    if (!hasLaterAttended) {
+      return {
+        discontinued: true,
+        reason: `Discontinued — Marked AB in all papers for Sem ${latestSem}`,
+        semester: latestSem,
         rule9EligibleSemesters,
         semesters,
       };
-    }
-    if (
-      highestStudentSem > 0 &&
-      cohortDone - highestStudentSem >= 1 &&
-      (!options.readmittedSemester || highestStudentSem < options.readmittedSemester)
-    ) {
-      const missedSem = highestStudentSem + 1;
-      if ((options.cohortPublishedSemesters || []).includes(missedSem)) {
-        return {
-          discontinued: true,
-          reason: `Discontinued — Missed cohort Sem ${missedSem} exams (AKNU Rule 3 / Rule 9)`,
-          semester: missedSem,
-          rule9EligibleSemesters,
-          semesters,
-        };
-      }
     }
   }
 
@@ -1492,108 +1208,63 @@ export function evaluateStudentDiscontinuation(
   };
 }
 
-const DISTRICT_VARIANTS: string[][] = [
-  ['Srikakulam'],
-  ['Parvathipuram Manyam', 'Parvathipuram', 'Manyam'],
-  ['Vizianagaram', 'Vijayanagaram'],
-  ['Visakhapatnam', 'Vishakhapatnam', 'Visakapatnam', 'Vishakapatnam', 'Vizag'],
-  ['Alluri Sitharama Raju', 'Alluri Sitarama Raju', 'Alluri Seetharama Raju', 'ASR'],
-  ['Anakapalli', 'Anakapalle'],
-  ['Kakinada'],
-  ['East Godavari', 'E Godavari'],
-  ['Dr. B.R. Ambedkar Konaseema', 'Ambedkar Konaseema', 'Dr Ambedkar Konaseema', 'BR Ambedkar Konaseema', 'Konaseema'],
-  ['West Godavari', 'W Godavari'],
-  ['Eluru'],
-  ['NTR'],
-  ['Krishna'],
-  ['Palnadu', 'Palanadu'],
-  ['Guntur'],
-  ['Bapatla'],
-  ['Prakasam'],
-  ['Sri Potti Sriramulu Nellore', 'SPSR Nellore', 'Nellore'],
-  ['Kurnool'],
-  ['Nandyal'],
-  ['Anantapur', 'Anantapuramu', 'Ananthapur', 'Ananthapuramu', 'Anantapuram'],
-  ['Sri Sathya Sai', 'Sri Satya Sai', 'Sathya Sai'],
-  ['YSR Kadapa', 'Y.S.R. Kadapa', 'Kadapa', 'Cuddapah', 'YSR'],
-  ['Annamayya', 'Annamaiah'],
-  ['Chittoor'],
-  ['Tirupati'],
-];
-
-const STATE_VARIANTS: string[][] = [
-  ['Andhra Pradesh', 'AP', 'Andhra'],
-  ['Telangana', 'TS', 'TG', 'Telengana'],
-  ['Tamil Nadu', 'TN', 'Tamilnadu'],
-  ['Karnataka', 'Karnatak'],
-  ['Kerala'],
-  ['Odisha', 'Orissa'],
-  ['Maharashtra'],
-  ['Madhya Pradesh', 'MP'],
-  ['Uttar Pradesh', 'UP'],
-  ['West Bengal'],
-  ['Delhi', 'New Delhi'],
-];
-
-const CATEGORY_VARIANTS: string[][] = [
-  ['Convener', 'Convenor', 'Category A', 'Cat A', 'Cat-A', 'A Category', 'Conveners', 'Convener Quota', 'Convenor Quota'],
-  ['Management', 'MGT', 'Mgmt', 'Cat-B', 'Category B', 'Cat B', 'B Category', 'Management Quota'],
-  ['Spot', 'Spot Admission', 'Spot Quota'],
-];
-
-function buildCanonicalMap(groups: string[][]): Map<string, string> {
-  const m = new Map<string, string>();
-  for (const group of groups) {
-    const canon = group[0];
-    for (const alias of group) {
-      m.set(normKey(alias), canon);
-    }
-  }
-  return m;
-}
-
-const DISTRICT_MAP = buildCanonicalMap(DISTRICT_VARIANTS);
-const STATE_MAP = buildCanonicalMap(STATE_VARIANTS);
-const CATEGORY_MAP = buildCanonicalMap(CATEGORY_VARIANTS);
-
-export function bloodCanon(raw: unknown): string {
-  const trimmed = String(raw ?? '').trim();
-  if (!trimmed) return '';
-  const compact = trimmed.toLowerCase().replace(/\s+/g, '');
-  const m = /^(ab|a|b|o)(\+|-|positive|negative|pos|neg|\+ve|-ve|ve)?$/.exec(compact);
-  if (!m) return trimmed.toUpperCase();
-  const signRaw = m[2] || '';
-  const sign = /^(\+|pos)/.test(signRaw) ? '+' : /^(-|neg)/.test(signRaw) ? '-' : '';
-  return `${m[1].toUpperCase()}${sign}`;
-}
-
 export function cleanPhone(raw: unknown): string {
-  const trimmed = String(raw ?? '').trim();
-  if (!trimmed) return '';
-  let digits = trimmed.replace(/\D/g, '');
-  if (digits.length === 12 && digits.startsWith('91')) digits = digits.slice(2);
-  else if (digits.length === 11 && digits.startsWith('0')) digits = digits.slice(1);
-  return digits.length >= 10 && digits.length <= 12 ? digits : trimmed;
+  const digits = String(raw ?? '').replace(/\D/g, '');
+  if (!digits) return '';
+  if (digits.length === 12 && digits.startsWith('91')) return digits.slice(2);
+  if (digits.length === 11 && digits.startsWith('0')) return digits.slice(1);
+  return digits.slice(-10);
 }
 
 export function cleanDistrict(raw: unknown): string {
-  const trimmed = String(raw ?? '').trim().replace(/\s+/g, ' ');
-  if (!trimmed) return '';
-  const stripped = trimmed
-    .toLowerCase()
-    .replace(/\b(district|distt?|dt|zilla|ap)\b/g, '')
-    .replace(/[^a-z0-9]/g, '');
-  return DISTRICT_MAP.get(stripped) || DISTRICT_MAP.get(normKey(trimmed)) || trimmed;
+  const s = String(raw ?? '').trim().replace(/\s+/g, ' ');
+  if (!s) return '';
+  const low = s.toLowerCase();
+  if (low === 'kkd' || low === 'kakinada dist' || low === 'kakinada district') return 'Kakinada';
+  if (low === 'eg' || low === 'e.g' || low === 'east godavari' || low === 'eastgodavari') return 'East Godavari';
+  if (low === 'wg' || low === 'west godavari' || low === 'westgodavari') return 'West Godavari';
+  if (low === 'konaseema' || low.includes('ambedkar konaseema')) return 'Dr. B.R. Ambedkar Konaseema';
+  if (low === 'eluru') return 'Eluru';
+  if (low === 'anakapalli') return 'Anakapalli';
+  if (low === 'visakhapatnam' || low === 'vizag') return 'Visakhapatnam';
+  return s;
 }
 
 export function cleanState(raw: unknown): string {
-  const trimmed = String(raw ?? '').trim().replace(/\s+/g, ' ');
-  if (!trimmed) return '';
-  return STATE_MAP.get(normKey(trimmed)) || trimmed;
+  const s = String(raw ?? '').trim().replace(/\s+/g, ' ');
+  if (!s) return 'Andhra Pradesh';
+  const low = s.toLowerCase();
+  if (low === 'ap' || low === 'a.p' || low === 'a.p.' || low === 'andhra' || low === 'andhra pradesh') {
+    return 'Andhra Pradesh';
+  }
+  if (low === 'ts' || low === 'telangana') return 'Telangana';
+  return s;
+}
+
+export function bloodCanon(raw: unknown): string {
+  const s = String(raw ?? '')
+    .trim()
+    .toUpperCase()
+    .replace(/\s+/g, '')
+    .replace(/POSITIVE|\+VE|POS/g, '+')
+    .replace(/NEGATIVE|\-VE|NEG/g, '-');
+  if (!s || /^(NA|NIL|NONE|UNKNOWN|-)$/.test(s)) return '';
+  if (/^(A|B|AB|O)[+-]$/.test(s)) return s;
+  return String(raw ?? '').trim().toUpperCase();
 }
 
 export function cleanAdmissionCategory(raw: unknown): string {
-  const trimmed = String(raw ?? '').trim().replace(/\s+/g, ' ');
-  if (!trimmed) return '';
-  return CATEGORY_MAP.get(normKey(trimmed)) || trimmed;
+  const s = String(raw ?? '').trim();
+  if (!s) return '';
+  const low = s.toLowerCase().replace(/[^a-z]/g, '');
+  if (low === 'convener' || low === 'convenor' || low === 'cq' || low === 'cat' || low === 'a' || low === 'categorya') {
+    return 'Convener';
+  }
+  if (low === 'mgt' || low === 'management' || low === 'mq' || low === 'b' || low === 'categoryb') {
+    return 'Management';
+  }
+  if (low === 'spot' || low === 'spotadmission') {
+    return 'Spot';
+  }
+  return s;
 }

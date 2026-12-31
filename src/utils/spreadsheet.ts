@@ -1,6 +1,11 @@
 import * as XLSX from 'xlsx';
 import {
+  buildAknuRegisterNo,
+  compareAlphabeticalStudentName,
+  courseKeyOf,
+  decodeRegNo,
   normKey,
+  parseBatchSpan,
   STUDENT_FORM_HEADERS,
   STUDENT_FORM_ORDER,
   STUDENT_HEADER_RULES,
@@ -748,6 +753,14 @@ export function downloadRegNoMappingTemplate(): void {
       dob: '2004-05-15',
       register_no: '269029700001',
     },
+    {
+      admission_no: 'RGIL/2026/BALLB/001',
+      aadhaar: '',
+      name: 'ANANYA SHARMA',
+      father_name: 'RAMESH SHARMA',
+      dob: '2008-03-20',
+      register_no: '269029600001',
+    },
   ];
   const ws = XLSX.utils.json_to_sheet(sampleRows, {
     header: ['admission_no', 'aadhaar', 'name', 'father_name', 'dob', 'register_no'],
@@ -755,6 +768,84 @@ export function downloadRegNoMappingTemplate(): void {
   const wb = XLSX.utils.book_new();
   XLSX.utils.book_append_sheet(wb, ws, 'RegisterNoMapping');
   XLSX.writeFile(wb, 'rgil-reg-no-mapping-template.xlsx');
+}
+
+export function downloadPendingRegNoAlphabeticalWorksheet(students: StudentRecord[]): number {
+  const active = students.filter((s) => !s.deleted);
+  const pending = active.filter((s) => !String(s.regNo || '').trim());
+  if (pending.length === 0) return 0;
+
+  // Track highest existing serial per (admissionYear | courseKey) so new alphabetical serials continue cleanly
+  const maxSerialByCohort = new Map<string, number>();
+  for (const s of active) {
+    const reg = String(s.regNo || '').trim();
+    if (!reg) continue;
+    const dec = decodeRegNo(reg);
+    if (!dec.valid || !dec.course || !dec.batchYear) continue;
+    const serialNum = Number(dec.serial) || 0;
+    const key = `${dec.batchYear}|${dec.course}`;
+    if (serialNum > (maxSerialByCohort.get(key) || 0)) {
+      maxSerialByCohort.set(key, serialNum);
+    }
+  }
+
+  // Group pending students by (admissionYear | courseKey) and sort each cohort strictly A-Z by student name
+  const groups = new Map<string, StudentRecord[]>();
+  for (const s of pending) {
+    const cKey = courseKeyOf(s.course, s.regNo);
+    const span = parseBatchSpan(s.batch);
+    const admYear = span ? String(span.startYear) : String(new Date().getFullYear());
+    const key = `${admYear}|${cKey}`;
+    const list = groups.get(key) || [];
+    list.push(s);
+    groups.set(key, list);
+  }
+
+  const outRows: Array<Record<string, string | number>> = [];
+  const sortedKeys = Array.from(groups.keys()).sort();
+  for (const key of sortedKeys) {
+    const [admYear, cKey] = key.split('|');
+    const list = [...(groups.get(key) || [])].sort((a, b) =>
+      compareAlphabeticalStudentName(a.fullName, b.fullName),
+    );
+    let nextSerial = (maxSerialByCohort.get(key) || 0) + 1;
+    list.forEach((s, idx) => {
+      const registerNo = buildAknuRegisterNo({
+        admissionYear: Number(admYear),
+        course: cKey === 'BALLB' ? 'BALLB' : 'LLB',
+        rollNumber: nextSerial + idx,
+      });
+      outRows.push({
+        admission_no: s.admissionNo || '',
+        aadhaar: s.aadhaarMasked || '',
+        name: s.fullName || '',
+        father_name: s.fatherName || '',
+        dob: s.dob || '',
+        course: s.course || '',
+        batch: s.batch || '',
+        alpha_order: idx + 1,
+        register_no: registerNo,
+      });
+    });
+  }
+
+  const ws = XLSX.utils.json_to_sheet(outRows, {
+    header: [
+      'admission_no',
+      'aadhaar',
+      'name',
+      'father_name',
+      'dob',
+      'course',
+      'batch',
+      'alpha_order',
+      'register_no',
+    ],
+  });
+  const wb = XLSX.utils.book_new();
+  XLSX.utils.book_append_sheet(wb, ws, 'AlphabeticalMapping');
+  XLSX.writeFile(wb, 'rgil-pending-reg-no-alphabetical.xlsx');
+  return outRows.length;
 }
 
 export function exportRegNoMappingFailuresExcel(

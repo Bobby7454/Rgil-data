@@ -1,0 +1,714 @@
+// ==UserScript==
+// @name         RGIL Fee Counter -> Records Sync (Exam Fees)
+// @namespace    rgil
+// @version      5.0
+// @description  Sends live newly submitted Exam Fee / UG Exam Fee / UG Supply Fee / Revaluation Fee receipts (student and walk-in/Aadhaar counters) to the local RGIL records server, with a saved offline retry queue, and prints the Records-app acknowledgement from the fee counter
+// @match        https://www.rgil.in/Office/*
+// @match        https://rgil.in/Office/*
+// @grant        GM_xmlhttpRequest
+// @grant        GM_getValue
+// @grant        GM_setValue
+// @connect      http://192.168.1.7/
+// @connect      localhost
+// @run-at       document-idle
+// ==/UserScript==
+
+(function () {
+  'use strict';
+
+  // ---- CONFIG ----
+  // Records server PC (local network). Keep the @connect line above in sync with this IP.
+  var TRACKER_URL = 'http://192.168.1.7:3000/api/exam-fees';
+  var API_KEY = '41c2e81fdfd06e5b9f1d8c15b6fd2b8b50811b1189bec7eb';
+  var RETRY_EVERY_MS = 30000;
+  // ----------------
+
+  var TRACKED = {
+    'Exam Fee': 'Regular',
+    'UG Exam Fee': 'Regular',
+    'UG Supply Fee': 'Supplementary',
+    'Revaluation Fee': 'Revaluation'
+  };
+  var CAPTURE_KEY = 'rgil_exam_fee_queue'; // newly submitted receipts waiting to be read back once from the counter
+  var OUTBOX_KEY = 'rgil_exam_fee_outbox'; // live captured receipts waiting to reach the records server
+  var LOCK_KEY = 'rgil_exam_fee_lock';
+  var DAY = 24 * 3600 * 1000;
+  var LOCK_STALE_MS = 45000;
+  var inFlight = false;
+  var lastError = '';
+
+  // ---------- helpers ----------
+  function txt(el) { return el ? el.textContent.replace(/\s+/g, ' ').trim() : ''; }
+  function normText(s) { return s == null ? '' : String(s).replace(/\s+/g, ' ').trim(); }
+  function normRoll(s) { return normText(s).replace(/\s+/g, '').toUpperCase(); }
+  function onlyDigits(s) { return String(s == null ? '' : s).replace(/\D/g, ''); }
+  function money(s) {
+    var n = parseFloat(String(s == null ? '' : s).replace(/[^0-9.]/g, ''));
+    return isFinite(n) && n >= 0 ? Math.round(n * 100) / 100 : 0;
+  }
+  function isoDate(d) {
+    var s = normText(d);
+    if (!s) return '';
+    if (/^\d{4}-\d{2}-\d{2}$/.test(s)) return s;
+    var m = /^(\d{1,2})[-/.](\d{1,2})[-/.](\d{4})$/.exec(s);
+    if (!m) return s;
+    var dd = m[1].length === 1 ? '0' + m[1] : m[1];
+    var mm = m[2].length === 1 ? '0' + m[2] : m[2];
+    return m[3] + '-' + mm + '-' + dd;
+  }
+  function readJson(key, fallback) {
+    try {
+      var raw = GM_getValue(key, '');
+      if (!raw) return fallback;
+      var parsed = typeof raw === 'string' ? JSON.parse(raw) : raw;
+      return parsed != null ? parsed : fallback;
+    } catch (e) {
+      return fallback;
+    }
+  }
+  function writeJson(key, val) {
+    GM_setValue(key, JSON.stringify(val));
+  }
+  function itemKey(it) {
+    var rid = normText(it.receipt_id) || ('rno_' + normText(it.receipt_no));
+    return rid + '::' + normText(it.fee_head);
+  }
+  function receiptIdentityKey(it) {
+    var rid = normText(it.receipt_id);
+    if (rid) return 'id:' + rid;
+    var rno = normText(it.receipt_no);
+    return rno ? 'no:' + rno : '';
+  }
+
+  function toast(msg, ok) {
+    var d = document.createElement('div');
+    d.textContent = msg;
+    d.style.cssText = 'position:fixed;right:16px;bottom:16px;z-index:99999;padding:10px 14px;border-radius:9px;' +
+      'font:600 13px system-ui,sans-serif;color:#fff;box-shadow:0 6px 16px rgba(0,0,0,.25);background:' +
+      (ok ? '#047857' : '#b91c1c');
+    document.body.appendChild(d);
+    setTimeout(function () { d.remove(); }, ok ? 3200 : 7000);
+  }
+
+  // ---------- status badge UI (retry queued live receipts only) ----------
+  var badge = null;
+  function updateBadge() {
+    var outbox = loadOutbox();
+    var cap = loadCaptures();
+    var n = outbox.length;
+    if (!n && !cap.length && !lastError) {
+      if (badge) { badge.remove(); badge = null; }
+      return;
+    }
+    if (!badge) {
+      badge = document.createElement('button');
+      badge.type = 'button';
+      badge.style.cssText = 'position:fixed;left:16px;bottom:16px;z-index:99999;padding:8px 12px;border:0;border-radius:9px;' +
+        'font:600 12px system-ui,sans-serif;color:#fff;cursor:pointer;box-shadow:0 4px 14px rgba(0,0,0,.25);';
+      badge.addEventListener('click', function () { flush(true); });
+      document.body.appendChild(badge);
+    }
+    badge.style.background = lastError ? '#b91c1c' : '#b45309';
+    if (n) {
+      badge.textContent = 'Exam fee sync queued (' + n + ')' + (lastError ? ' \u2014 ' + lastError : '') + ' \u2022 Click to retry';
+    } else if (cap.length) {
+      badge.textContent = 'Reading new fee receipt (' + cap.length + ')...';
+    } else {
+      badge.textContent = 'Exam fee sync: ' + lastError + ' \u2022 Retry';
+    }
+  }
+
+  // ---------- DOM parsing ----------
+  function field(doc, label) {
+    var smalls = doc.querySelectorAll('.panel-body small');
+    for (var i = 0; i < smalls.length; i++) {
+      if (txt(smalls[i]).toLowerCase() === label.toLowerCase()) {
+        return txt(smalls[i].parentElement.querySelector('strong'));
+      }
+    }
+    return '';
+  }
+
+  function studentHead(doc) {
+    var h2s = doc.querySelectorAll('.panel-head h2');
+    for (var i = 0; i < h2s.length; i++) {
+      var m = /^(.*?)\s+\u2014\s+(.+)$/.exec(txt(h2s[i]));
+      if (m && h2s[i].closest('.panel').querySelector('.panel-body.grid-3')) {
+        return { name: normText(m[1]), roll: normText(m[2]) };
+      }
+    }
+    return null;
+  }
+
+  function parse(doc) {
+    var sh = studentHead(doc);
+    var recent = null;
+    doc.querySelectorAll('.panel').forEach(function (p) {
+      var h = p.querySelector('.panel-head h2');
+      if (h && /^Recent Receipts for/i.test(txt(h))) recent = p;
+    });
+    if (!sh || !recent) return [];
+
+    var base = {
+      student_name: sh.name,
+      roll_no: normText(sh.roll).replace(/\s+/g, ''),
+      father_name: field(doc, 'Father Name'),
+      course: field(doc, 'Course & Program'),
+      batch: field(doc, 'Batch'),
+      fee_student_id: normText((doc.querySelector('input[name="student_id"]') || {}).value || '')
+    };
+
+    var byKey = {};
+    var order = [];
+    var ay = '';
+    recent.querySelectorAll('tbody tr').forEach(function (tr) {
+      if (tr.classList.contains('ay-group-row')) {
+        var a = /(\d{4}-\d{2})/.exec(txt(tr));
+        ay = a ? a[1] : '';
+        return;
+      }
+      var td = tr.children;
+      if (td.length < 7) return;
+
+      var link = td[6].querySelector('a');
+      var idm = link ? /id=(\d+)/.exec(link.getAttribute('href') || '') : null;
+      var common = {
+        receipt_id: idm ? idm[1] : '',
+        receipt_no: txt(td[0]),
+        receipt_date: isoDate(txt(td[1])),
+        counter: txt(td[2]),
+        payment_mode: txt(td[4].querySelector('.badge')),
+        payment_ref: txt(td[4].querySelector('small')).replace(/^Ref:\s*/i, ''),
+        academic_year: ay
+      };
+      if (!common.receipt_id && !common.receipt_no) return;
+
+      function add(head, amount) {
+        var cleanHead = normText(head);
+        if (!TRACKED[cleanHead]) return;
+        var row = Object.assign({}, base, common, {
+          fee_head: cleanHead,
+          fee_type: TRACKED[cleanHead],
+          amount: money(amount),
+          capture: 'live'
+        });
+        var k = itemKey(row);
+        if (byKey[k]) {
+          byKey[k].amount = Math.round((byKey[k].amount + row.amount) * 100) / 100;
+        } else {
+          byKey[k] = row;
+          order.push(k);
+        }
+      }
+
+      var multi = td[3].querySelectorAll('div');
+      if (multi.length) {
+        multi.forEach(function (d) {
+          add(txt(d.querySelector('.badge')), txt(d.querySelector('small')));
+        });
+      } else {
+        add(txt(td[3].querySelector('.badge')), txt(td[5]));
+      }
+    });
+
+    return order.map(function (k) { return byKey[k]; });
+  }
+
+  // ---------- live-only queues ----------
+  function loadCaptures() {
+    var now = Date.now();
+    return readJson(CAPTURE_KEY, []).filter(function (c) {
+      return c && (c.roll || c.type === 'walkin') && now - (c.ts || 0) < DAY;
+    });
+  }
+  function saveCaptures(list) { writeJson(CAPTURE_KEY, list); }
+
+  function loadOutbox() {
+    // Live submissions only: drop any stale non-live/resync items left from earlier script versions
+    return readJson(OUTBOX_KEY, []).filter(function (it) {
+      return it && it.capture === 'live' && TRACKED[normText(it.fee_head)] && (normText(it.receipt_id) || normText(it.receipt_no)) && (normRoll(it.roll_no) || onlyDigits(it.aadhaar_no)) && (!it.queued_at || Date.now() - it.queued_at < 30 * DAY);
+    });
+  }
+  function saveOutbox(list) { writeJson(OUTBOX_KEY, list); }
+
+  function cleanPayloadItem(it) {
+    return {
+      receipt_id: normText(it.receipt_id),
+      receipt_no: normText(it.receipt_no),
+      receipt_date: isoDate(it.receipt_date),
+      counter: normText(it.counter),
+      payment_mode: normText(it.payment_mode),
+      payment_ref: normText(it.payment_ref),
+      academic_year: normText(it.academic_year),
+      student_name: normText(it.student_name),
+      roll_no: normText(it.roll_no).replace(/\s+/g, ''),
+      father_name: normText(it.father_name),
+      course: normText(it.course),
+      batch: normText(it.batch),
+      fee_student_id: normText(it.fee_student_id),
+      aadhaar_no: onlyDigits(it.aadhaar_no),
+      entry_kind: normText(it.entry_kind),
+      fee_head: normText(it.fee_head),
+      fee_type: TRACKED[normText(it.fee_head)] || normText(it.fee_type),
+      amount: money(it.amount),
+      capture: 'live'
+    };
+  }
+
+  function upsertOutbox(items) {
+    var list = loadOutbox();
+    var map = {};
+    list.forEach(function (it, idx) { map[itemKey(it)] = idx; });
+    var added = 0;
+    items.forEach(function (raw) {
+      if (!raw || raw.capture !== 'live' || !TRACKED[normText(raw.fee_head)]) return;
+      var it = cleanPayloadItem(raw);
+      if ((!it.roll_no && !it.aadhaar_no) || (!it.receipt_id && !it.receipt_no)) return;
+      var k = itemKey(it);
+      var entry = Object.assign({}, it, { queued_at: Date.now() });
+      if (k in map) {
+        list[map[k]] = Object.assign({}, list[map[k]], entry);
+      } else {
+        map[k] = list.length;
+        list.push(entry);
+        added++;
+      }
+    });
+    saveOutbox(list);
+    updateBadge();
+    return added;
+  }
+
+  function removeFromOutbox(items) {
+    var drop = {};
+    items.forEach(function (it) { drop[itemKey(it)] = true; });
+    saveOutbox(loadOutbox().filter(function (it) { return !drop[itemKey(it)]; }));
+    updateBadge();
+  }
+
+  // ---------- network ----------
+  function send(items, done) {
+    if (!items.length) { if (done) done(true); return; }
+    var payloadItems = items.map(cleanPayloadItem);
+    GM_xmlhttpRequest({
+      method: 'POST',
+      url: TRACKER_URL,
+      headers: { 'Content-Type': 'application/json', 'X-API-Key': API_KEY },
+      data: JSON.stringify({ source: 'fee-counter', capture: 'live', items: payloadItems }),
+      timeout: 30000,
+      onload: function (r) {
+        var json = null;
+        try { json = JSON.parse(r.responseText || '{}'); } catch (e) { json = null; }
+        if (r.status >= 200 && r.status < 300 && (!json || json.ok !== false)) {
+          if (json && Number(json.invalid) > 0) {
+            // The server answered 200 but refused some items: keep them queued instead of losing them.
+            lastError = 'server rejected ' + json.invalid + ' item(s) as invalid';
+            if (done) done(false, false, json);
+          } else {
+            lastError = '';
+            if (done) done(true, false, json);
+          }
+        } else if (r.status === 400) {
+          lastError = (json && json.error) ? String(json.error) : 'HTTP 400';
+          if (done) done(false, true, json);
+        } else {
+          lastError = 'HTTP ' + r.status + (json && json.error ? ': ' + json.error : '');
+          if (done) done(false, false, json);
+        }
+      },
+      onerror: function () { lastError = 'server unreachable'; if (done) done(false, false); },
+      ontimeout: function () { lastError = 'timed out'; if (done) done(false, false); }
+    });
+  }
+
+  function flush(force) {
+    var outbox = loadOutbox();
+    if (!outbox.length) { updateBadge(); return; }
+    var now = Date.now();
+    var lock = Number(GM_getValue(LOCK_KEY, 0)) || 0;
+    if (inFlight) return;
+    if (!force && lock && now - lock < LOCK_STALE_MS) return;
+    inFlight = true;
+    GM_setValue(LOCK_KEY, now);
+
+    var batch = outbox.slice(0, 50);
+    send(batch, function (ok, dropPermanent, resp) {
+      inFlight = false;
+      GM_setValue(LOCK_KEY, 0);
+      if (ok) {
+        removeFromOutbox(batch);
+        var count = (resp && typeof resp.upserted === 'number') ? resp.upserted : batch.length;
+        toast('Live exam fee synced to records (' + count + ')', true);
+        if (loadOutbox().length) flush(true);
+      } else if (dropPermanent) {
+        removeFromOutbox(batch);
+        toast('Records app rejected fee item: ' + (lastError || 'Invalid payload'), false);
+      } else {
+        updateBadge();
+        if (force) toast('Records sync queued (' + (lastError || 'offline') + ')', false);
+      }
+    });
+  }
+
+  // ---------- 1) Strictly select only the newly submitted receipt ----------
+  function selectSingleNewReceipt(rows, entry) {
+    var wantRoll = normRoll(entry.roll);
+    var sameStudent = rows.filter(function (r) { return normRoll(r.roll_no) === wantRoll; });
+    if (!sameStudent.length) return [];
+
+    if (entry.receipt_no) {
+      var byNo = sameStudent.filter(function (r) {
+        return normText(r.receipt_no) === entry.receipt_no;
+      });
+      if (byNo.length) return byNo;
+    }
+
+    if (!entry.receipt_no && entry.ref) {
+      var byRef = sameStudent.filter(function (r) {
+        return normText(r.payment_ref) === entry.ref && (!entry.date || r.receipt_date === entry.date);
+      });
+      if (byRef.length) {
+        var firstIdKey = receiptIdentityKey(byRef[0]);
+        return byRef.filter(function (r) { return receiptIdentityKey(r) === firstIdKey; });
+      }
+    }
+
+    if (!entry.receipt_no && !entry.ref && entry.known_keys) {
+      var unseenToday = sameStudent.filter(function (r) {
+        var rk = receiptIdentityKey(r);
+        return rk && !entry.known_keys[rk] && (!entry.date || r.receipt_date === entry.date);
+      });
+      if (unseenToday.length) {
+        unseenToday.sort(function (a, b) {
+          return (parseInt(b.receipt_id, 10) || 0) - (parseInt(a.receipt_id, 10) || 0);
+        });
+        var newestKey = receiptIdentityKey(unseenToday[0]);
+        return unseenToday.filter(function (r) { return receiptIdentityKey(r) === newestKey; });
+      }
+    }
+
+    return [];
+  }
+
+  // ---------- walk-in / non-register-number counter (Aadhaar based) ----------
+  function walkinRows(entry, receiptId) {
+    return entry.items.map(function (it) {
+      return {
+        receipt_id: receiptId || '',
+        receipt_no: entry.receipt_no,
+        receipt_date: entry.date,
+        counter: entry.counter,
+        payment_mode: entry.mode,
+        payment_ref: entry.ref,
+        academic_year: it.academic_year,
+        student_name: entry.payer_name,
+        aadhaar_no: entry.aadhaar_no,
+        roll_no: '',
+        father_name: '',
+        course: '',
+        batch: '',
+        fee_student_id: '0',
+        fee_head: it.fee_head,
+        fee_type: TRACKED[it.fee_head],
+        amount: it.amount,
+        capture: 'live',
+        entry_kind: 'walkin'
+      };
+    });
+  }
+
+  // True when the page we are on now shows this receipt (receipt page or a success banner with its number).
+  function pageShowsReceipt(entry) {
+    var okPage = /receipt\.php/i.test(location.pathname) || !!document.querySelector('.alert.success');
+    return okPage && document.body.textContent.indexOf(entry.receipt_no) !== -1;
+  }
+
+  function processWalkin(entry) {
+    if (pageShowsReceipt(entry)) {
+      var idm = /[?&]id=(\d+)/.exec(location.search);
+      upsertOutbox(walkinRows(entry, idm ? idm[1] : ''));
+      return Promise.resolve(true);
+    }
+    if (!entry.ref) return Promise.resolve(false); // cash: only confirmed from the receipt page
+    return fetch('/Office/index.php?check_ref=' + encodeURIComponent(entry.ref), { credentials: 'same-origin' })
+      .then(function (r) { return r.json(); })
+      .then(function (data) {
+        // The counter says this reference is now used by OUR receipt number: the receipt was saved.
+        if (data && data.duplicate && normText(data.receipt_no) === entry.receipt_no) {
+          upsertOutbox(walkinRows(entry, ''));
+          return true;
+        }
+        return false;
+      })
+      .catch(function () { return false; });
+  }
+
+  function queueWalkin(form) {
+    var byHead = {};
+    var order = [];
+    form.querySelectorAll('#feeItemsBody tr').forEach(function (tr) {
+      var head = normText((tr.querySelector('.item-head') || {}).value);
+      if (!TRACKED[head]) return;
+      var amt = money((tr.querySelector('.item-amt') || {}).value);
+      var ay = normText((tr.querySelector('.item-ay') || {}).value);
+      if (byHead[head]) {
+        byHead[head].amount = Math.round((byHead[head].amount + amt) * 100) / 100;
+      } else {
+        byHead[head] = { academic_year: ay, fee_head: head, amount: amt };
+        order.push(head);
+      }
+    });
+    if (!order.length) return;
+    var modeEl = form.querySelector('input[name="payment_mode"]:checked');
+    var isOnline = !!modeEl && modeEl.value === 'Online';
+    var rno = normText((form.elements['receipt_no'] || {}).value || '');
+    var list = loadCaptures();
+    list.push({
+      id: 'walkin|' + rno + '|' + Date.now(),
+      type: 'walkin',
+      payer_name: normText((form.elements['payer_name'] || {}).value || ''),
+      aadhaar_no: onlyDigits((form.elements['aadhar_no'] || {}).value || ''),
+      receipt_no: rno,
+      date: isoDate((form.elements['receipt_date'] || {}).value || ''),
+      counter: normText((form.elements['counter_name'] || {}).value || ''),
+      mode: isOnline ? 'Online' : 'Cash',
+      ref: isOnline ? normText((form.elements['payment_ref'] || {}).value || '') : '',
+      items: order.map(function (h) { return byHead[h]; }),
+      ts: Date.now(),
+      attempts: 0
+    });
+    saveCaptures(list);
+    rememberReceipt(rno);
+  }
+
+  function processEntry(entry) {
+    if (entry.type === 'walkin') return processWalkin(entry);
+    return fetch('/Office/index.php?q=' + encodeURIComponent(entry.roll), { credentials: 'same-origin' })
+      .then(function (r) { return r.text(); })
+      .then(function (html) {
+        var doc = new DOMParser().parseFromString(html, 'text/html');
+        var rows = parse(doc);
+        var items = selectSingleNewReceipt(rows, entry);
+        if (items.length) {
+          upsertOutbox(items);
+          return true;
+        }
+        return false;
+      })
+      .catch(function () { return false; });
+  }
+
+  function processCaptures() {
+    var list = loadCaptures();
+    if (!list.length) return;
+    var remaining = [];
+    var chain = Promise.resolve();
+    list.forEach(function (entry) {
+      chain = chain.then(function () {
+        return processEntry(entry).then(function (found) {
+          if (!found) {
+            entry.attempts = (entry.attempts || 0) + 1;
+            var maxAge = entry.type === 'walkin' ? 30 * 60 * 1000 : DAY;
+            if (entry.attempts < 12 && Date.now() - (entry.ts || 0) < maxAge) remaining.push(entry);
+          }
+        });
+      });
+    });
+    chain.then(function () {
+      saveCaptures(remaining);
+      updateBadge();
+      flush(true);
+    });
+  }
+
+  // ---------- 2) Capture ONLY live submissions of "#officeFeeForm" ("Collect Fee & Generate Receipt") ----------
+  var form = document.getElementById('officeFeeForm');
+  if (form) {
+    form.addEventListener('submit', function (e) {
+      if (e.defaultPrevented) return;
+      var heads = Array.prototype.map.call(form.querySelectorAll('.item-head'), function (s) {
+        return normText(s.value);
+      });
+      if (form.elements['aadhar_no']) {
+        if (heads.some(function (h) { return TRACKED[h]; })) queueWalkin(form);
+        return;
+      }
+      var sh = studentHead(document);
+      if (!sh || !heads.some(function (h) { return TRACKED[h]; })) return;
+
+      var rno = normText((form.elements['receipt_no'] || {}).value || '');
+      var ref = normText((form.elements['payment_ref'] || {}).value || '');
+      var dt = isoDate((form.elements['receipt_date'] || {}).value || '');
+
+      var knownKeys = {};
+      if (!rno && !ref) {
+        parse(document).forEach(function (r) {
+          var rk = receiptIdentityKey(r);
+          if (rk) knownKeys[rk] = true;
+        });
+      }
+
+      var list = loadCaptures();
+      list.push({
+        id: rno + '|' + ref + '|' + Date.now(),
+        roll: sh.roll,
+        receipt_no: rno,
+        ref: ref,
+        date: dt,
+        known_keys: (!rno && !ref) ? knownKeys : null,
+        ts: Date.now(),
+        attempts: 0
+      });
+      saveCaptures(list);
+      rememberReceipt(rno);
+    });
+  }
+
+  // ---------- print the Records-app acknowledgement from the fee counter ----------
+  // The Records server returns a self-contained printable page; it is printed in a hidden frame on this tab.
+  var ACK_BASE = TRACKER_URL.replace(/\/api\/exam-fees.*$/, '');
+  var LAST_RECEIPT_KEY = 'rgil_last_receipt';
+  var LAST_RECEIPT_MS = 15 * 60 * 1000;
+
+  function rememberReceipt(rno) {
+    if (rno) GM_setValue(LAST_RECEIPT_KEY, JSON.stringify({ receipt_no: rno, ts: Date.now() }));
+  }
+
+  function ackRequest(method, path, body) {
+    return new Promise(function (resolve, reject) {
+      GM_xmlhttpRequest({
+        method: method,
+        url: ACK_BASE + path,
+        headers: { 'X-API-Key': API_KEY, 'Content-Type': 'application/json' },
+        data: body ? JSON.stringify(body) : undefined,
+        timeout: 20000,
+        onload: function (r) {
+          var json = null;
+          try { json = JSON.parse(r.responseText || ''); } catch (e) { json = null; }
+          resolve({ status: r.status, text: r.responseText || '', json: json });
+        },
+        onerror: function () { reject(new Error('Records app not reachable')); },
+        ontimeout: function () { reject(new Error('Records app timed out')); }
+      });
+    });
+  }
+
+  function pendingFor(receiptNo) {
+    return loadCaptures().some(function (c) { return c.receipt_no === receiptNo; }) ||
+      loadOutbox().some(function (o) { return o.receipt_no === receiptNo; });
+  }
+
+  // Wait (up to ~20 s) until the receipt has reached the Records server.
+  function waitForSync(receiptNo) {
+    flush(true);
+    return new Promise(function (resolve) {
+      var tries = 0;
+      (function check() {
+        if (!pendingFor(receiptNo) || tries++ > 28) return resolve();
+        if (tries % 5 === 0) flush(true);
+        setTimeout(check, 700);
+      })();
+    });
+  }
+
+  function printHtml(html) {
+    var f = document.createElement('iframe');
+    f.style.cssText = 'position:fixed;right:0;bottom:0;width:0;height:0;border:0;visibility:hidden';
+    f.addEventListener('load', function () {
+      setTimeout(function () {
+        try { f.contentWindow.focus(); f.contentWindow.print(); }
+        catch (e) { toast('Could not open the print dialog', false); }
+      }, 300);
+      setTimeout(function () { f.remove(); }, 120000);
+    });
+    f.setAttribute('srcdoc', html);
+    document.body.appendChild(f);
+  }
+
+  function fetchAndPrint(receiptNo) {
+    return ackRequest('GET', '/api/exams/acknowledgement/print?receipt_no=' + encodeURIComponent(receiptNo)).then(function (r) {
+      if (r.status !== 200 || !/<html|<!doctype/i.test(r.text)) {
+        throw new Error((r.json && r.json.message) || 'Acknowledgement not available (HTTP ' + r.status + ')');
+      }
+      printHtml(r.text);
+    });
+  }
+
+  function printAck(receiptNo, btn) {
+    var label = btn ? btn.textContent : '';
+    if (btn) { btn.disabled = true; btn.textContent = 'Preparing...'; }
+    return waitForSync(receiptNo)
+      .then(function () {
+        return ackRequest('GET', '/api/exams/acknowledgement/status?receipt_no=' + encodeURIComponent(receiptNo));
+      })
+      .then(function (r) {
+        var j = r.json;
+        if (!j) throw new Error('Records app answered HTTP ' + r.status);
+        if (j.state === 'issued') return fetchAndPrint(receiptNo);
+        if (j.state === 'ready' && j.can_issue) {
+          return ackRequest('POST', '/api/exams/acknowledgement/issue', { receipt_no: receiptNo }).then(function (ir) {
+            if (ir.status < 200 || ir.status >= 300 || (ir.json && ir.json.ok === false)) {
+              throw new Error((ir.json && ir.json.message) || 'Could not issue the acknowledgement');
+            }
+            return fetchAndPrint(receiptNo);
+          });
+        }
+        toast(j.message || 'Acknowledgement is not ready yet', false);
+      })
+      .catch(function (e) { toast(e && e.message ? e.message : 'Print failed', false); })
+      .then(function () { if (btn) { btn.disabled = false; btn.textContent = label; } });
+  }
+
+  // "Print Ack" button beside "Print Receipt" on student pages, for exam-fee receipts.
+  function addAckButtons() {
+    if (!studentHead(document)) return;
+    var recent = null;
+    document.querySelectorAll('.panel').forEach(function (p) {
+      var h = p.querySelector('.panel-head h2');
+      if (h && /^Recent Receipts for/i.test(txt(h))) recent = p;
+    });
+    if (!recent) return;
+    recent.querySelectorAll('tbody tr').forEach(function (tr) {
+      var td = tr.children;
+      if (tr.classList.contains('ay-group-row') || td.length < 7 || tr.getAttribute('data-rgil-ack')) return;
+      var tracked = Array.prototype.some.call(td[3].querySelectorAll('.badge'), function (b) {
+        return TRACKED[normText(b.textContent)];
+      });
+      if (!tracked) return;
+      var rno = txt(td[0]);
+      tr.setAttribute('data-rgil-ack', '1');
+      var b = document.createElement('button');
+      b.type = 'button';
+      b.className = 'secondary-btn';
+      b.style.cssText = 'padding:5px 10px;font-size:11px;margin-left:6px';
+      b.textContent = 'Print Ack';
+      b.addEventListener('click', function () { printAck(rno, b); });
+      td[6].appendChild(b);
+    });
+  }
+
+  // Floating button for the receipt that was just collected (works on any page after submit).
+  function showLastReceiptButton() {
+    var last = null;
+    try { last = JSON.parse(GM_getValue(LAST_RECEIPT_KEY, 'null')); } catch (e) { last = null; }
+    if (!last || !last.receipt_no || Date.now() - (last.ts || 0) > LAST_RECEIPT_MS) return;
+    if (document.getElementById('rgilAckBtn')) return;
+    var b = document.createElement('button');
+    b.id = 'rgilAckBtn';
+    b.type = 'button';
+    b.textContent = 'Print acknowledgement \u2022 ' + last.receipt_no;
+    b.style.cssText = 'position:fixed;left:16px;bottom:60px;z-index:99999;padding:9px 13px;border:0;border-radius:9px;' +
+      'background:#047857;color:#fff;font:600 12px system-ui,sans-serif;cursor:pointer;box-shadow:0 4px 14px rgba(0,0,0,.25)';
+    b.addEventListener('click', function () { printAck(last.receipt_no, b); });
+    document.body.appendChild(b);
+  }
+
+  // Startup: purge any legacy non-live entries, process new captures, and flush retry queue
+  saveOutbox(loadOutbox());
+  updateBadge();
+  processCaptures();
+  flush(true);
+  addAckButtons();
+  showLastReceiptButton();
+  setInterval(function () { flush(false); }, RETRY_EVERY_MS);
+})();

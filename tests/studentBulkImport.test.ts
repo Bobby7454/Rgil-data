@@ -2,8 +2,13 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import * as XLSX from 'xlsx';
 import {
+  buildAknuRegisterNo,
   cleanAdmissionCategory,
+  compareAlphabeticalStudentName,
+  decodeRegNo,
   normKey,
+  RGIL_COLLEGE_CODE,
+  RGIL_COLLEGE_NAME,
   STUDENT_FORM_HEADERS,
   STUDENT_HEADER_RULES,
 } from '../src/data/aknuCatalog.ts';
@@ -105,4 +110,40 @@ test('maps 5-Year B.A. LL.B. admission sheet headers including FULL NAME AS PER 
   assert.equal(mapped[1].aadhaarName, 'Aratakatla Sharath Chandra');
   assert.equal(mapped[1].apaarId, '968740311235');
   assert.equal(cleanAdmissionCategory(mapped[1].admissionCategory), 'Convener');
+});
+
+test('decodes and builds RGIL 902 AKNU register numbers for LL.B. (97) and B.A. LL.B. (96) in alphabetical student name order', () => {
+  const llb = decodeRegNo('249029700001');
+  assert.equal(llb.valid, true);
+  assert.equal(llb.batchYear, '2024');
+  assert.equal(llb.collegeCode, RGIL_COLLEGE_CODE);
+  assert.equal(llb.collegeName, RGIL_COLLEGE_NAME);
+  assert.equal(llb.courseCode, '97');
+  assert.equal(llb.course, 'LLB');
+  assert.equal(llb.courseDisplay, 'LL.B. (3-Year)');
+  assert.equal(llb.batchLabel, '2024–27');
+  assert.equal(llb.serial, '00001');
+
+  const ballb = decodeRegNo('249029600001');
+  assert.equal(ballb.valid, true);
+  assert.equal(ballb.batchYear, '2024');
+  assert.equal(ballb.collegeCode, RGIL_COLLEGE_CODE);
+  assert.equal(ballb.collegeName, RGIL_COLLEGE_NAME);
+  assert.equal(ballb.courseCode, '96');
+  assert.equal(ballb.course, 'BALLB');
+  assert.equal(ballb.courseDisplay, 'B.A. LL.B. (5-Year)');
+  assert.equal(ballb.batchLabel, '2024–29');
+  assert.equal(ballb.serial, '00001');
+
+  const names = ['Zoya', 'ANANYA', 'Bharath'];
+  const sorted = [...names].sort(compareAlphabeticalStudentName);
+  assert.deepEqual(sorted, ['ANANYA', 'Bharath', 'Zoya']);
+  assert.equal(
+    buildAknuRegisterNo({ admissionYear: 2024, course: 'LL.B. (3-Year)', rollNumber: 1 }),
+    '249029700001',
+  );
+  assert.equal(
+    buildAknuRegisterNo({ admissionYear: 2024, course: 'B.A. LL.B. (5-Year)', rollNumber: 1 }),
+    '249029600001',
+  );
 });

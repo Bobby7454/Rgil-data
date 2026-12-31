@@ -89,7 +89,7 @@ import {
   type ActiveCohortLookup,
 } from './server/examTimetableParser.ts';
 import { registerExamFeeRoutes } from './server/examFees.ts';
-import { subscribeExamLiveEvents } from './server/liveEvents.ts';
+import { applyFeeCounterCors, subscribeExamLiveEvents } from './server/liveEvents.ts';
 import {
   autoLinkUnmatchedFeesToStudents,
   buildAndSaveDailySummary,
@@ -1134,7 +1134,13 @@ async function startServer(): Promise<void> {
     next();
   });
 
-  app.get('/api/health', (_req: Request, res: Response) => {
+  app.options('/api/health', (req: Request, res: Response) => {
+    applyFeeCounterCors(req, res);
+    res.status(204).end();
+  });
+
+  app.get('/api/health', (req: Request, res: Response) => {
+    applyFeeCounterCors(req, res);
     res.json({ ok: true, apiBase: API_BASE });
   });
 

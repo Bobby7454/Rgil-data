@@ -3,6 +3,7 @@ import { useRecords } from '../context/RecordsContext';
 import {
   cleanAdmissionCategory,
   courseKeyOf,
+  decodeRegNo,
   defaultBatchForCourse,
   DISCONTINUATION_REASONS,
   formatBatchForStartYear,
@@ -722,7 +723,16 @@ export const AddStudentModal: React.FC<AddStudentModalProps> = ({
                     className={MONO_INPUT_CLASS}
                   />
                   <span className="font-body text-[11px] text-light-on-surface-variant">
-                    Optional for first-year students until AKNU issues Register No.
+                    {(() => {
+                      const rawReg = form.regNo.trim();
+                      if (!rawReg) {
+                        return 'Optional for 1st-year students. Format: YY + 902 (RGIL) + 97 (LL.B.) / 96 (B.A. LL.B.) + alphabetical roll no.';
+                      }
+                      const decoded = decodeRegNo(rawReg);
+                      return decoded.summary
+                        ? decoded.summary
+                        : 'Format: YY + 902 (RGIL) + 97 (LL.B.) or 96 (B.A. LL.B.) + alphabetical roll no.';
+                    })()}
                   </span>
                 </label>
 

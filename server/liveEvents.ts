@@ -1,4 +1,4 @@
-import type { Response } from 'express';
+import type { Request, Response } from 'express';
 import type { ExamFeePushDiagnostics } from '../src/types/academic.ts';
 
 export type ExamLiveEventType =
@@ -179,4 +179,21 @@ export function subscribeExamLiveEvents(res: Response): () => void {
   res.on('close', cleanup);
   res.on('error', cleanup);
   return cleanup;
+}
+
+export function applyFeeCounterCors(req: Request, res: Response): void {
+  const origin = String(req.headers.origin || '').trim();
+  if (
+    origin &&
+    (/^https:\/\/(www\.)?rgil\.in$/i.test(origin) ||
+      /^http:\/\/(localhost|127\.0\.0\.1)(:\d+)?$/i.test(origin))
+  ) {
+    res.setHeader('Access-Control-Allow-Origin', origin);
+    res.setHeader('Vary', 'Origin');
+    res.setHeader('Access-Control-Allow-Methods', 'GET, POST, OPTIONS');
+    res.setHeader('Access-Control-Allow-Headers', 'Content-Type, X-API-Key');
+    if (req.headers['access-control-request-private-network'] === 'true') {
+      res.setHeader('Access-Control-Allow-Private-Network', 'true');
+    }
+  }
 }

@@ -741,3 +741,202 @@ test('Stage 1 Auto-Issuecutoff & Hold Rules + Counter Status/Print/Issue + Start
     fs.rmSync(workDir, { recursive: true, force: true });
   }
 });
+
+test('Counter CORS/PNA preflight headers and receipt_no lookup with state/can_issue/message across status, issue, and print', () => {
+  const workDir = fs.mkdtempSync(path.join(os.tmpdir(), 'rgil-counter-cors-rec-'));
+  const dbFile = path.join(workDir, 'rgil.sqlite');
+
+  try {
+    const res = runProbe(
+      dbFile,
+      `
+      ${SHARED_PROBE_PREAMBLE}
+      import { applyFeeCounterCors } from './server/liveEvents.ts';
+      app.options('/api/health', (req, res) => {
+        applyFeeCounterCors(req, res);
+        res.status(204).end();
+      });
+      app.get('/api/health', (req, res) => {
+        applyFeeCounterCors(req, res);
+        res.json({ ok: true });
+      });
+
+      const srv = app.listen(0, '127.0.0.1', async () => {
+        const base = 'http://127.0.0.1:' + srv.address().port;
+        const j = async (url, opts) => {
+          const r = await fetch(base + url, opts);
+          const text = await r.text();
+          let body = text;
+          try { body = JSON.parse(text); } catch {}
+          return { status: r.status, headers: Object.fromEntries(r.headers.entries()), body };
+        };
+
+        try {
+          db.prepare(\`
+            INSERT OR REPLACE INTO batch_semester_progress (
+              id, programme, course_key, batch, current_semester, additional_semesters_json,
+              highest_result_semester, confirmed, history_json, updated_by, updated_at
+            ) VALUES ('bp_llb_25', 'LL.B. (3-Year)', 'LLB', '2025-28', 3, '[]', 2, 1, '[]', 'admin', ?)
+          \`).run(nowIso);
+
+          insertLlbStudent({ id: 'stu_rec_1', regNo: '259029700021', fullName: 'RECEIPT ACK ONE' });
+          const createNotif = await j('/api/exam-notifications', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              reference: 'AKNU-REC-01',
+              title: 'III Semester Regular Dec 2026',
+              sessionLabel: 'Dec 2026',
+              semestersByProgramme: { LLB: [3], BALLB: [] },
+              status: 'open',
+              applyFrom: '2026-12-20',
+              startDate: '2026-12-20',
+              lastDateNoFine: '2027-01-10',
+              lastDateWithFine: '2027-01-20',
+              feeSchedule: {
+                regularFeePerSemester: 1000,
+                supplementaryTier1Fee: 500,
+                supplementaryTier2Fee: 750,
+                supplementaryTier3PlusFee: 1000,
+                supplementarySeminarFlatFee: 1000,
+              },
+            }),
+          });
+
+          const pnaHeaders = {
+            Origin: 'https://www.rgil.in',
+            'Access-Control-Request-Method': 'GET',
+            'Access-Control-Request-Private-Network': 'true',
+          };
+
+          const optHealth = await j('/api/health', { method: 'OPTIONS', headers: pnaHeaders });
+          const optStatus = await j('/api/exams/acknowledgement/status', { method: 'OPTIONS', headers: pnaHeaders });
+          const optIssue = await j('/api/exams/acknowledgement/issue', {
+            method: 'OPTIONS',
+            headers: { ...pnaHeaders, 'Access-Control-Request-Method': 'POST' },
+          });
+          const optPrint = await j('/api/exams/acknowledgement/print', { method: 'OPTIONS', headers: pnaHeaders });
+          const optElig = await j('/api/exams/eligibility', { method: 'OPTIONS', headers: pnaHeaders });
+
+          // Turn off auto-issue so we observe state === 'ready' && can_issue === true first
+          await updateAutomationSettings({
+            prefs: { autoIssueAckWhenPaid: false },
+            actorUsername: 'exam_admin',
+          });
+
+          // Partial payment Rs 600 -> state === 'not_ready'
+          await j('/api/exam-fees', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json', 'X-API-Key': 'test-secret-key', Origin: 'https://www.rgil.in' },
+            body: JSON.stringify({
+              source: 'fee-counter',
+              capture: 'live',
+              items: [{
+                receipt_no: 'REC-PARTIAL-1', receipt_date: '2026-12-26', roll_no: '259029700021',
+                student_name: 'RECEIPT ACK ONE', fee_head: 'Exam Fee', fee_type: 'Regular', amount: 600,
+              }],
+            }),
+          });
+
+          const statusPartial = await j('/api/exams/acknowledgement/status?receipt_no=REC-PARTIAL-1', {
+            headers: { 'X-API-Key': 'test-secret-key', Origin: 'https://www.rgil.in' },
+          });
+
+          // Remaining payment Rs 400 -> full fee paid, state === 'ready', can_issue === true
+          await j('/api/exam-fees', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json', 'X-API-Key': 'test-secret-key', Origin: 'https://www.rgil.in' },
+            body: JSON.stringify({
+              source: 'fee-counter',
+              capture: 'live',
+              items: [{
+                receipt_no: 'REC-FINAL-2', receipt_date: '2026-12-26', roll_no: '259029700021',
+                student_name: 'RECEIPT ACK ONE', fee_head: 'Exam Fee', fee_type: 'Regular', amount: 400,
+              }],
+            }),
+          });
+
+          const statusReady = await j('/api/exams/acknowledgement/status?receipt_no=REC-FINAL-2', {
+            headers: { 'X-API-Key': 'test-secret-key', Origin: 'https://www.rgil.in' },
+          });
+
+          const issueByRec = await j('/api/exams/acknowledgement/issue', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json', 'X-API-Key': 'test-secret-key', Origin: 'https://www.rgil.in' },
+            body: JSON.stringify({ receipt_no: 'REC-FINAL-2' }),
+          });
+
+          const statusIssued = await j('/api/exams/acknowledgement/status?receipt_no=REC-FINAL-2', {
+            headers: { 'X-API-Key': 'test-secret-key', Origin: 'https://www.rgil.in' },
+          });
+
+          const printByRec = await j('/api/exams/acknowledgement/print?receipt_no=REC-FINAL-2', {
+            headers: { 'X-API-Key': 'test-secret-key', Origin: 'https://www.rgil.in' },
+          });
+
+          const unknownRec = await j('/api/exams/acknowledgement/status?receipt_no=DOES-NOT-EXIST', {
+            headers: { 'X-API-Key': 'test-secret-key', Origin: 'https://www.rgil.in' },
+          });
+
+          const issuedAckNo = issueByRec.body.acknowledgement?.acknowledgementNo || null;
+          console.log(JSON.stringify({
+            notifId: createNotif.body.notification?.id || null,
+            optHealth,
+            optStatus,
+            optIssue,
+            optPrint,
+            optElig,
+            statusPartialHeaders: statusPartial.headers,
+            statusPartialBody: statusPartial.body,
+            statusReadyBody: statusReady.body,
+            issueByRecStatus: issueByRec.status,
+            issueByRecAckNo: issuedAckNo,
+            statusIssuedBody: statusIssued.body,
+            printByRecStatus: printByRec.status,
+            printContainsAckNo: Boolean(issuedAckNo && typeof printByRec.body === 'string' && printByRec.body.includes(issuedAckNo)),
+            unknownRecBody: unknownRec.body,
+          }));
+        } catch (err) {
+          console.error(err);
+          process.exit(1);
+        } finally {
+          srv.close();
+        }
+      });
+    `,
+      { COUNTER_CAN_ISSUE_ACK: 'true' },
+    );
+
+    for (const opt of [res.optHealth, res.optStatus, res.optIssue, res.optPrint, res.optElig]) {
+      assert.equal(opt.status, 204);
+      assert.equal(opt.headers['access-control-allow-origin'], 'https://www.rgil.in');
+      assert.equal(opt.headers['access-control-allow-private-network'], 'true');
+    }
+
+    assert.equal(res.statusPartialHeaders['access-control-allow-origin'], 'https://www.rgil.in');
+    assert.equal(res.statusPartialBody.ok, true);
+    assert.equal(res.statusPartialBody.state, 'not_ready');
+    assert.equal(res.statusPartialBody.can_issue, false);
+    assert.ok(String(res.statusPartialBody.message || '').length > 0);
+
+    assert.equal(res.statusReadyBody.ok, true);
+    assert.equal(res.statusReadyBody.state, 'ready');
+    assert.equal(res.statusReadyBody.can_issue, true);
+
+    assert.equal(res.issueByRecStatus, 201);
+    assert.ok(res.issueByRecAckNo);
+
+    assert.equal(res.statusIssuedBody.state, 'issued');
+    assert.equal(res.statusIssuedBody.readyToPrint, true);
+
+    assert.equal(res.printByRecStatus, 200);
+    assert.equal(res.printContainsAckNo, true);
+
+    assert.equal(res.unknownRecBody.ok, true);
+    assert.equal(res.unknownRecBody.state, 'not_found');
+    assert.equal(res.unknownRecBody.can_issue, false);
+  } finally {
+    fs.rmSync(workDir, { recursive: true, force: true });
+  }
+});
+
