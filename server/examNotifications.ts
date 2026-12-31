@@ -32,8 +32,16 @@ import {
 } from '../src/data/aknuCatalog.ts';
 import { normalizeBatchLabel } from '../src/utils/examFeeNormalization.ts';
 import {
+  amountToIndianWords,
   buildExamAcknowledgementHeading,
   buildRevaluationAcknowledgementHeading,
+  deriveAckAcademicYear,
+  formatAckCourseOnly,
+  formatAckDate,
+  formatAckDateTime,
+  getPaidRegularComponents,
+  getPaidSupplementaryComponents,
+  sortAckPapers,
   stripBbaFromText,
 } from '../src/utils/acknowledgementFormat.ts';
 import type {
@@ -11059,6 +11067,7 @@ export function buildCounterAcknowledgementStatus(params: {
     examStartDate: string;
   } | null;
   acknowledgement: ExamAcknowledgementRecord | null;
+  revaluationAcknowledgement?: RevaluationAcknowledgementRecord | null;
   voidedAcknowledgement: ExamAcknowledgementRecord | null;
   candidateSummary: {
     overallStatus: string;
@@ -11095,9 +11104,127 @@ export function buildCounterAcknowledgementStatus(params: {
       student: null,
       notification: null,
       acknowledgement: null,
+      revaluationAcknowledgement: null,
       voidedAcknowledgement: null,
       candidateSummary: null,
     };
+  }
+
+  // Check if receiptNo specifically targets a Revaluation fee / allocation
+  const cleanReceiptNo = safeTruncate(params.receiptNo, 80);
+  if (cleanReceiptNo) {
+    const rvAllocRow = db
+      .prepare(
+        `SELECT rpa.application_id, ra.notification_id
+         FROM revaluation_payment_allocations rpa
+         INNER JOIN exam_fees ef ON ef.id = rpa.exam_fee_id
+         INNER JOIN revaluation_applications ra ON ra.id = rpa.application_id
+         WHERE ef.deleted_at IS NULL
+           AND (ef.receipt_no = ? OR UPPER(TRIM(ef.receipt_no)) = UPPER(?))
+           AND ra.student_id = ?
+           AND rpa.status = 'active'
+         ORDER BY rpa.created_at DESC
+         LIMIT 1`,
+      )
+      .get(cleanReceiptNo, cleanReceiptNo, student.id) as unknown as
+      | { application_id: string; notification_id: string }
+      | undefined;
+
+    const rvFeeTypeRow = !rvAllocRow
+      ? (db
+          .prepare(
+            `SELECT id, fee_type
+             FROM exam_fees
+             WHERE deleted_at IS NULL
+               AND (receipt_no = ? OR UPPER(TRIM(receipt_no)) = UPPER(?))
+               AND matched_student_id = ?
+             ORDER BY received_at DESC, created_at DESC
+             LIMIT 1`,
+          )
+          .get(cleanReceiptNo, cleanReceiptNo, student.id) as unknown as
+          | { id: string; fee_type: string }
+          | undefined)
+      : undefined;
+
+    if (rvAllocRow || (rvFeeTypeRow && String(rvFeeTypeRow.fee_type) === 'Revaluation')) {
+      const rvNotif = rvAllocRow
+        ? getExamNotificationById(String(rvAllocRow.notification_id))
+        : pickNotificationForCounterQuery(student.id, params.notificationId, cleanReceiptNo);
+      const rvRow = rvAllocRow
+        ? (db
+            .prepare(
+              `SELECT * FROM revaluation_acknowledgements
+               WHERE application_id = ? AND status = 'Issued'
+               ORDER BY issued_at DESC
+               LIMIT 1`,
+            )
+            .get(String(rvAllocRow.application_id)) as unknown as Record<string, unknown> | undefined)
+        : (db
+            .prepare(
+              `SELECT * FROM revaluation_acknowledgements
+               WHERE student_id = ? AND status = 'Issued'
+               ORDER BY issued_at DESC
+               LIMIT 1`,
+            )
+            .get(student.id) as unknown as Record<string, unknown> | undefined);
+
+      if (rvRow) {
+        const rvAck = serializeRevaluationAckRow(rvRow);
+        if (student.regNo && (isAckRollPending(rvAck.rollNo) || /^pending$/i.test(rvAck.rollNo))) {
+          rvAck.rollNo = student.regNo;
+        }
+        const resolvedNotif = rvNotif || getExamNotificationById(rvAck.notificationId);
+        if (resolvedNotif) {
+          return {
+            ok: true,
+            status: 'issued',
+            state: 'issued',
+            can_issue: false,
+            message: 'Revaluation acknowledgement is ready to print.',
+            readyToPrint: true,
+            canCounterIssue,
+            student,
+            notification: {
+              id: resolvedNotif.id,
+              reference: resolvedNotif.reference,
+              title: resolvedNotif.title,
+              sessionLabel: resolvedNotif.sessionLabel,
+              status: resolvedNotif.status,
+              examStartDate: resolvedNotif.examStartDate,
+            },
+            acknowledgement: null,
+            revaluationAcknowledgement: rvAck,
+            voidedAcknowledgement: null,
+            candidateSummary: null,
+          };
+        }
+      }
+
+      return {
+        ok: true,
+        status: 'not_issued',
+        state: 'not_ready',
+        can_issue: false,
+        message: 'Revaluation acknowledgement must be issued from Records app after paper selection.',
+        readyToPrint: false,
+        canCounterIssue,
+        student,
+        notification: rvNotif
+          ? {
+              id: rvNotif.id,
+              reference: rvNotif.reference,
+              title: rvNotif.title,
+              sessionLabel: rvNotif.sessionLabel,
+              status: rvNotif.status,
+              examStartDate: rvNotif.examStartDate,
+            }
+          : null,
+        acknowledgement: null,
+        revaluationAcknowledgement: null,
+        voidedAcknowledgement: null,
+        candidateSummary: null,
+      };
+    }
   }
 
   const notif = pickNotificationForCounterQuery(student.id, params.notificationId, params.receiptNo);
@@ -11113,6 +11240,7 @@ export function buildCounterAcknowledgementStatus(params: {
       student,
       notification: null,
       acknowledgement: null,
+      revaluationAcknowledgement: null,
       voidedAcknowledgement: null,
       candidateSummary: null,
     };
@@ -11147,6 +11275,13 @@ export function buildCounterAcknowledgementStatus(params: {
   const issuedAck = issuedRow ? serializeAcknowledgementRow(issuedRow) : null;
   if (issuedAck) {
     issuedAck.rollNo = redactAadhaarInString(issuedAck.rollNo);
+    if (
+      issuedAck.status === 'Issued' &&
+      student.regNo &&
+      (isAckRollPending(issuedAck.rollNo) || /^pending$/i.test(issuedAck.rollNo))
+    ) {
+      issuedAck.rollNo = student.regNo;
+    }
   }
   const voidedAck = voidedRow ? serializeAcknowledgementRow(voidedRow) : null;
   if (voidedAck) {
@@ -11200,6 +11335,7 @@ export function buildCounterAcknowledgementStatus(params: {
     student,
     notification: notifDto,
     acknowledgement: issuedAck,
+    revaluationAcknowledgement: null,
     voidedAcknowledgement: voidedAck,
     candidateSummary: comb
       ? {
@@ -11214,6 +11350,39 @@ export function buildCounterAcknowledgementStatus(params: {
   };
 }
 
+let cachedRgilLogoDataUri: string | null = null;
+function getEmbeddedRgilLogoDataUri(): string {
+  if (cachedRgilLogoDataUri !== null) return cachedRgilLogoDataUri;
+  const candidates = [
+    path.resolve(process.cwd(), 'public', 'assets', 'rgil-logo.png'),
+    path.resolve(process.cwd(), 'dist', 'assets', 'rgil-logo.png'),
+  ];
+  for (const p of candidates) {
+    try {
+      if (fs.existsSync(p)) {
+        const buf = fs.readFileSync(p);
+        if (buf.length > 0) {
+          cachedRgilLogoDataUri = `data:image/png;base64,${buf.toString('base64')}`;
+          return cachedRgilLogoDataUri;
+        }
+      }
+    } catch {
+      // ignore missing/unreadable logo
+    }
+  }
+  cachedRgilLogoDataUri = '';
+  return cachedRgilLogoDataUri;
+}
+
+function formatCounterAckInr(amount: number | null | undefined): string {
+  if (amount === null || amount === undefined || !Number.isFinite(Number(amount))) return '₹0';
+  const num = Number(amount);
+  return `₹${num.toLocaleString('en-IN', {
+    minimumFractionDigits: num % 1 === 0 ? 0 : 2,
+    maximumFractionDigits: 2,
+  })}`;
+}
+
 function renderCounterAcknowledgementPrintSlip(params: {
   studentId?: string;
   rollNo?: string;
@@ -11223,14 +11392,19 @@ function renderCounterAcknowledgementPrintSlip(params: {
   notificationId?: string;
 }): { statusCode: number; html: string } {
   const statusData = buildCounterAcknowledgementStatus(params);
-  if (!statusData.student || !statusData.notification || !statusData.acknowledgement) {
+  const ack = statusData.acknowledgement;
+  const rvAck = statusData.revaluationAcknowledgement || null;
+  const activeAck = rvAck || ack;
+
+  if (!statusData.student || !statusData.notification || !activeAck) {
     const reason = !statusData.student
       ? statusData.message || 'Student record not found.'
       : !statusData.notification
         ? 'No exam notification found.'
         : statusData.voidedAcknowledgement
           ? `Acknowledgement ${escapeHtml(statusData.voidedAcknowledgement.acknowledgementNo)} is VOIDED (${escapeHtml(statusData.voidedAcknowledgement.voidReason || 'Voided by office')}).`
-          : statusData.candidateSummary?.autoIssueBlockedReason ||
+          : statusData.message ||
+            statusData.candidateSummary?.autoIssueBlockedReason ||
             'Acknowledgement has not been issued yet for this student.';
     return {
       statusCode: 404,
@@ -11238,85 +11412,247 @@ function renderCounterAcknowledgementPrintSlip(params: {
     };
   }
 
-  const ack = statusData.acknowledgement;
   const student = statusData.student;
   const notif = statusData.notification;
-  const rollDisplay = redactAadhaarInString(student.regNo || ack.rollNo) || 'Register No: pending';
-  const regSems = ack.regularSummary.map((r) => r.semester);
-  const suppSems = ack.supplementarySummary.map((s) => s.semester);
   const notifRow = getExamNotificationById(notif.id);
-  const heading = buildExamAcknowledgementHeading({
-    course: student.course,
-    rollNo: student.regNo || ack.rollNo,
-    regularSemesters: regSems,
-    supplementarySemesters: suppSems,
-    notification: {
-      sessionLabel: notif.sessionLabel,
-      examSession: notifRow?.examStartDate || '',
-      title: notif.title,
-      examStartDate: notif.examStartDate,
-    },
-    issuedAt: ack.issuedAt,
-  });
+  const isRevaluation = Boolean(rvAck);
+  const receiptLabel = isRevaluation ? 'Revaluation Fee Receipt' : 'Examination Fee Receipt';
 
-  const regRows = ack.regularSummary
-    .map(
-      (r) =>
-        `<tr><td>Regular Sem ${escapeHtml(r.semester)}</td><td>Rs ${escapeHtml(r.feeDue)}</td><td>Rs ${escapeHtml(r.feePaid)}</td><td>${escapeHtml((r.receiptNos || []).join(', ') || '—')}</td></tr>`,
-    )
-    .join('');
-  const suppRows = ack.supplementarySummary
-    .map(
-      (s) =>
-        `<tr><td>Supplementary Sem ${escapeHtml(s.semester)} (${escapeHtml(s.papers.length)} paper${s.papers.length === 1 ? '' : 's'})</td><td>Rs ${escapeHtml(s.feeDue)}</td><td>Rs ${escapeHtml(s.feePaid)}</td><td>${escapeHtml((s.receiptNos || []).join(', ') || '—')}</td></tr>`,
-    )
+  const paidRegular = ack
+    ? getPaidRegularComponents(ack.regularSummary, ack.totalFeePaid)
+    : [];
+  const paidSupp = ack
+    ? getPaidSupplementaryComponents(ack.supplementarySummary, ack.totalFeePaid)
+    : [];
+
+  const rollRaw = String(activeAck.rollNo || '').trim();
+  const rollIsPending =
+    isAckRollPending(rollRaw) || /^pending$/i.test(rollRaw);
+  const rollDisplay = rollIsPending ? 'Register No: pending' : rollRaw;
+
+  const cleanCourse = formatAckCourseOnly(student.course);
+  const courseWithBatch =
+    student.batch && cleanCourse !== '—'
+      ? `${cleanCourse} (${student.batch})`
+      : student.batch || cleanCourse;
+  const amountWords = amountToIndianWords(activeAck.totalFeePaid);
+  const issueDateStr = formatAckDate(activeAck.issuedAt);
+  const academicYear = deriveAckAcademicYear(
+    notif.sessionLabel,
+    notif.examStartDate,
+    activeAck.issuedAt,
+  );
+
+  const dynamicExamHeading = rvAck
+    ? buildRevaluationAcknowledgementHeading({
+        course: student.course,
+        rollNo: rvAck.rollNo,
+        semesters: rvAck.semesters,
+        notification: {
+          sessionLabel: notif.sessionLabel,
+          examSession: notifRow?.examStartDate || '',
+          title: notif.title,
+          examStartDate: notif.examStartDate,
+        },
+        issuedAt: rvAck.issuedAt,
+      })
+    : buildExamAcknowledgementHeading({
+        course: student.course,
+        rollNo: ack?.rollNo,
+        regularSemesters: paidRegular.map((r) => r.semester),
+        supplementarySemesters: paidSupp.map((s) => s.semester),
+        notification: {
+          sessionLabel: notif.sessionLabel,
+          examSession: notifRow?.examStartDate || '',
+          title: notif.title,
+          examStartDate: notif.examStartDate,
+        },
+        issuedAt: ack?.issuedAt,
+      });
+
+  const paidSections: Array<{
+    heading: string;
+    papers: Array<{ paperCode: string; paperName: string }>;
+  }> = rvAck
+    ? (rvAck.semesterSummary || []).map((sec) => ({
+        heading: `Revaluation Subject (Semester ${sec.semester} · ₹${(rvAck.feePerSubject || 1000).toLocaleString('en-IN')}/subject)`,
+        papers: sortAckPapers(sec.papers || []).map((p) => ({
+          paperCode: p.paperCode,
+          paperName: p.paperName,
+        })),
+      }))
+    : [
+        ...paidRegular.map((reg) => ({
+          heading: `Subject (Semester ${reg.semester}, Regular)`,
+          papers: sortAckPapers(reg.papers || []).map((p) => ({
+            paperCode: p.paperCode,
+            paperName: p.paperName,
+          })),
+        })),
+        ...paidSupp.map((supp) => ({
+          heading: `Subject (Semester ${supp.semester}, Supplementary)`,
+          papers: sortAckPapers(supp.papers || []).map((p) => ({
+            paperCode: p.paperCode,
+            paperName: `${p.paperName}${p.needsVerification ? ' (Verify)' : ''}`,
+          })),
+        })),
+      ];
+
+  const paidSectionsCount = paidSections.length;
+  const totalPapersCount = paidSections.reduce((sum, sec) => sum + sec.papers.length, 0);
+  const isCompactStack = paidSectionsCount > 1 || totalPapersCount > 8;
+  const isExtremeTwoUp = totalPapersCount > 13;
+
+  const logoDataUri = getEmbeddedRgilLogoDataUri();
+  const logoHtml = logoDataUri
+    ? `<img src="${logoDataUri}" alt="Rajiv Gandhi Institute of Law, Kakinada" class="logo-img">`
+    : `<div aria-hidden="true" class="logo-fallback">RGIL</div>`;
+
+  const voidBannerHtml =
+    activeAck.status === 'Voided'
+      ? `<div class="void-banner"><strong>VOIDED ACKNOWLEDGEMENT</strong> — ${
+          activeAck.voidReason ? `${escapeHtml(activeAck.voidReason)} · ` : ''
+        }Voided by ${escapeHtml(activeAck.voidedBy || 'staff')} on ${escapeHtml(
+          formatAckDateTime(activeAck.voidedAt),
+        )}.</div>`
+      : '';
+
+  const sectionsHtml = paidSections
+    .map((sec) => {
+      if (isExtremeTwoUp) {
+        const listItems = sec.papers
+          .map(
+            (p, idx) =>
+              `<li class="two-up-item"><span class="two-up-idx">${idx + 1}.</span><span class="two-up-code">${escapeHtml(p.paperCode)}</span><span class="two-up-name">${escapeHtml(p.paperName)}</span></li>`,
+          )
+          .join('');
+        return `<div class="two-up-box"><div class="two-up-hdr">${escapeHtml(sec.heading)}</div><ul class="two-up-list">${listItems}</ul></div>`;
+      }
+
+      const bodyRows = sec.papers
+        .map(
+          (p, idx) =>
+            `<tr><td class="col-no">${idx + 1}</td><td class="col-code">${escapeHtml(p.paperCode)}</td><td>${escapeHtml(p.paperName)}</td></tr>`,
+        )
+        .join('');
+
+      return `<table class="subj-table">
+        <thead>
+          <tr>
+            <th class="col-no">No.</th>
+            <th class="col-code">Code</th>
+            <th><span>${escapeHtml(sec.heading)}</span></th>
+          </tr>
+        </thead>
+        <tbody>${bodyRows}</tbody>
+      </table>`;
+    })
     .join('');
 
-  const html = `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>${escapeHtml(ack.acknowledgementNo)} — RGIL Acknowledgement Slip</title>
+  const receiptNosStr =
+    activeAck.receiptNos.length > 0 ? activeAck.receiptNos.join(', ') : '—';
+  const txIdsStr =
+    activeAck.transactionIds.length > 0 ? activeAck.transactionIds.join(', ') : '—';
+  const replacesHtml = activeAck.replacesAckNo
+    ? `<span>Replaces: ${escapeHtml(activeAck.replacesAckNo)}</span>`
+    : '';
+
+  const html = `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>${escapeHtml(activeAck.acknowledgementNo)} — RGIL ${escapeHtml(receiptLabel)}</title>
   <style>
-    body{margin:0;padding:20px;background:#fff;color:#111827;font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,sans-serif;}
-    .slip{max-width:740px;margin:0 auto;border:1px solid #1f2937;padding:20px;}
-    .hdr{border-bottom:2px solid #002147;padding-bottom:10px;margin-bottom:14px;display:flex;justify-content:space-between;align-items:flex-start;gap:12px;}
-    .hdr h1{margin:0;font-size:17px;color:#002147;}
-    .hdr p{margin:2px 0 0;font-size:12px;color:#4b5563;}
-    .grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:10px 18px;margin-bottom:16px;font-size:13px;}
-    .lbl{font-size:11px;text-transform:uppercase;color:#6b7280;font-weight:600;}
-    .val{font-weight:600;color:#111827;word-break:break-word;}
-    .mono{font-family:ui-monospace,SFMono-Regular,Menlo,monospace;}
-    table{width:100%;border-collapse:collapse;font-size:13px;margin-bottom:16px;}
-    th,td{border:1px solid #d1d5db;padding:7px 9px;text-align:left;}
-    th{background:#f3f4f6;font-size:11px;text-transform:uppercase;}
-    .ftr{border-top:1px dashed #9ca3af;padding-top:10px;font-size:11px;color:#4b5563;display:flex;justify-content:space-between;}
-    @media print { body{padding:0;} .no-print{display:none;} }
+    @page { size: A4 portrait; margin: 6mm 8mm; }
+    * { box-sizing: border-box; }
+    body { margin: 0; padding: 16px; background: #fff; color: #000; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; font-variant-numeric: tabular-nums; -webkit-print-color-adjust: exact; print-color-adjust: exact; }
+    .slip { width: 100%; max-width: 194mm; margin: 0 auto; background: #fff; color: #000; border: 1px solid #000; padding: 14px 24px; display: flex; flex-direction: column; gap: 8px; }
+    .slip.compact { padding: 12px 20px; gap: 6px; }
+    .hdr { border-bottom: 1px solid #000; padding-bottom: 8px; display: flex; align-items: center; gap: 12px; }
+    .logo-img { width: 48px; height: 48px; object-fit: contain; border: 1px solid #d4d4d4; padding: 2px; background: #fff; flex-shrink: 0; }
+    .logo-fallback { width: 48px; height: 48px; border-radius: 9999px; border: 1px solid #000; display: flex; align-items: center; justify-content: center; font-size: 10px; font-weight: 700; flex-shrink: 0; background: #fff; color: #000; }
+    .hdr-text { min-width: 0; }
+    .college-name { font-size: 15px; font-weight: 700; text-transform: uppercase; letter-spacing: -0.01em; color: #000; line-height: 1.25; }
+    .receipt-title { margin: 2px 0 0; font-size: 13px; font-weight: 700; color: #000; line-height: 1.25; }
+    .exam-heading { margin-top: 2px; font-size: 12px; font-weight: 600; line-height: 1.35; color: #000; overflow-wrap: anywhere; }
+    .void-banner { padding: 4px 10px; border: 1px solid #991b1b; background: #fff; color: #7f1d1d; font-size: 10.5px; line-height: 1.25; }
+    .meta-grid { display: grid; grid-template-columns: repeat(12, minmax(0, 1fr)); column-gap: 24px; font-size: 11.5px; line-height: 1.35; }
+    .meta-left { grid-column: span 7 / span 7; display: flex; flex-direction: column; gap: 4px; }
+    .meta-right { grid-column: span 5 / span 5; display: flex; flex-direction: column; gap: 4px; }
+    .meta-row { display: grid; grid-template-columns: 78px minmax(0, 1fr); align-items: baseline; column-gap: 8px; }
+    .meta-lbl { color: #525252; font-size: 10.5px; font-weight: 400; }
+    .meta-val { font-weight: 700; color: #000; overflow-wrap: anywhere; }
+    .meta-val.break-all { word-break: break-all; }
+    .subjects-wrap { display: flex; flex-direction: column; gap: 6px; }
+    .subj-table { width: 100%; border-collapse: collapse; text-align: left; }
+    .subj-table thead tr { border-top: 1px solid #000; border-bottom: 1px solid #000; font-size: 11px; font-weight: 700; color: #000; }
+    .subj-table th { padding: 4px 8px 4px 0; font-weight: 700; }
+    .subj-table th.col-no { width: 36px; }
+    .subj-table th.col-code { width: 112px; }
+    .subj-table th:last-child { padding-right: 0; }
+    .subj-table tbody { border-bottom: 1px solid #000; }
+    .subj-table tbody tr { font-size: 11px; line-height: 1.35; color: #000; }
+    .slip.compact .subj-table tbody tr { font-size: 10px; line-height: 1.25; }
+    .subj-table tbody tr + tr td { border-top: 1px solid #e5e5e5; }
+    .subj-table td { padding: 2px 8px 2px 0; vertical-align: top; }
+    .subj-table td.col-no { padding-left: 6px; }
+    .subj-table td.col-code { white-space: nowrap; }
+    .subj-table td:last-child { padding-right: 0; overflow-wrap: anywhere; }
+    .two-up-box { border-top: 1px solid #000; border-bottom: 1px solid #000; }
+    .two-up-hdr { padding: 4px 0; border-bottom: 1px solid #a3a3a3; font-size: 10.5px; font-weight: 700; color: #000; }
+    .two-up-list { margin: 0; padding: 4px 0; list-style: none; display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); column-gap: 16px; row-gap: 2px; font-size: 9.5px; line-height: 1.25; color: #000; }
+    .two-up-item { display: flex; align-items: baseline; gap: 6px; min-width: 0; }
+    .two-up-idx { color: #525252; flex-shrink: 0; }
+    .two-up-code { font-weight: 600; flex-shrink: 0; }
+    .two-up-name { overflow-wrap: anywhere; }
+    .pay-summary { padding-top: 2px; display: flex; flex-direction: column; gap: 4px; }
+    .pay-top { display: flex; flex-wrap: wrap; align-items: baseline; justify-content: space-between; gap: 8px; }
+    .pay-amt { font-size: 14px; font-weight: 700; color: #000; line-height: 1.25; }
+    .pay-words { font-size: 11.5px; font-weight: 500; color: #000; }
+    .tx-row { display: grid; grid-template-columns: 112px minmax(0, 1fr); align-items: baseline; column-gap: 8px; font-size: 11px; }
+    .tx-lbl { color: #525252; }
+    .tx-val { font-weight: 700; color: #000; overflow-wrap: anywhere; }
+    .ftr { margin-top: 6px; padding-top: 8px; border-top: 1px solid #d4d4d4; display: flex; align-items: center; justify-content: space-between; gap: 16px; font-size: 10.5px; color: #404040; }
+    @media print { body { padding: 0; background: #fff; } .no-print { display: none !important; } }
   </style></head><body>
-    <div class="slip">
-      <div class="hdr">
-        <div>
-          <h1>RGIL Academic Records — Exam Fee Acknowledgement</h1>
-          <p>${escapeHtml(heading)}</p>
+    <article id="ack-print-sheet" class="slip${isCompactStack ? ' compact' : ''}">
+      <header class="hdr">
+        ${logoHtml}
+        <div class="hdr-text">
+          <div class="college-name">RAJIV GANDHI INSTITUTE OF LAW, KAKINADA</div>
+          <h1 class="receipt-title">${escapeHtml(receiptLabel)}</h1>
+          <div class="exam-heading">${escapeHtml(dynamicExamHeading)}</div>
         </div>
-        <div style="text-align:right;">
-          <div class="lbl">Acknowledgement No</div>
-          <div class="val mono">${escapeHtml(ack.acknowledgementNo)}</div>
+      </header>
+      ${voidBannerHtml}
+      <section aria-label="Student and Receipt Details" class="meta-grid">
+        <div class="meta-left">
+          <div class="meta-row"><span class="meta-lbl">Name</span><span class="meta-val">${escapeHtml(student.fullName || 'On Record')}</span></div>
+          <div class="meta-row"><span class="meta-lbl">Roll No</span><span class="meta-val">${escapeHtml(rollDisplay)}</span></div>
+          <div class="meta-row"><span class="meta-lbl">Course</span><span class="meta-val">${escapeHtml(courseWithBatch)}</span></div>
+          <div class="meta-row"><span class="meta-lbl">Acad. Year</span><span class="meta-val">${escapeHtml(academicYear)}</span></div>
         </div>
-      </div>
-      <div class="grid">
-        <div><div class="lbl">Student Name</div><div class="val">${escapeHtml(student.fullName || '—')}</div></div>
-        <div><div class="lbl">Register / Roll No</div><div class="val mono">${escapeHtml(rollDisplay)}</div></div>
-        <div><div class="lbl">Programme / Batch</div><div class="val">${escapeHtml(student.course)}${student.batch ? ` · ${escapeHtml(student.batch)}` : ''}</div></div>
-        <div><div class="lbl">Admission / Aadhaar</div><div class="val mono">${escapeHtml(student.admissionNo || '—')}${student.aadhaarMasked ? ` · ${escapeHtml(student.aadhaarMasked)}` : ''}</div></div>
-        <div><div class="lbl">Total Due / Paid</div><div class="val">Rs ${escapeHtml(ack.totalFeeDue)} / Rs ${escapeHtml(ack.totalFeePaid)}</div></div>
-        <div><div class="lbl">Issued At / By</div><div class="val mono">${escapeHtml(ack.issuedAt)} (${escapeHtml(ack.issuedBy)})</div></div>
-      </div>
-      <table>
-        <thead><tr><th>Component</th><th>Fee Due</th><th>Fee Paid</th><th>Receipts</th></tr></thead>
-        <tbody>${regRows}${suppRows}</tbody>
-      </table>
-      <div class="ftr">
-        <span>Verification Token: <strong class="mono">${escapeHtml(ack.verificationToken || '—')}</strong></span>
-        <span>${ack.isPartial ? `PARTIAL (${escapeHtml(ack.partialReason)})` : 'FULL PAYMENT VERIFIED'}</span>
-      </div>
-    </div>
+        <div class="meta-right">
+          <div class="meta-row"><span class="meta-lbl">Date</span><span class="meta-val">${escapeHtml(issueDateStr)}</span></div>
+          <div class="meta-row"><span class="meta-lbl">Receipt No</span><span class="meta-val break-all">${escapeHtml(receiptNosStr)}</span></div>
+          <div class="meta-row"><span class="meta-lbl">Ack No</span><span class="meta-val break-all">${escapeHtml(activeAck.acknowledgementNo)}</span></div>
+          <div class="meta-row"><span class="meta-lbl">Token No</span><span class="meta-val">${escapeHtml(activeAck.verificationToken || '—')}</span></div>
+        </div>
+      </section>
+      <section aria-label="Paid Examination Subjects" class="subjects-wrap">
+        ${sectionsHtml}
+      </section>
+      <section aria-label="Payment Summary" class="pay-summary">
+        <div class="pay-top">
+          <div class="pay-amt">Amount Paid: ${escapeHtml(formatCounterAckInr(activeAck.totalFeePaid))}</div>
+          <div class="pay-words">${escapeHtml(amountWords)}</div>
+        </div>
+        <div class="tx-row">
+          <span class="tx-lbl">Transaction Ref</span>
+          <span class="tx-val">${escapeHtml(txIdsStr)}</span>
+        </div>
+      </section>
+      <footer class="ftr">
+        <span>Issued By: ${escapeHtml(activeAck.issuedBy)} · ${escapeHtml(formatAckDateTime(activeAck.issuedAt))}</span>
+        ${replacesHtml}
+      </footer>
+    </article>
   </body></html>`;
 
   return { statusCode: 200, html };

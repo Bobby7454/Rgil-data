@@ -894,6 +894,14 @@ test('Counter CORS/PNA preflight headers and receipt_no lookup with state/can_is
             statusIssuedBody: statusIssued.body,
             printByRecStatus: printByRec.status,
             printContainsAckNo: Boolean(issuedAckNo && typeof printByRec.body === 'string' && printByRec.body.includes(issuedAckNo)),
+            printHasRecordsLayout: typeof printByRec.body === 'string' &&
+              printByRec.body.includes('RAJIV GANDHI INSTITUTE OF LAW, KAKINADA') &&
+              printByRec.body.includes('Examination Fee Receipt') &&
+              printByRec.body.includes('Subject (Semester 3, Regular)') &&
+              printByRec.body.includes('Amount Paid:') &&
+              printByRec.body.includes('Transaction Ref') &&
+              printByRec.body.includes('Issued By:') &&
+              printByRec.body.includes('data:image/png;base64,'),
             unknownRecBody: unknownRec.body,
           }));
         } catch (err) {
@@ -931,6 +939,7 @@ test('Counter CORS/PNA preflight headers and receipt_no lookup with state/can_is
 
     assert.equal(res.printByRecStatus, 200);
     assert.equal(res.printContainsAckNo, true);
+    assert.equal(res.printHasRecordsLayout, true);
 
     assert.equal(res.unknownRecBody.ok, true);
     assert.equal(res.unknownRecBody.state, 'not_found');
