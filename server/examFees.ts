@@ -1584,6 +1584,11 @@ export function registerExamFeeRoutes({
 
       const isSyntheticReceiptId = (rid: string): boolean =>
         !rid || rid.startsWith('wk:') || rid.startsWith('rno_');
+      const normalizeCompareName = (s: string): string =>
+        String(s || '')
+          .toUpperCase()
+          .replace(/[^A-Z0-9]+/g, ' ')
+          .trim();
 
       interface ExistingFeeMatchRow {
         id: string;
@@ -1612,7 +1617,7 @@ export function registerExamFeeRoutes({
       }
 
       const candidateReceiptIds = new Set<string>();
-      const candidateReceiptNos = new Set<string>();
+      const candidateReceiptNosLower = new Set<string>();
       for (const rawItem of body.items) {
         if (!rawItem || typeof rawItem !== 'object' || Array.isArray(rawItem)) continue;
         const it = rawItem as Record<string, unknown>;
@@ -1623,7 +1628,7 @@ export function registerExamFeeRoutes({
         const headSpec = VALID_EXAM_FEE_HEAD_MAP.get(headRaw.toLowerCase());
         if (rId) candidateReceiptIds.add(rId);
         if (rNo) {
-          candidateReceiptNos.add(rNo);
+          candidateReceiptNosLower.add(rNo.trim().toLowerCase());
           if (headSpec) {
             candidateReceiptIds.add(
               `wk:${rNo.toLowerCase()}::${cName.toLowerCase()}::${headSpec.head.toLowerCase()}`.slice(0, 160),
@@ -1634,15 +1639,24 @@ export function registerExamFeeRoutes({
 
       const existingByReceiptHead = new Map<string, ExistingFeeMatchRow>();
       const existingByNoHeadCounter = new Map<string, ExistingFeeMatchRow>();
+      const existingRowsByReceiptNo = new Map<string, ExistingFeeMatchRow[]>();
+      const recordedRowIds = new Set<string>();
       const recordExistingFeeRow = (er: ExistingFeeMatchRow): void => {
         existingByReceiptHead.set(
           `${String(er.receipt_id || '').toLowerCase()}::${String(er.fee_head || '').toLowerCase()}`,
           er,
         );
+        const rNoLower = String(er.receipt_no || '').trim().toLowerCase();
         existingByNoHeadCounter.set(
-          `${String(er.receipt_no || '').trim().toLowerCase()}::${String(er.fee_head || '').trim().toLowerCase()}::${String(er.counter || '').trim().toLowerCase()}`,
+          `${rNoLower}::${String(er.fee_head || '').trim().toLowerCase()}::${String(er.counter || '').trim().toLowerCase()}`,
           er,
         );
+        if (rNoLower && !recordedRowIds.has(er.id)) {
+          recordedRowIds.add(er.id);
+          const list = existingRowsByReceiptNo.get(rNoLower) || [];
+          list.push(er);
+          existingRowsByReceiptNo.set(rNoLower, list);
+        }
       };
 
       const candIdsList = Array.from(candidateReceiptIds);
@@ -1661,7 +1675,7 @@ export function registerExamFeeRoutes({
         for (const er of rowsById) recordExistingFeeRow(er);
       }
 
-      const candNosList = Array.from(candidateReceiptNos);
+      const candNosList = Array.from(candidateReceiptNosLower);
       if (candNosList.length > 0) {
         const noPh = candNosList.map(() => '?').join(', ');
         const rowsByNo = db
@@ -1671,7 +1685,7 @@ export function registerExamFeeRoutes({
                     counter, roll_no, student_name, father_name, course, batch,
                     fee_student_id, matched_student_id, matched, capture, semester_hint
              FROM exam_fees
-             WHERE deleted_at IS NULL AND receipt_no IN (${noPh})`,
+             WHERE deleted_at IS NULL AND LOWER(TRIM(receipt_no)) IN (${noPh})`,
           )
           .all(...candNosList) as unknown as ExistingFeeMatchRow[];
         for (const er of rowsByNo) recordExistingFeeRow(er);
@@ -1713,7 +1727,44 @@ export function registerExamFeeRoutes({
         isWalkinTypoAuto: boolean;
       }
 
-      const toUpsert = new Map<string, PreparedFeeRow>();
+      interface ParsedIncomingCandidate {
+        resultIndex: number;
+        receiptNo: string;
+        receiptNoLower: string;
+        receiptDate: string;
+        academicYear: string;
+        headSpec: { head: ExamFeeHead; defaultType: ExamFeeType };
+        feeType: ExamFeeType;
+        feeTypeNote: string;
+        entryKind: 'regular' | 'walkin';
+        amount: number;
+        paymentMode: string;
+        paymentRef: string;
+        counter: string;
+        rawReceiptId: string;
+        incomingReceiptId: string;
+        hasRealReceiptId: boolean;
+        batchDedupKey: string;
+        studentName: string;
+        fatherName: string;
+        feeStudentId: string;
+        capture: ExamFeeCaptureMode;
+        semesterHint: number | null;
+        resolution: RollResolutionResult;
+        exactIdHeadRow: ExistingFeeMatchRow | undefined;
+        noHeadCounterRow: ExistingFeeMatchRow | undefined;
+      }
+
+      interface SupersededFeeEntry {
+        oldRow: ExistingFeeMatchRow;
+        reason: string;
+        supersededByReceiptNo: string;
+        supersededByReceiptId: string;
+        supersededByStudentId: string;
+        clearReceiptIdCollision: boolean;
+      }
+
+      const parsedCandidates: ParsedIncomingCandidate[] = [];
       const batchSeenKeys = new Set<string>();
 
       for (const rawItem of body.items) {
@@ -1802,20 +1853,24 @@ export function registerExamFeeRoutes({
           160,
         );
         const incomingReceiptId = rawReceiptId || syntheticReceiptId;
+        const hasRealReceiptId = Boolean(rawReceiptId && !isSyntheticReceiptId(rawReceiptId));
         const paymentRef = truncateStr(item.payment_ref, 120);
 
         const tombComposite = `${incomingReceiptId.toLowerCase()}::${headSpec.head.toLowerCase()}`;
         const tombLegacyNo = `rno_${receiptNo.toLowerCase()}::${headSpec.head.toLowerCase()}`;
-        if (
+        const isTombstoned =
           tombstones.receiptHeadKeys.has(tombComposite) ||
-          tombstones.receiptHeadKeys.has(tombLegacyNo) ||
-          (rawReceiptId &&
-            tombstones.receiptHeadKeys.has(
-              `${rawReceiptId.toLowerCase()}::${headSpec.head.toLowerCase()}`,
-            )) ||
-          (receiptNo && tombstones.receiptNos.has(receiptNo.toLowerCase())) ||
-          (paymentRef && tombstones.paymentRefs.has(paymentRef.toLowerCase()))
-        ) {
+          (rawReceiptId
+            ? tombstones.receiptHeadKeys.has(
+                `${rawReceiptId.toLowerCase()}::${headSpec.head.toLowerCase()}`,
+              )
+            : false) ||
+          (!hasRealReceiptId &&
+            (tombstones.receiptHeadKeys.has(tombLegacyNo) ||
+              Boolean(receiptNo && tombstones.receiptNos.has(receiptNo.toLowerCase())) ||
+              Boolean(paymentRef && tombstones.paymentRefs.has(paymentRef.toLowerCase()))));
+
+        if (isTombstoned) {
           ignored++;
           tombstoneIgnored++;
           results.push({
@@ -1862,7 +1917,8 @@ export function registerExamFeeRoutes({
         const semesterHint =
           Number.isInteger(rawSemHint) && rawSemHint >= 1 && rawSemHint <= 10 ? rawSemHint : null;
 
-        const batchDedupKey = `${receiptNo.toLowerCase()}::${headSpec.head.toLowerCase()}::${counter.toLowerCase()}`;
+        const receiptNoLower = receiptNo.trim().toLowerCase();
+        const batchDedupKey = `${receiptNoLower}::${headSpec.head.toLowerCase()}::${counter.trim().toLowerCase()}`;
         const batchIdKey = `${incomingReceiptId.toLowerCase()}::${headSpec.head.toLowerCase()}`;
         if (batchSeenKeys.has(batchIdKey) || batchSeenKeys.has(batchDedupKey)) {
           ignored++;
@@ -1892,8 +1948,7 @@ export function registerExamFeeRoutes({
           getActiveStudentsById,
         });
 
-        // Look up existing row by (receipt_id, fee_head) OR (receipt_no, fee_head, counter)
-        const existingRow =
+        const exactIdHeadRow =
           (rawReceiptId
             ? existingByReceiptHead.get(
                 `${rawReceiptId.toLowerCase()}::${headSpec.head.toLowerCase()}`,
@@ -1901,113 +1956,24 @@ export function registerExamFeeRoutes({
             : undefined) ||
           existingByReceiptHead.get(
             `${incomingReceiptId.toLowerCase()}::${headSpec.head.toLowerCase()}`,
-          ) ||
-          existingByNoHeadCounter.get(batchDedupKey);
+          );
+        const noHeadCounterRow = existingByNoHeadCounter.get(batchDedupKey);
 
-        const isUpgradingSyntheticId = Boolean(
-          existingRow &&
-            rawReceiptId &&
-            isSyntheticReceiptId(existingRow.receipt_id) &&
-            existingRow.receipt_id !== rawReceiptId,
-        );
-
-        if (existingRow && !isUpgradingSyntheticId) {
-          const sameReceiptId =
-            !rawReceiptId ||
-            existingRow.receipt_id.toLowerCase() === rawReceiptId.toLowerCase();
-          const samePayload =
-            sameReceiptId &&
-            existingRow.receipt_no === receiptNo &&
-            existingRow.receipt_date === receiptDate &&
-            existingRow.academic_year === academicYear &&
-            existingRow.fee_type === feeType &&
-            String(existingRow.fee_type_note || '') === feeTypeNote &&
-            Math.abs(Number(existingRow.amount) - amount) < 0.005 &&
-            existingRow.payment_mode === paymentMode &&
-            existingRow.payment_ref === paymentRef &&
-            existingRow.counter === counter &&
-            existingRow.roll_no === resolution.storedRollNo &&
-            existingRow.student_name === studentName &&
-            existingRow.father_name === fatherName &&
-            (existingRow.entry_kind || 'regular') === entryKind &&
-            existingRow.capture === capture &&
-            (existingRow.semester_hint ?? null) === semesterHint;
-
-          if (samePayload) {
-            ignored++;
-            results.push({
-              receipt_no: receiptNo,
-              fee_head: headSpec.head,
-              status: 'duplicate_ignored',
-              reason: 'Duplicate receipt ignored (already recorded).',
-            });
-            continue;
-          }
-        }
-
-        const effectiveReceiptId = existingRow
-          ? isUpgradingSyntheticId
-            ? rawReceiptId
-            : existingRow.receipt_id || incomingReceiptId
-          : incomingReceiptId;
-        const compositeKey = `${effectiveReceiptId}::${headSpec.head}`;
-        const rowId =
-          existingRow?.id ||
-          `ef_${crypto.createHash('sha256').update(compositeKey).digest('hex').slice(0, 24)}`;
-
-        const isWalkinTypoAuto =
-          entryKind === 'walkin' &&
-          resolution.matched &&
-          resolution.matchMethod === 'aadhaar_typo_auto';
-
-        if (!resolution.matched) unmatched++;
-        if (resolution.enteredKind === 'aadhaar') {
-          if (resolution.matched) autoLinkedAadhaar++;
-          else if (resolution.reviewStatus === 'conflict') conflictCount++;
-          else if (resolution.reviewStatus === 'pending_review') pendingReviewCount++;
-        }
-
-        let itemStatus: ExamFeePushItemResult['status'];
-        let itemReason: string;
-        if (isWalkinTypoAuto) {
-          itemStatus = 'auto_linked_corrected';
-          itemReason = 'Auto-linked with 1-digit Aadhaar typo correction.';
-        } else if (resolution.matched) {
-          itemStatus = 'linked';
-          itemReason = 'Linked to existing student record.';
-        } else if (resolution.reviewStatus === 'conflict') {
-          itemStatus = 'conflict';
-          itemReason = 'Name mismatch against Aadhaar record; flagged for conflict review.';
-        } else if (resolution.reviewStatus === 'pending_review') {
-          itemStatus = 'review';
-          itemReason = 'Queued for manual match review.';
-        } else {
-          itemStatus = 'unmatched';
-          itemReason = 'No matching student record found; stored as unmatched.';
-        }
-
-        if (feeTypeNote) {
-          itemReason = `${itemReason} ${feeTypeNote}`;
-        }
-
-        const itemRes: ExamFeePushItemResult = {
+        const resultIndex = results.length;
+        results.push({
           receipt_no: receiptNo,
           fee_head: headSpec.head,
-          status: itemStatus,
-          reason: itemReason,
-        };
-        if (feeTypeNote) {
-          itemRes.fee_type_note = feeTypeNote;
-        }
-        results.push(itemRes);
+          status: 'linked',
+          reason: '',
+        });
 
-        toUpsert.set(rowId, {
-          id: rowId,
-          receiptId: effectiveReceiptId,
+        parsedCandidates.push({
+          resultIndex,
           receiptNo,
+          receiptNoLower,
           receiptDate,
           academicYear,
-          feeHead: headSpec.head,
+          headSpec,
           feeType,
           feeTypeNote,
           entryKind,
@@ -2015,24 +1981,278 @@ export function registerExamFeeRoutes({
           paymentMode,
           paymentRef,
           counter,
-          rollNo: resolution.storedRollNo,
+          rawReceiptId,
+          incomingReceiptId,
+          hasRealReceiptId,
+          batchDedupKey,
           studentName,
           fatherName,
-          course: resolution.resolvedCourse,
-          batch: resolution.resolvedBatch,
           feeStudentId,
-          matchedStudentId: resolution.matchedStudentId,
-          matched: resolution.matched ? 1 : 0,
           capture,
           semesterHint,
           resolution,
+          exactIdHeadRow,
+          noHeadCounterRow,
+        });
+      }
+
+      const supersededRowsMap = new Map<string, SupersededFeeEntry>();
+      const reissueTriggeredForNos = new Set<string>();
+      const matchedInPlaceRowIds = new Set<string>();
+      const parsedByReceiptNo = new Map<string, ParsedIncomingCandidate[]>();
+      const toUpsert = new Map<string, PreparedFeeRow>();
+
+      for (const p of parsedCandidates) {
+        const list = parsedByReceiptNo.get(p.receiptNoLower) || [];
+        list.push(p);
+        parsedByReceiptNo.set(p.receiptNoLower, list);
+
+        let isUpgradingSyntheticId = false;
+        let existingRow: ExistingFeeMatchRow | undefined = p.exactIdHeadRow;
+
+        if (!existingRow && p.noHeadCounterRow) {
+          const old = p.noHeadCounterRow;
+          const sameStudentOrUnresolved =
+            !old.matched_student_id ||
+            !p.resolution.matchedStudentId ||
+            old.matched_student_id === p.resolution.matchedStudentId;
+          const sameNameOrEmpty =
+            !old.student_name ||
+            !p.studentName ||
+            normalizeCompareName(old.student_name) === normalizeCompareName(p.studentName);
+
+          isUpgradingSyntheticId = Boolean(
+            p.hasRealReceiptId &&
+              isSyntheticReceiptId(old.receipt_id) &&
+              old.receipt_id !== p.rawReceiptId &&
+              sameStudentOrUnresolved &&
+              sameNameOrEmpty,
+          );
+
+          if (!isUpgradingSyntheticId) {
+            const diffRealReceiptId = Boolean(
+              p.hasRealReceiptId && old.receipt_id.toLowerCase() !== p.rawReceiptId.toLowerCase(),
+            );
+            const diffMatchedStudent = Boolean(
+              (old.matched_student_id &&
+                p.resolution.matchedStudentId &&
+                old.matched_student_id !== p.resolution.matchedStudentId) ||
+                (old.matched_student_id && !p.resolution.matchedStudentId),
+            );
+            const diffStudentName = Boolean(
+              old.student_name &&
+                p.studentName &&
+                normalizeCompareName(old.student_name) !== normalizeCompareName(p.studentName) &&
+                (diffRealReceiptId || isSyntheticReceiptId(old.receipt_id)),
+            );
+
+            if (diffRealReceiptId || diffMatchedStudent || diffStudentName) {
+              const supReason = `Superseded by reissued bill ${p.receiptNo} (${p.incomingReceiptId})`;
+              supersededRowsMap.set(old.id, {
+                oldRow: old,
+                reason: supReason,
+                supersededByReceiptNo: p.receiptNo,
+                supersededByReceiptId: p.incomingReceiptId,
+                supersededByStudentId: p.resolution.matchedStudentId || '',
+                clearReceiptIdCollision:
+                  old.receipt_id.toLowerCase() === p.incomingReceiptId.toLowerCase() &&
+                  old.fee_head.toLowerCase() === p.headSpec.head.toLowerCase(),
+              });
+              reissueTriggeredForNos.add(p.receiptNoLower);
+            } else {
+              existingRow = old;
+            }
+          } else {
+            existingRow = old;
+          }
+        }
+
+        if (existingRow) {
+          matchedInPlaceRowIds.add(existingRow.id);
+        }
+
+        if (existingRow && !isUpgradingSyntheticId) {
+          const sameReceiptId =
+            !p.rawReceiptId ||
+            existingRow.receipt_id.toLowerCase() === p.rawReceiptId.toLowerCase();
+          const samePayload =
+            sameReceiptId &&
+            existingRow.receipt_no === p.receiptNo &&
+            existingRow.receipt_date === p.receiptDate &&
+            existingRow.academic_year === p.academicYear &&
+            existingRow.fee_type === p.feeType &&
+            String(existingRow.fee_type_note || '') === p.feeTypeNote &&
+            Math.abs(Number(existingRow.amount) - p.amount) < 0.005 &&
+            existingRow.payment_mode === p.paymentMode &&
+            existingRow.payment_ref === p.paymentRef &&
+            existingRow.counter === p.counter &&
+            existingRow.roll_no === p.resolution.storedRollNo &&
+            existingRow.student_name === p.studentName &&
+            existingRow.father_name === p.fatherName &&
+            (existingRow.entry_kind || 'regular') === p.entryKind &&
+            existingRow.capture === p.capture &&
+            (existingRow.semester_hint ?? null) === p.semesterHint;
+
+          if (samePayload) {
+            ignored++;
+            results[p.resultIndex] = {
+              receipt_no: p.receiptNo,
+              fee_head: p.headSpec.head,
+              status: 'duplicate_ignored',
+              reason: 'Duplicate receipt ignored (already recorded).',
+            };
+            continue;
+          }
+        }
+
+        const effectiveReceiptId = existingRow
+          ? isUpgradingSyntheticId
+            ? p.rawReceiptId
+            : existingRow.receipt_id || p.incomingReceiptId
+          : p.incomingReceiptId;
+        const compositeKey = `${effectiveReceiptId}::${p.headSpec.head}`;
+        const hashedRowId = `ef_${crypto.createHash('sha256').update(compositeKey).digest('hex').slice(0, 24)}`;
+        const rowId = existingRow?.id
+          ? existingRow.id
+          : supersededRowsMap.has(hashedRowId)
+            ? `ef_${crypto.randomUUID().replace(/-/g, '').slice(0, 24)}`
+            : hashedRowId;
+
+        const isWalkinTypoAuto =
+          p.entryKind === 'walkin' &&
+          p.resolution.matched &&
+          p.resolution.matchMethod === 'aadhaar_typo_auto';
+
+        if (!p.resolution.matched) unmatched++;
+        if (p.resolution.enteredKind === 'aadhaar') {
+          if (p.resolution.matched) autoLinkedAadhaar++;
+          else if (p.resolution.reviewStatus === 'conflict') conflictCount++;
+          else if (p.resolution.reviewStatus === 'pending_review') pendingReviewCount++;
+        }
+
+        let itemStatus: ExamFeePushItemResult['status'];
+        let itemReason: string;
+        if (isWalkinTypoAuto) {
+          itemStatus = 'auto_linked_corrected';
+          itemReason = 'Auto-linked with 1-digit Aadhaar typo correction.';
+        } else if (p.resolution.matched) {
+          itemStatus = 'linked';
+          itemReason = 'Linked to existing student record.';
+        } else if (p.resolution.reviewStatus === 'conflict') {
+          itemStatus = 'conflict';
+          itemReason = 'Name mismatch against Aadhaar record; flagged for conflict review.';
+        } else if (p.resolution.reviewStatus === 'pending_review') {
+          itemStatus = 'review';
+          itemReason = 'Queued for manual match review.';
+        } else {
+          itemStatus = 'unmatched';
+          itemReason = 'No matching student record found; stored as unmatched.';
+        }
+
+        if (p.feeTypeNote) {
+          itemReason = `${itemReason} ${p.feeTypeNote}`;
+        }
+
+        const itemRes: ExamFeePushItemResult = {
+          receipt_no: p.receiptNo,
+          fee_head: p.headSpec.head,
+          status: itemStatus,
+          reason: itemReason,
+        };
+        if (p.feeTypeNote) {
+          itemRes.fee_type_note = p.feeTypeNote;
+        }
+        results[p.resultIndex] = itemRes;
+
+        toUpsert.set(rowId, {
+          id: rowId,
+          receiptId: effectiveReceiptId,
+          receiptNo: p.receiptNo,
+          receiptDate: p.receiptDate,
+          academicYear: p.academicYear,
+          feeHead: p.headSpec.head,
+          feeType: p.feeType,
+          feeTypeNote: p.feeTypeNote,
+          entryKind: p.entryKind,
+          amount: p.amount,
+          paymentMode: p.paymentMode,
+          paymentRef: p.paymentRef,
+          counter: p.counter,
+          rollNo: p.resolution.storedRollNo,
+          studentName: p.studentName,
+          fatherName: p.fatherName,
+          course: p.resolution.resolvedCourse,
+          batch: p.resolution.resolvedBatch,
+          feeStudentId: p.feeStudentId,
+          matchedStudentId: p.resolution.matchedStudentId,
+          matched: p.resolution.matched ? 1 : 0,
+          capture: p.capture,
+          semesterHint: p.semesterHint,
+          resolution: p.resolution,
           isWalkinTypoAuto,
         });
       }
 
-      let reconciledNotifications = 0;
+      // Second pass: catch stale sibling head rows on the same receipt_no when a bill was reissued
+      // for a different student or replaced under a new receipt_id (without touching normal multi-line sibling lines).
+      for (const [receiptNoLower, itemsForNo] of parsedByReceiptNo.entries()) {
+        const dbRowsForNo = existingRowsByReceiptNo.get(receiptNoLower) || [];
+        if (dbRowsForNo.length === 0) continue;
 
-      if (toUpsert.size > 0 || tombstoneIgnored > 0) {
+        const incomingIdsForNo = new Set(itemsForNo.map((x) => x.incomingReceiptId.toLowerCase()));
+        const incomingRealIdsForNo = new Set(
+          itemsForNo.filter((x) => x.hasRealReceiptId).map((x) => x.rawReceiptId.toLowerCase()),
+        );
+        const incomingStudentIdsForNo = new Set(
+          itemsForNo.map((x) => x.resolution.matchedStudentId).filter(Boolean),
+        );
+        const incomingNamesForNo = new Set(
+          itemsForNo.map((x) => normalizeCompareName(x.studentName)).filter(Boolean),
+        );
+        const anyReissueOnNo = reissueTriggeredForNos.has(receiptNoLower);
+        const primaryNewItem = itemsForNo[itemsForNo.length - 1];
+
+        for (const oldRow of dbRowsForNo) {
+          if (supersededRowsMap.has(oldRow.id) || matchedInPlaceRowIds.has(oldRow.id)) continue;
+          if (incomingIdsForNo.has(String(oldRow.receipt_id || '').toLowerCase())) continue;
+
+          const studentMismatch = Boolean(
+            oldRow.matched_student_id &&
+              incomingStudentIdsForNo.size > 0 &&
+              !incomingStudentIdsForNo.has(oldRow.matched_student_id),
+          );
+          const nameMismatch = Boolean(
+            oldRow.student_name &&
+              incomingNamesForNo.size > 0 &&
+              !incomingNamesForNo.has(normalizeCompareName(oldRow.student_name)) &&
+              (anyReissueOnNo || incomingRealIdsForNo.size > 0),
+          );
+          const droppedOldHead = Boolean(
+            anyReissueOnNo &&
+              !isSyntheticReceiptId(oldRow.receipt_id) &&
+              incomingRealIdsForNo.size > 0 &&
+              !incomingRealIdsForNo.has(oldRow.receipt_id.toLowerCase()),
+          );
+
+          if (studentMismatch || nameMismatch || droppedOldHead) {
+            supersededRowsMap.set(oldRow.id, {
+              oldRow,
+              reason: `Superseded by reissued bill ${primaryNewItem.receiptNo} (${primaryNewItem.incomingReceiptId})`,
+              supersededByReceiptNo: primaryNewItem.receiptNo,
+              supersededByReceiptId: primaryNewItem.incomingReceiptId,
+              supersededByStudentId: primaryNewItem.resolution.matchedStudentId || '',
+              clearReceiptIdCollision: false,
+            });
+          }
+        }
+      }
+
+      let reconciledNotifications = 0;
+      const supersededOldStudentIds = new Set<string>();
+      const impactedRevalAppIdsFromSupersede = new Set<string>();
+      const impactedExamPairsFromSupersede = new Map<string, { notificationId: string; studentId: string }>();
+
+      if (toUpsert.size > 0 || tombstoneIgnored > 0 || supersededRowsMap.size > 0) {
         const upsertStmt = db.prepare(`
           INSERT INTO exam_fees (
             id, receipt_id, receipt_no, receipt_date, academic_year,
@@ -2083,6 +2303,193 @@ export function registerExamFeeRoutes({
         `);
 
         runInTransaction(() => {
+          // 1. Automatically soft-delete, tombstone by old receipt_id, unlink allocations, and void dependent acks for superseded bills
+          if (supersededRowsMap.size > 0) {
+            const softDelSupersededStmt = db.prepare(
+              `UPDATE exam_fees
+               SET deleted_at = ?,
+                   deleted_by = ?,
+                   delete_reason = ?,
+                   classification = 'Ignored',
+                   receipt_id = CASE WHEN ? = 1 THEN ? ELSE receipt_id END,
+                   updated_at = ?
+               WHERE id = ? AND deleted_at IS NULL`,
+            );
+            const insTombSuperseded = db.prepare(
+              `INSERT INTO exam_fee_tombstones (
+                id, exam_fee_id, receipt_id, fee_head, receipt_no, payment_ref, roll_no, amount,
+                delete_reason, deleted_by, deleted_at, active, restored_at, restored_by, restore_reason
+              ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, '', '', '')`,
+            );
+
+            for (const sup of supersededRowsMap.values()) {
+              const old = sup.oldRow;
+              if (old.matched_student_id) supersededOldStudentIds.add(old.matched_student_id);
+              const safeReplacedReceiptId = `${old.receipt_id}#sup#${old.id.slice(-6)}`.slice(0, 160);
+              const delInfo = softDelSupersededStmt.run(
+                nowIso,
+                source,
+                truncateStr(sup.reason, 250),
+                sup.clearReceiptIdCollision ? 1 : 0,
+                safeReplacedReceiptId,
+                nowIso,
+                old.id,
+              );
+              if (Number(delInfo.changes) > 0) {
+                insTombSuperseded.run(
+                  `tomb_${crypto.randomUUID()}`,
+                  old.id,
+                  old.receipt_id,
+                  old.fee_head,
+                  old.receipt_no,
+                  old.payment_ref,
+                  old.roll_no,
+                  Number(old.amount) || 0,
+                  truncateStr(sup.reason, 250),
+                  source,
+                  nowIso,
+                );
+              }
+
+              const activeAllocs = db
+                .prepare(
+                  `SELECT id, notification_id, student_id
+                   FROM exam_fee_allocations
+                   WHERE exam_fee_id = ? AND status = 'active'`,
+                )
+                .all(old.id) as unknown as Array<{
+                id: string;
+                notification_id: string;
+                student_id: string;
+              }>;
+
+              if (activeAllocs.length > 0) {
+                db.prepare(
+                  `UPDATE exam_fee_allocations
+                   SET status = 'unlinked',
+                       unlink_reason = ?,
+                       unlinked_by = ?,
+                       unlinked_at = ?,
+                       updated_at = ?
+                   WHERE exam_fee_id = ? AND status = 'active'`,
+                ).run(truncateStr(sup.reason, 250), source, nowIso, nowIso, old.id);
+
+                for (const al of activeAllocs) {
+                  supersededOldStudentIds.add(String(al.student_id));
+                  impactedExamPairsFromSupersede.set(`${al.notification_id}|${al.student_id}`, {
+                    notificationId: String(al.notification_id),
+                    studentId: String(al.student_id),
+                  });
+                  const vAck = db
+                    .prepare(
+                      `UPDATE exam_acknowledgements
+                       SET status = 'Voided',
+                           voided_by = ?,
+                           voided_at = ?,
+                           void_reason = ?
+                       WHERE notification_id = ? AND student_id = ? AND status = 'Issued'`,
+                    )
+                    .run(
+                      source,
+                      nowIso,
+                      truncateStr(sup.reason, 250),
+                      al.notification_id,
+                      al.student_id,
+                    );
+                  if (Number(vAck.changes) > 0) {
+                    db.prepare(
+                      `UPDATE exam_registrations
+                       SET voided_at = ?,
+                           voided_by = ?,
+                           void_reason = ?,
+                           acknowledgement_no = '',
+                           verification_token = '',
+                           updated_at = ?
+                       WHERE notification_id = ? AND student_id = ?`,
+                    ).run(
+                      nowIso,
+                      source,
+                      truncateStr(sup.reason, 250),
+                      nowIso,
+                      al.notification_id,
+                      al.student_id,
+                    );
+                  }
+                }
+              }
+
+              const activeRevalAllocs = db
+                .prepare(
+                  `SELECT id, application_id, notification_id, student_id
+                   FROM revaluation_payment_allocations
+                   WHERE exam_fee_id = ? AND status = 'active'`,
+                )
+                .all(old.id) as unknown as Array<{
+                id: string;
+                application_id: string;
+                notification_id: string;
+                student_id: string;
+              }>;
+
+              if (activeRevalAllocs.length > 0) {
+                db.prepare(
+                  `UPDATE revaluation_payment_allocations
+                   SET status = 'unlinked',
+                       unlink_reason = ?,
+                       unlinked_by = ?,
+                       unlinked_at = ?,
+                       updated_at = ?
+                   WHERE exam_fee_id = ? AND status = 'active'`,
+                ).run(truncateStr(sup.reason, 250), source, nowIso, nowIso, old.id);
+
+                for (const ra of activeRevalAllocs) {
+                  supersededOldStudentIds.add(String(ra.student_id));
+                  impactedRevalAppIdsFromSupersede.add(String(ra.application_id));
+                  db.prepare(
+                    `UPDATE revaluation_acknowledgements
+                     SET status = 'Voided',
+                         voided_by = ?,
+                         voided_at = ?,
+                         void_reason = ?
+                     WHERE application_id = ? AND status = 'Issued'`,
+                  ).run(source, nowIso, truncateStr(sup.reason, 250), ra.application_id);
+                }
+              }
+
+              db.prepare(
+                `UPDATE fee_match_reviews
+                 SET status = 'rejected',
+                     matched_student_id = '',
+                     resolved_by = ?,
+                     resolved_at = ?,
+                     resolution_note = ?,
+                     updated_at = ?
+                 WHERE exam_fee_id = ?`,
+              ).run(source, nowIso, truncateStr(sup.reason, 250), nowIso, old.id);
+            }
+
+            writeAuditLog({
+              actorId: null,
+              actorUsername: source,
+              actorRole: 'integration',
+              action: 'EXAM_FEE_RECEIPT_AUTO_SUPERSEDED',
+              target: `${supersededRowsMap.size} superseded receipt(s)`,
+              details: `Auto-deleted ${supersededRowsMap.size} superseded bill row(s) replaced by reissued receipt_no entries.`,
+              before: Array.from(supersededRowsMap.values()).map((s) => ({
+                id: s.oldRow.id,
+                receiptId: s.oldRow.receipt_id,
+                receiptNo: s.oldRow.receipt_no,
+                feeHead: s.oldRow.fee_head,
+                amount: s.oldRow.amount,
+                previousStudentId: s.oldRow.matched_student_id,
+                supersededByReceiptId: s.supersededByReceiptId,
+                supersededByStudentId: s.supersededByStudentId,
+              })),
+              ipAddress: extractClientIp(req),
+            });
+          }
+
+          // 2. Upsert incoming receipt rows (and unlink stale wrong-student allocations if updated in-place)
           for (const row of toUpsert.values()) {
             upsertStmt.run(
               row.id,
@@ -2115,6 +2522,39 @@ export function registerExamFeeRoutes({
               nowIso,
             );
 
+            if (row.matched && row.matchedStudentId) {
+              const wrongStuAllocs = db
+                .prepare(
+                  `SELECT id, notification_id, student_id
+                   FROM exam_fee_allocations
+                   WHERE exam_fee_id = ? AND status = 'active' AND student_id != ?`,
+                )
+                .all(row.id, row.matchedStudentId) as unknown as Array<{
+                id: string;
+                notification_id: string;
+                student_id: string;
+              }>;
+              if (wrongStuAllocs.length > 0) {
+                const unlinkNote = `Receipt ${row.receiptNo} reassigned to updated student match`.slice(0, 250);
+                db.prepare(
+                  `UPDATE exam_fee_allocations
+                   SET status = 'unlinked',
+                       unlink_reason = ?,
+                       unlinked_by = ?,
+                       unlinked_at = ?,
+                       updated_at = ?
+                   WHERE exam_fee_id = ? AND status = 'active' AND student_id != ?`,
+                ).run(unlinkNote, source, nowIso, nowIso, row.id, row.matchedStudentId);
+                for (const al of wrongStuAllocs) {
+                  supersededOldStudentIds.add(String(al.student_id));
+                  impactedExamPairsFromSupersede.set(`${al.notification_id}|${al.student_id}`, {
+                    notificationId: String(al.notification_id),
+                    studentId: String(al.student_id),
+                  });
+                }
+              }
+            }
+
             if (row.resolution.reviewNeeded || row.resolution.enteredKind === 'aadhaar') {
               upsertFeeMatchReviewForReceipt({
                 examFeeId: row.id,
@@ -2142,13 +2582,31 @@ export function registerExamFeeRoutes({
             }
           }
 
+          // 3. Recalculate any previous student registrations/reval apps affected by superseded/reassigned allocations
+          if (impactedExamPairsFromSupersede.size > 0) {
+            const stuByNotif = new Map<string, Set<string>>();
+            for (const pair of impactedExamPairsFromSupersede.values()) {
+              const set = stuByNotif.get(pair.notificationId) || new Set<string>();
+              set.add(pair.studentId);
+              stuByNotif.set(pair.notificationId, set);
+            }
+            for (const [nid, sids] of stuByNotif.entries()) {
+              const sidArr = Array.from(sids);
+              recalculateNotificationRegistrationsFromAllocations(nid, sidArr, nowIso);
+              recordNotificationPaymentDelta(nid, sidArr);
+            }
+          }
+          for (const appId of impactedRevalAppIdsFromSupersede) {
+            recalculateRevaluationApplicationFromAllocations(appId, nowIso);
+          }
+
           writeAuditLog({
             actorId: null,
             actorUsername: source,
             actorRole: 'integration',
             action: 'EXAM_FEES_SYNCED',
             target: `${toUpsert.size} receipt item(s)`,
-            details: `Synced ${toUpsert.size} exam fee item(s) [capture=${defaultCapture}] from ${source} (${unmatched} unmatched, ${autoLinkedAadhaar} auto-linked by Aadhaar, ${pendingReviewCount} pending review, ${conflictCount} conflict, ${feeTypeOverriddenCount} fee_type overridden from fee_head, ${ignored} ignored, ${tombstoneIgnored} tombstoned, ${invalid} invalid).`,
+            details: `Synced ${toUpsert.size} exam fee item(s) [capture=${defaultCapture}] from ${source} (${unmatched} unmatched, ${autoLinkedAadhaar} auto-linked by Aadhaar, ${pendingReviewCount} pending review, ${conflictCount} conflict, ${feeTypeOverriddenCount} fee_type overridden from fee_head, ${supersededRowsMap.size} superseded old row(s) replaced, ${ignored} ignored, ${tombstoneIgnored} tombstoned, ${invalid} invalid).`,
             ipAddress: extractClientIp(req),
           });
 
@@ -2191,22 +2649,23 @@ export function registerExamFeeRoutes({
         at: nowIso,
       });
       console.warn(
-        `[exam-fees] push received=${body.items.length} upserted=${toUpsert.size} ignored=${ignored} invalid=${invalid} fee_type_overridden=${feeTypeOverriddenCount} processing_ms=${processingMs}`,
+        `[exam-fees] push received=${body.items.length} upserted=${toUpsert.size} superseded=${supersededRowsMap.size} ignored=${ignored} invalid=${invalid} fee_type_overridden=${feeTypeOverriddenCount} processing_ms=${processingMs}`,
       );
 
-      if (toUpsert.size > 0) {
+      if (toUpsert.size > 0 || supersededRowsMap.size > 0) {
         const eventStudentIds = Array.from(
-          new Set(
-            Array.from(toUpsert.values())
+          new Set([
+            ...Array.from(toUpsert.values())
               .map((r) => r.matchedStudentId)
               .filter(Boolean),
-          ),
+            ...Array.from(supersededOldStudentIds),
+          ]),
         );
         publishExamLiveEvent({
           type: 'fee_push',
           studentIds: eventStudentIds,
           feeIds: Array.from(toUpsert.keys()),
-          count: toUpsert.size,
+          count: toUpsert.size + supersededRowsMap.size,
           timestamp: nowIso,
         });
       }
@@ -2215,6 +2674,7 @@ export function registerExamFeeRoutes({
         ok: true,
         received: body.items.length,
         upserted: toUpsert.size,
+        autoReplaced: supersededRowsMap.size,
         ignored,
         tombstoneIgnored,
         invalid,

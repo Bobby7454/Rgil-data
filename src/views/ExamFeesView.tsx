@@ -235,6 +235,7 @@ export const ExamFeesView: React.FC<{ embedded?: boolean }> = () => {
   const [allocAmount, setAllocAmount] = useState('');
   const [allocReason, setAllocReason] = useState('');
   const [confirmClosedAdj, setConfirmClosedAdj] = useState(false);
+  const [showClosedTargets, setShowClosedTargets] = useState(false);
   const [savingAlloc, setSavingAlloc] = useState(false);
 
   // Aadhaar / Student Match Review Queue + Fee Counter Corrections state
@@ -795,6 +796,7 @@ export const ExamFeesView: React.FC<{ embedded?: boolean }> = () => {
     setSelectedTargetRegId('');
     setAllocReason('');
     setConfirmClosedAdj(false);
+    setShowClosedTargets(false);
     const unalloc = Number(
       (fee.unallocatedAmount !== undefined ? fee.unallocatedAmount : fee.amount).toFixed(2),
     );
@@ -810,12 +812,15 @@ export const ExamFeesView: React.FC<{ embedded?: boolean }> = () => {
           ? targets.filter((t) => t.registrationId !== allocation.registrationId)
           : targets;
       setAllocTargets(filteredTargets);
+      const nonClosedTargets = filteredTargets.filter((t) => t.notificationStatus !== 'closed');
       const preferred =
-        filteredTargets.find(
+        nonClosedTargets.find(
           (t) => t.kind === fee.feeType && t.balance > 0 && t.notificationStatus === 'open',
         ) ||
-        filteredTargets.find((t) => t.kind === fee.feeType && t.balance > 0) ||
-        filteredTargets[0];
+        nonClosedTargets.find((t) => t.kind === fee.feeType && t.notificationStatus === 'open') ||
+        nonClosedTargets.find((t) => t.balance > 0 && t.notificationStatus === 'open') ||
+        nonClosedTargets[0] ||
+        null;
       if (preferred) {
         setSelectedTargetRegId(preferred.registrationId);
         if (mode === 'attach') {
@@ -838,7 +843,21 @@ export const ExamFeesView: React.FC<{ embedded?: boolean }> = () => {
     setAllocAmount(String(allocation.allocatedAmount));
     setAllocReason('');
     setConfirmClosedAdj(false);
+    setShowClosedTargets(false);
   };
+
+  const closedTargetsCount = useMemo(
+    () => allocTargets.filter((t) => t.notificationStatus === 'closed').length,
+    [allocTargets],
+  );
+
+  const visibleAllocTargets = useMemo(
+    () =>
+      showClosedTargets
+        ? allocTargets
+        : allocTargets.filter((t) => t.notificationStatus !== 'closed'),
+    [allocTargets, showClosedTargets],
+  );
 
   const selectedTargetOption = useMemo(
     () => allocTargets.find((t) => t.registrationId === selectedTargetRegId) || null,
@@ -2712,15 +2731,17 @@ export const ExamFeesView: React.FC<{ embedded?: boolean }> = () => {
             )}
 
             {(allocModal.mode === 'attach' || allocModal.mode === 'move') && (
-              <label className="flex flex-col gap-1">
+              <div className="flex flex-col gap-1.5">
                 <span className="font-label text-label-md">Target Registration *</span>
                 {loadingTargets ? (
                   <div className="px-3 py-2 rounded-sm border border-light-outline-variant bg-light-surface-container-low font-body text-body-sm text-light-on-surface-variant">
                     Loading available registrations for student...
                   </div>
-                ) : allocTargets.length === 0 ? (
+                ) : visibleAllocTargets.length === 0 ? (
                   <div className="px-3 py-2 rounded-sm border border-amber-300 bg-amber-50 font-body text-body-sm text-amber-950">
-                    No eligible exam registrations found for this student.
+                    {closedTargetsCount > 0
+                      ? `No open exam registrations found for this student (${closedTargetsCount} closed notification component(s) hidden by default).`
+                      : 'No eligible exam registrations found for this student.'}
                   </div>
                 ) : (
                   <select
@@ -2745,7 +2766,7 @@ export const ExamFeesView: React.FC<{ embedded?: boolean }> = () => {
                     }}
                     className="px-3 py-2 rounded-sm border border-light-outline-variant bg-white font-body text-body-sm"
                   >
-                    {allocTargets.map((t) => (
+                    {visibleAllocTargets.map((t) => (
                       <option key={t.registrationId} value={t.registrationId}>
                         {t.notificationTitle} [{t.notificationStatus.toUpperCase()}] · {t.kind} Sem{' '}
                         {t.semester} · Due {formatInr(t.feeDue)} · Paid {formatInr(t.feePaid)} · Bal{' '}
@@ -2754,7 +2775,28 @@ export const ExamFeesView: React.FC<{ embedded?: boolean }> = () => {
                     ))}
                   </select>
                 )}
-              </label>
+                {!loadingTargets && closedTargetsCount > 0 && (
+                  <label className="flex items-center gap-2 text-body-sm text-light-on-surface-variant cursor-pointer select-none">
+                    <input
+                      type="checkbox"
+                      checked={showClosedTargets}
+                      onChange={(e) => {
+                        const nextShow = e.target.checked;
+                        setShowClosedTargets(nextShow);
+                        if (!nextShow && selectedTargetOption?.notificationStatus === 'closed') {
+                          const fallback = allocTargets.find(
+                            (t) => t.notificationStatus !== 'closed',
+                          );
+                          setSelectedTargetRegId(fallback ? fallback.registrationId : '');
+                        }
+                      }}
+                    />
+                    <span>
+                      Show closed notifications ({closedTargetsCount}) — admin override only
+                    </span>
+                  </label>
+                )}
+              </div>
             )}
 
             {selectedTargetOption?.hasIssuedAck && (

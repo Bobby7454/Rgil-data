@@ -2735,6 +2735,12 @@ export function attachExamFeeToRegistration(params: {
   if (String(reg.status) === 'Withdrawn') {
     throw new Error('BAD_REQUEST: Cannot attach a payment to a Withdrawn registration.');
   }
+  const feeMatchedStuId = String(fee.matched_student_id || '').trim();
+  if (feeMatchedStuId && feeMatchedStuId !== String(reg.student_id)) {
+    throw new Error(
+      'BAD_REQUEST: Receipt is currently matched to a different student. Unlink or reassign the receipt student match before attaching it here.',
+    );
+  }
 
   const usedRow = db
     .prepare(
@@ -3343,6 +3349,24 @@ function computeNotificationReconcilePlan(
   const targetByRegId = new Map<string, PlannedTargetReg>();
   for (const tr of targetRegs) {
     targetByRegId.set(tr.regId, tr);
+  }
+
+  // Prune any obsolete non-protected registration rows (e.g., from edited semesters or cleared arrears) that hold 0 active allocations
+  const staleDeleteSet = new Set<string>(staleZeroDeleteIds);
+  for (const er of existingRegRows) {
+    const erId = String(er.id);
+    if (targetByRegId.has(erId) || staleDeleteSet.has(erId)) continue;
+    if (protectedStudentIds.has(String(er.student_id))) continue;
+    if (String(er.status || '') === 'Withdrawn') continue;
+    const allocCnt = db
+      .prepare(
+        "SELECT COUNT(*) AS cnt FROM exam_fee_allocations WHERE registration_id = ? AND status = 'active'",
+      )
+      .get(erId) as unknown as { cnt: number };
+    if (Number(allocCnt?.cnt || 0) === 0) {
+      staleZeroDeleteIds.push(erId);
+      staleDeleteSet.add(erId);
+    }
   }
 
   const ackConflictStudentMap = new Map<string, string>();
@@ -5005,7 +5029,8 @@ export function getFeeAllocationTargetsForStudent(params: {
         AND ack.student_id = er.student_id
         AND ack.status = 'Issued'
        WHERE er.student_id = ? AND en.deleted_at IS NULL AND er.status != 'Withdrawn'
-       ORDER BY en.created_at DESC, er.kind ASC, er.semester ASC`,
+       ORDER BY CASE WHEN en.status = 'open' THEN 0 WHEN en.status = 'draft' THEN 1 ELSE 2 END ASC,
+                en.created_at DESC, er.kind ASC, er.semester ASC`,
     )
     .all(targetStudentId) as unknown as Array<Record<string, unknown>>;
 
@@ -5087,13 +5112,17 @@ function ensureMissingRegistrationsForStudentsInNotification(params: {
   notification: ExamNotificationRecord;
   studentIds: string[];
   actorUsername: string;
-}): void {
+}): { validRegKeys: Set<string>; prunedFeeIds: string[] } {
   const { notification, actorUsername } = params;
-  if (notification.status === 'closed' || notification.deletedAt) return;
+  const validRegKeys = new Set<string>();
+  const prunedFeeIds: string[] = [];
+  if (notification.status === 'closed' || notification.deletedAt) {
+    return { validRegKeys, prunedFeeIds };
+  }
   const cleanIds = Array.from(
     new Set(params.studentIds.map((id) => String(id || '').trim()).filter(Boolean)),
   );
-  if (cleanIds.length === 0) return;
+  if (cleanIds.length === 0) return { validRegKeys, prunedFeeIds };
 
   const stuPlaceholders = cleanIds.map(() => '?').join(', ');
   const stuRows = db
@@ -5108,7 +5137,7 @@ function ensureMissingRegistrationsForStudentsInNotification(params: {
     admission_no: string;
     data_json: string;
   }>;
-  if (stuRows.length === 0) return;
+  if (stuRows.length === 0) return { validRegKeys, prunedFeeIds };
 
   const students: StudentRecord[] = stuRows.map((r) => {
     const parsed = JSON.parse(r.data_json) as StudentRecord;
@@ -5372,6 +5401,7 @@ function ensureMissingRegistrationsForStudentsInNotification(params: {
   for (const rc of computed.regular) {
     const sem = rc.regularSemester || rc.effectiveSemester || 0;
     const key = `${rc.studentId}|Regular|${sem}`;
+    validRegKeys.add(key);
     const existing = existingByKey.get(key);
     if (existing && protectedStudentIds.has(rc.studentId)) continue;
     const papersJson = JSON.stringify(rc.papers);
@@ -5417,6 +5447,7 @@ function ensureMissingRegistrationsForStudentsInNotification(params: {
       const selectedInSem = semPapers.filter((p) => p.selected !== false);
       const semFeeDue = computeSupplementaryFeeDue(selectedInSem, notification.feeSchedule).totalFee;
       const key = `${ac.studentId}|Supplementary|${sem}`;
+      validRegKeys.add(key);
       const existing = existingByKey.get(key);
       if (existing && protectedStudentIds.has(ac.studentId)) continue;
       const papersJson = JSON.stringify(semPapers);
@@ -5443,6 +5474,36 @@ function ensureMissingRegistrationsForStudentsInNotification(params: {
       );
     }
   }
+
+  // Prune any obsolete/out-of-scope semester registration rows for these synced students
+  // (e.g., if notification semesters or arrear lists changed) unless ack-protected or holding manual allocations
+  for (const er of existingRows) {
+    const sid = String(er.student_id);
+    if (protectedStudentIds.has(sid)) continue;
+    if (String(er.status || '') === 'Withdrawn') continue;
+    const key = `${sid}|${String(er.kind)}|${Number(er.semester) || 0}`;
+    if (validRegKeys.has(key)) continue;
+    const erId = String(er.id);
+    const activeRows = db
+      .prepare(
+        `SELECT id, exam_fee_id, match_mode
+         FROM exam_fee_allocations
+         WHERE registration_id = ? AND status = 'active'`,
+      )
+      .all(erId) as unknown as Array<{ id: string; exam_fee_id: string; match_mode: string }>;
+    if (activeRows.some((a) => String(a.match_mode || 'auto') === 'manual')) {
+      continue;
+    }
+    for (const a of activeRows) {
+      db.prepare("DELETE FROM exam_fee_allocations WHERE id = ? AND match_mode = 'auto' AND status = 'active'").run(
+        String(a.id),
+      );
+      prunedFeeIds.push(String(a.exam_fee_id));
+    }
+    db.prepare('DELETE FROM exam_registrations WHERE id = ?').run(erId);
+  }
+
+  return { validRegKeys, prunedFeeIds };
 }
 
 function matchFeesFastIntoExistingRegistrations(params: {
@@ -5471,11 +5532,14 @@ function matchFeesFastIntoExistingRegistrations(params: {
 
   runInTransaction(() => {
     // Always materialize missing or updated registrations for these students inside the same transaction
-    ensureMissingRegistrationsForStudentsInNotification({
+    const { validRegKeys, prunedFeeIds } = ensureMissingRegistrationsForStudentsInNotification({
       notification,
       studentIds: cleanStudentIds,
       actorUsername,
     });
+    for (const fid of prunedFeeIds) {
+      if (!touchedFeeIds.includes(fid)) touchedFeeIds.push(fid);
+    }
 
     if (!paymentWindow.isConfigured) return;
 
@@ -5490,7 +5554,7 @@ function matchFeesFastIntoExistingRegistrations(params: {
     if (activeStudentIds.length === 0) return;
 
     const actPlaceholders = activeStudentIds.map(() => '?').join(', ');
-    const regRows = db
+    const allRegRows = db
       .prepare(
         `SELECT id, student_id, kind, semester, fee_due, status
          FROM exam_registrations
@@ -5507,6 +5571,11 @@ function matchFeesFastIntoExistingRegistrations(params: {
       fee_due: number;
       status: string;
     }>;
+    const regRows = allRegRows.filter((r) => {
+      const k: 'Regular' | 'Supplementary' =
+        String(r.kind) === 'Supplementary' ? 'Supplementary' : 'Regular';
+      return validRegKeys.has(`${String(r.student_id)}|${k}|${Number(r.semester) || 0}`);
+    });
     if (regRows.length === 0) return;
 
     const regById = new Map<string, (typeof regRows)[number]>();
@@ -10996,7 +11065,8 @@ function pickNotificationForCounterQuery(
            AND efa.student_id = ?
            AND efa.status = 'active'
            AND en.deleted_at IS NULL
-         ORDER BY efa.created_at DESC
+         ORDER BY CASE WHEN en.status = 'open' THEN 0 WHEN en.status = 'draft' THEN 1 ELSE 2 END ASC,
+                  efa.created_at DESC
          LIMIT 1`,
       )
       .get(cleanReceiptNo, cleanReceiptNo, studentId) as unknown as
@@ -16058,6 +16128,12 @@ export function attachRevaluationFeeAllocation(params: {
   }
   if (String(appRow.status) === 'Withdrawn') {
     throw new Error('BAD_REQUEST: Cannot attach a payment to a withdrawn revaluation application.');
+  }
+  const feeMatchedStuId = String(fee.matched_student_id || '').trim();
+  if (feeMatchedStuId && feeMatchedStuId !== String(appRow.student_id)) {
+    throw new Error(
+      'BAD_REQUEST: Receipt is currently matched to a different student. Unlink or reassign the receipt student match before attaching it here.',
+    );
   }
 
   const parentNotif = getExamNotificationById(params.notificationId);

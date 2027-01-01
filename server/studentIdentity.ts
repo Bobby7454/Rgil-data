@@ -1876,13 +1876,106 @@ export function rejectFeeMatchReview(params: {
   }
   const nowIso = new Date().toISOString();
   const examFeeId = String(reviewRow.exam_fee_id);
+  const receiptLabel = String(reviewRow.receipt_no || examFeeId);
+
+  const impactedExamPairs = db
+    .prepare(
+      `SELECT DISTINCT notification_id, student_id
+       FROM exam_fee_allocations
+       WHERE exam_fee_id = ? AND status = 'active'`,
+    )
+    .all(examFeeId) as unknown as Array<{ notification_id: string; student_id: string }>;
+
+  const impactedRevalApps = db
+    .prepare(
+      `SELECT DISTINCT application_id, notification_id, student_id
+       FROM revaluation_payment_allocations
+       WHERE exam_fee_id = ? AND status = 'active'`,
+    )
+    .all(examFeeId) as unknown as Array<{
+    application_id: string;
+    notification_id: string;
+    student_id: string;
+  }>;
+
+  let unlinkedCount = 0;
 
   runInTransaction(() => {
     db.prepare(
       `UPDATE exam_fees
-       SET matched_student_id = '', matched = 0, updated_at = ?
+       SET matched_student_id = '', matched = 0, classification = 'Unallocated', updated_at = ?
        WHERE id = ? AND deleted_at IS NULL`,
     ).run(nowIso, examFeeId);
+
+    const unlinkReason = `Match rejected for receipt ${receiptLabel}: ${cleanReason}`.slice(0, 250);
+    const r1 = db
+      .prepare(
+        `UPDATE exam_fee_allocations
+         SET status = 'unlinked',
+             unlink_reason = ?,
+             unlinked_by = ?,
+             unlinked_at = ?,
+             updated_at = ?
+         WHERE exam_fee_id = ? AND status = 'active'`,
+      )
+      .run(unlinkReason, params.actor.username, nowIso, nowIso, examFeeId);
+
+    const r2 = db
+      .prepare(
+        `UPDATE revaluation_payment_allocations
+         SET status = 'unlinked',
+             unlink_reason = ?,
+             unlinked_by = ?,
+             unlinked_at = ?,
+             updated_at = ?
+         WHERE exam_fee_id = ? AND status = 'active'`,
+      )
+      .run(unlinkReason, params.actor.username, nowIso, nowIso, examFeeId);
+
+    unlinkedCount = (Number(r1.changes) || 0) + (Number(r2.changes) || 0);
+
+    for (const pair of impactedExamPairs) {
+      const ackInfo = db
+        .prepare(
+          `UPDATE exam_acknowledgements
+           SET status = 'Voided',
+               voided_by = ?,
+               voided_at = ?,
+               void_reason = ?
+           WHERE notification_id = ? AND student_id = ? AND status = 'Issued'`,
+        )
+        .run(params.actor.username, nowIso, unlinkReason, pair.notification_id, pair.student_id);
+      if (Number(ackInfo.changes) > 0) {
+        db.prepare(
+          `UPDATE exam_registrations
+           SET voided_at = ?,
+               voided_by = ?,
+               void_reason = ?,
+               acknowledgement_no = '',
+               verification_token = '',
+               updated_at = ?
+           WHERE notification_id = ? AND student_id = ?`,
+        ).run(
+          nowIso,
+          params.actor.username,
+          unlinkReason,
+          nowIso,
+          pair.notification_id,
+          pair.student_id,
+        );
+      }
+    }
+
+    for (const app of impactedRevalApps) {
+      db.prepare(
+        `UPDATE revaluation_acknowledgements
+         SET status = 'Voided',
+             voided_by = ?,
+             voided_at = ?,
+             void_reason = ?
+         WHERE application_id = ? AND status = 'Issued'`,
+      ).run(params.actor.username, nowIso, unlinkReason, app.application_id);
+    }
 
     db.prepare(
       `UPDATE fee_match_reviews
@@ -1900,12 +1993,30 @@ export function rejectFeeMatchReview(params: {
       actorUsername: params.actor.username,
       actorRole: params.actor.role,
       action: 'FEE_MATCH_REJECTED',
-      target: String(reviewRow.receipt_no || examFeeId),
-      details: `Rejected suggested match for receipt ${String(reviewRow.receipt_no || examFeeId)} (${String(reviewRow.entered_masked || '')}).`,
+      target: receiptLabel,
+      details: `Rejected suggested match for receipt ${receiptLabel} (${String(reviewRow.entered_masked || '')})${unlinkedCount > 0 ? ` and unlinked ${unlinkedCount} allocation(s)` : ''}.`,
       reason: cleanReason,
       ipAddress: params.ipAddress ?? null,
     });
   });
+
+  try {
+    const stuByNotif = new Map<string, Set<string>>();
+    for (const pair of impactedExamPairs) {
+      const set = stuByNotif.get(pair.notification_id) || new Set<string>();
+      set.add(pair.student_id);
+      stuByNotif.set(pair.notification_id, set);
+    }
+    for (const [nid, sids] of stuByNotif.entries()) {
+      recalculateNotificationRegistrationsFromAllocations(nid, Array.from(sids), nowIso);
+    }
+    for (const app of impactedRevalApps) {
+      recalculateRevaluationApplicationFromAllocations(app.application_id, nowIso);
+    }
+    refreshExamFeeClassifications([examFeeId]);
+  } catch {
+    // non-fatal
+  }
 
   const updated = db
     .prepare('SELECT * FROM fee_match_reviews WHERE id = ?')
